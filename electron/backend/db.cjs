@@ -21,7 +21,7 @@ let _db = null;
 
 // 当前 schema 版本。旧库（user_version=0）首次打开时迁移到该版本；
 // 未来变更表结构时：SCHEMA_VERSION+1，并在 init() 的迁移块中追加对应 ALTER/重建步骤
-const SCHEMA_VERSION = 13;
+const SCHEMA_VERSION = 14;
 
 /** 合法时间戳窗口下限（2020-01-01）：早于它的 startedAt 视为源端垃圾数据 */
 const MIN_VALID_TS = 1577836800000;
@@ -422,6 +422,38 @@ function init(db) {
     // 在读路径按需完成，因此本块本身不产生耗时（整库还原后闸门自然失配，会自动重算）。
     if (current < 13) {
       db.exec("DELETE FROM meta WHERE key = 'price_seg_gate'");
+    }
+    // 13 → 14：模型归并不变量清洗（不改任何 usage_record / model_price）。
+    //        旧版 addAlias 只绑一层，允许把「本身已是别名」的模型当选归并目标，于是可能留下
+    //        deepseek-flash → deepseek-v4.1-flash → deepseek-flash 这类链与环；而计费视图与
+    //        价格段只解析一层，链上的记录会静默按中间层的价格计、环上的模型干脆失价。
+    //        这里把历史数据一次性折叠成「alias 永远直接指向链尾」，环上条目整条丢弃并记日志；
+    //        此后写入侧（addAlias / replacePrices）维持同一不变量，读路径一层解析即等于完全解析。
+    //        别名表内容变了 → segGateHash 自然失配 → 首轮费用读自动重建段表，无需在此手工清理。
+    if (current < 14) {
+      const rows = db.prepare("SELECT alias, target_model_id FROM model_alias ORDER BY alias").all()
+        .map((r) => ({ alias: r.alias, targetModelId: r.target_model_id }));
+      const fixed = normalizeAliasRows(rows);
+      if (fixed.changed) {
+        db.exec("BEGIN");
+        try {
+          db.exec("DELETE FROM model_alias");
+          const st = db.prepare("INSERT INTO model_alias (alias, target_model_id) VALUES (?, ?)");
+          for (const a of fixed.rows) st.run(a.alias, a.targetModelId);
+          db.exec("COMMIT");
+        } catch (e) {
+          try { db.exec("ROLLBACK"); } catch { /* 事务已自己结束 */ }
+          throw e;
+        }
+        if (fixed.dropped.length) {
+          // 迁移期 _db 单例尚未赋值，不能用 addLog（它走 get() 会再开一个连接并递归 init）
+          db.prepare("INSERT INTO sync_log (time, kind, level, message, detail) VALUES (?,?,?,?,?)").run(
+            Date.now(), "merge", "warn",
+            `模型归并映射存在环，已丢弃 ${fixed.dropped.length} 条：${fixed.dropped.join(" / ")}（请在计费规则页重新归并）`,
+            null
+          );
+        }
+      }
     }
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
   }
@@ -1077,39 +1109,147 @@ function deleteModelPrices(providerId, modelId) {
   _invalidateAggCache();
 }
 
-// ---- 模型别名 CRUD（归并计费）----
+// ---- 模型别名 CRUD（归并：既并计费，也并统计）----
 
-/** 全部别名（价格表页展示 / WebDAV 同步导出用） */
+/** 归并链最多走几跳。维持「alias 不指向任何 alias」的不变量后正常恒为 0 跳（目标就是链尾），
+ *  上限只为兜住旧版写坏的链与手工改库，绝不是让链变成受支持的特性。 */
+const ALIAS_CHAIN_LIMIT = 8;
+
+/** 在内存里沿归并链走到链尾（不动点）。边表由调用方给，写入侧与清洗侧共用同一条行走逻辑，
+ *  避免两份实现漂移后「归并时算一套、迁移清洗算另一套」。
+ *  @param {Map<string,string>} edges alias → target
+ *  @param {string} start 起点模型名
+ *  @param {string[]} forbidden 途中撞到即判为环的名字（写入时传待归并的 alias 本身，
+ *         即可在落库前拦住「把 X 归并到最终会回到 X 的模型」）
+ *  @returns {{target:string, path:string[], cycle:boolean}} path 为从起点到结论的完整链，供报错文案用 */
+function walkAliasChain(edges, start, forbidden = []) {
+  const path = [start];
+  const seen = new Set(path);
+  for (const f of forbidden) seen.add(f);
+  let cur = start;
+  for (let hop = 0; hop < ALIAS_CHAIN_LIMIT; hop++) {
+    const next = edges.get(cur);
+    if (!next) return { target: cur, path, cycle: false };
+    if (seen.has(next)) return { target: cur, path: [...path, next], cycle: true };
+    path.push(next);
+    seen.add(next);
+    cur = next;
+  }
+  return { target: cur, path, cycle: true }; // 超出跳数上限：按环处理，宁可不并也不能静默算错价
+}
+
+/** 整张别名表的边集（正常只有几行）：读一次在内存走链，比每跳一次索引查询更省也更好读 */
+function aliasEdgeMap(db) {
+  const rows = db.prepare("SELECT alias, target_model_id AS t FROM model_alias").all();
+  return new Map(rows.map((r) => [r.alias, r.t]));
+}
+
+/** 把一组别名行整理成「alias 直接指向链尾」的无链无环形态（纯函数，迁移与同步导入共用）。
+ *  链 → 折叠到链尾；环 → 环上的 alias 整条丢弃（无法判断用户本意指向谁，保留任何一条都会让
+ *  一层解析给出错误价格，丢弃后模型退回未配置列表，用户看得见、可重新归并）。
+ *  @returns {{rows:{alias:string,targetModelId:string}[], changed:boolean, dropped:string[]}} */
+function normalizeAliasRows(rows) {
+  const src = new Map();
+  for (const r of Array.isArray(rows) ? rows : []) {
+    if (!r || typeof r.alias !== "string" || !r.alias) continue;
+    const t = typeof r.targetModelId === "string" ? r.targetModelId.trim() : "";
+    if (!t || t === r.alias) continue; // 自归并与缺目标都是坏行，直接丢
+    src.set(r.alias, t);
+  }
+  const flat = new Map();
+  const dropped = [];
+  for (const alias of [...src.keys()].sort()) {
+    const walked = walkAliasChain(src, alias);
+    if (walked.cycle || walked.target === alias) dropped.push(alias);
+    else flat.set(alias, walked.target);
+  }
+  const out = [...flat.entries()].map(([alias, t]) => ({ alias, targetModelId: t }));
+  let changed = flat.size !== src.size || dropped.length > 0;
+  if (!changed) {
+    for (const [alias, t] of src) {
+      if (flat.get(alias) !== t) { changed = true; break; }
+    }
+  }
+  return { rows: out, changed, dropped };
+}
+
+/** 全部别名（价格表页展示 / WebDAV 同步导出 / 统计侧归并共用同一份事实源） */
 function listAliases() {
   return get().prepare("SELECT alias, target_model_id AS targetModelId FROM model_alias ORDER BY alias").all();
 }
 
-/** 增/改绑别名（同别名覆盖旧目标）；目标模型是否存在不强制（无价格时等于未配置，无害）。
- *  返回归并效果摘要：affected=该模型有 token 消耗的记录数，unresolved=归并后仍无价可套的记录数
- *  （口径同 listUnpricedModels）——目标缺少可匹配价格行时前端据此提示补价，
- *  避免「确认归并」后模型滞留未配置列表却无任何解释（issue #96） */
+/** 别名表 → Map(alias → 归并目标)。表只有几行，每次聚合现查即可（不做缓存，少一处脏数据源）；
+ *  空表返回空 Map，调用方据此完全跳过合并逻辑，无别名用户的查询路径与改动前逐字相同。 */
+function modelAliasMap() {
+  return aliasEdgeMap(get());
+}
+
+/** 归并名 → 该组的全部原始模型名（含自身）。
+ *  传合并后的组名或任一原始变体名都能得到整组，所以明细筛选与导出在两种入口下都捞全。
+ *  在 JS 层展开成 IN 列表而不是在 SQL 里 JOIN：条件形态不变（COUNT 与 SELECT 继续共用同一
+ *  whereStr），且筛选仍走 idx_record_model 索引。 */
+function expandModelGroup(name) {
+  const db = get();
+  const aliasOf = db.prepare("SELECT target_model_id AS t FROM model_alias WHERE alias = ?").get(name);
+  const target = aliasOf ? aliasOf.t : name;
+  const members = db.prepare("SELECT alias FROM model_alias WHERE target_model_id = ? ORDER BY alias").all(target);
+  return [target, ...members.map((m) => m.alias).filter((x) => x !== target)];
+}
+
+/** 归并效果统计（addAlias 与价格表「并入…」弹窗共用，口径必须一致，否则提示与实算分叉）：
+ *  affected=该写法有 token 消耗且参与计费口径的记录数，
+ *  unresolved=归并后仍无价可套的记录数（口径同 listUnpricedModels），
+ *  targetKnown=归并目标在价格表里有没有任何版本行（拼错目标名时给出明确提示，issue #96 的姊妹场景） */
+function aliasEffect(db, aliasModelId, targetModelId) {
+  const billable = `(${QUOTA_SOURCES_SQL})`;
+  const affected = db.prepare(
+    `SELECT COUNT(*) AS c FROM usage_record WHERE model_id = ? AND (input_tokens + output_tokens + reasoning_tokens) > 0 AND ${billable}`
+  ).get(aliasModelId).c;
+  ensurePriceSegments(db); // 上一步的别名写入已使段闸门失配，不对账就会数到旧段
+  const unresolved = db.prepare(
+    `SELECT COUNT(*) AS c FROM v_record_cost WHERE model_id = ? AND price_id IS NULL AND (input_tokens + output_tokens + reasoning_tokens) > 0 AND ${billable}`
+  ).get(aliasModelId).c;
+  const targetKnown = !!db.prepare("SELECT 1 FROM model_price WHERE model_id = ? LIMIT 1").get(targetModelId);
+  return { affected, unresolved, targetKnown };
+}
+
+/** 增/改绑别名（同别名覆盖旧目标）。目标模型是否存在不强制（无价格时等于未配置，无害）。
+ *  两件事保证「一层解析即完全解析」这个不变量真的成立：
+ *  ① 目标是「本身已被归并的模型」时自动折到链尾（旧版直接绑一层，链上的记录会静默按中间层价格计）；
+ *  ② 目标变成别名后，原本归并到它的其它写法一起改指链尾（否则 b→a 这类边会在 a 被降级成别名时
+ *     突然变成两层链，等于把同一个 bug 换个方向再引入一次）。
+ *  会把链闭合成环的归并直接拒绝（旧版允许，结果是被归并的模型自己反而整组失价）。
+ *  @returns {{affected:number, unresolved:number, targetKnown:boolean, targetModelId:string, foldedFrom:string|null, moved:number}} */
 function addAlias(alias, targetModelId) {
   const a = String(alias || "").trim();
   const t = String(targetModelId || "").trim();
   if (!a || !t) throw new Error("别名与归并目标都不能为空");
   if (a === t) throw new Error("归并目标不能是模型自身");
   const db = get();
-  db.prepare(
+  const chain = walkAliasChain(aliasEdgeMap(db), t, [a]);
+  if (chain.cycle) throw new Error(`归并会形成环：${chain.path.join(" → ")}，请改选链尾的模型名`);
+  const target = chain.target;
+  // 链上的中间节点（含 alias 自己）不再是任何边的终点：把它们名下其它写法一起迁到链尾
+  const rewire = [...new Set([a, ...chain.path])].filter((x) => x !== target);
+  const upsert = db.prepare(
     "INSERT INTO model_alias (alias, target_model_id) VALUES (?, ?) ON CONFLICT(alias) DO UPDATE SET target_model_id = excluded.target_model_id"
-  ).run(a, t);
+  );
+  const move = db.prepare("UPDATE model_alias SET target_model_id = ? WHERE alias <> ? AND target_model_id = ?");
+  db.exec("BEGIN");
+  let moved = 0;
+  try {
+    upsert.run(a, target);
+    for (const from of rewire) moved += move.run(target, a, from).changes;
+    db.exec("COMMIT");
+  } catch (e) {
+    try { db.exec("ROLLBACK"); } catch { /* 事务已自己结束 */ }
+    throw e;
+  }
   // 归并影响全部历史费用，与改价同一条 LWW 时钟：多设备同步时后改的一方生效
   setMeta("prices_local_updated", String(Date.now()));
   // 别名归并直接改写 v_record_cost 的 model_id 归并结果，聚合缓存整体失效
   _invalidateAggCache();
-  const billable = `(${QUOTA_SOURCES_SQL})`;
-  const affected = db.prepare(
-    `SELECT COUNT(*) AS c FROM usage_record WHERE model_id = ? AND (input_tokens + output_tokens + reasoning_tokens) > 0 AND ${billable}`
-  ).get(a).c;
-  ensurePriceSegments(db); // 上一步的别名写入已使段闸门失配，不对账就会数到旧段
-  const unresolved = db.prepare(
-    `SELECT COUNT(*) AS c FROM v_record_cost WHERE model_id = ? AND price_id IS NULL AND (input_tokens + output_tokens + reasoning_tokens) > 0 AND ${billable}`
-  ).get(a).c;
-  return { affected, unresolved };
+  return { ...aliasEffect(db, a, target), targetModelId: target, foldedFrom: target !== t ? t : null, moved };
 }
 
 /** 取消归并 */
@@ -1117,6 +1257,19 @@ function removeAlias(alias) {
   get().prepare("DELETE FROM model_alias WHERE alias = ?").run(String(alias || "").trim());
   setMeta("prices_local_updated", String(Date.now()));
   _invalidateAggCache();
+}
+
+/** 某模型名的用量摘要（价格表行「并入…」弹窗用：该行不在未配置列表里，拿不到记录数/Token/最早日） */
+function modelUsageStats(modelId) {
+  const m = String(modelId || "").trim();
+  if (!m) return { records: 0, tokens: 0, firstSeen: 0 };
+  const row = get().prepare(
+    `SELECT COUNT(*) AS records,
+            COALESCE(SUM(input_tokens + output_tokens + reasoning_tokens), 0) AS tokens,
+            COALESCE(MIN(started_at), 0) AS firstSeen
+     FROM usage_record WHERE model_id = ?`
+  ).get(m);
+  return { records: row.records, tokens: row.tokens, firstSeen: row.firstSeen };
 }
 
 function priceRow(row) {
@@ -1234,18 +1387,16 @@ function replacePrices(prices, clockMs, aliases) {
         source
       );
     }
-    // 别名整表替换（与价格同一 LWW 生命周期）；畸形行（缺字段 / 自归并 / 重复别名）跳过。
+    // 别名整表替换（与价格同一 LWW 生命周期）；行清洗与链折叠交给 normalizeAliasRows，
+    // 与本机写入（addAlias）、历史迁移（schema 14）走同一个定义，三处不可能分叉。
     // 远端 payload 未携带 aliases（旧版客户端格式）时不删除，保住本机归并映射
     if (aliases !== undefined) {
       db.prepare("DELETE FROM model_alias").run();
       const astmt = db.prepare("INSERT INTO model_alias (alias, target_model_id) VALUES (?, ?)");
-      const seenAlias = new Set();
-      for (const a of Array.isArray(aliases) ? aliases : []) {
-        if (!a || typeof a.alias !== "string" || !a.alias) continue;
-        const t = typeof a.targetModelId === "string" ? a.targetModelId.trim() : "";
-        if (!t || t === a.alias || seenAlias.has(a.alias)) continue;
-        seenAlias.add(a.alias);
-        astmt.run(a.alias, t);
+      const cleaned = normalizeAliasRows(Array.isArray(aliases) ? aliases : []);
+      for (const a of cleaned.rows) astmt.run(a.alias, a.targetModelId);
+      if (cleaned.dropped.length) {
+        addLog("merge", "warn", `远端价格表携带的模型归并存在环，已忽略 ${cleaned.dropped.length} 条`, cleaned.dropped.join(" / "));
       }
     }
     setMeta("prices_local_updated", String(Math.floor(Number(clockMs) || Date.now())));
@@ -1616,6 +1767,9 @@ function _getTrendImpl(mode, days, targetDeviceId = null, source = null, day = n
       : [day, ...scope.params]
     : [nowMs() - days * 86400000, ...scope.params];
   const cacheCond = cacheScopeSql();
+  // 趋势图的按模型拆分与排行榜同口径：按归并后的名字聚合，否则两处数字对不上
+  const trendAlias = modelAliasMap();
+  const modelOf = (m) => trendAlias.get(m) || m;
   const detail = get().prepare(
     `SELECT ${bucketExpr} AS bucket, model_id AS model,
             SUM(input_tokens + output_tokens${extra} + ${creditsAsTokensSql()}) AS total,
@@ -1635,7 +1789,7 @@ function _getTrendImpl(mode, days, targetDeviceId = null, source = null, day = n
       e = { bucket: r.bucket, total: 0, inputTokens: 0, cacheReadTokens: 0, cacheInput: 0, cacheRead: 0, models: {} };
       byBucket.set(r.bucket, e);
     }
-    const model = r.model || "未知模型";
+    const model = modelOf(r.model || "未知模型");
     e.total += r.total || 0;
     e.inputTokens += r.inputTokens || 0;
     e.cacheReadTokens += r.cacheReadTokens || 0;
@@ -1745,6 +1899,30 @@ function _getHeatmapImpl(mode, startDate, endDate, targetDeviceId = null, source
   }));
 }
 
+/** 把「按原始模型名分组」的聚合行折叠到「按归并后模型名分组」：可加列逐项相加，
+ *  命中率用相加后的分子/分母重算（绝不能对命中率取平均），最后按 token 重新降序
+ *  —— SQL 里的 ORDER BY 排的是折叠前的单名序。 */
+function foldAggregateRows(rows, resolve) {
+  const SUM_COLS = ["total", "inputTokens", "outputTokens", "reasoningTokens", "cacheReadTokens",
+    "cacheCreationTokens", "credits", "count", "cacheDomainInput", "cacheDomainRead"];
+  const out = new Map();
+  for (const r of rows) {
+    const k = resolve(r.k);
+    let e = out.get(k);
+    if (!e) {
+      e = { ...r, k, variants: 0 };
+      for (const c of SUM_COLS) e[c] = 0;
+      out.set(k, e);
+    }
+    for (const c of SUM_COLS) e[c] += Number(r[c]) || 0;
+    if (r.k === k && r.kName) e.kName = r.kName; // 展示名优先取「目标名自己那一行」
+    e.variants += 1;
+  }
+  return [...out.values()].sort((a, b) => b.total - a.total);
+}
+
+/** 维度聚合（排行榜 / 费用榜 / TOP 列表共用）。
+ *  dim="model" 时按**归并后**的模型名分组（见下方折叠注释）；其他维度与归并无关。 */
 function getAggregate(mode, dim, from, to, source = null, deviceId = null) {
   // 设备维度按 device_id 分组，避免两台同名电脑被合并；展示名取 device_name（同 ID 行名一致，upsertDevice 已保证）
   const isDevice = dim === "device";
@@ -1780,14 +1958,22 @@ function getAggregate(mode, dim, from, to, source = null, deviceId = null) {
        ${source ? "AND source = ?" : ""}
      GROUP BY k, cur`
   ).all(from, from, to, to, ...(source ? [source] : []));
+  // 模型维度：把归并的变体名折成一行（计费侧早已按目标价算，这里补上分组侧，否则同一模型的
+  // sn-xxx / xxx-sg 各占一行、排行榜看不出真实用量）。折叠只做在 JS 层：token 侧与费用侧
+  // 因此共用同一个键函数，两遍结果不可能对不上；无别名时 resolve 是恒等、整段跳过，
+  // 查询路径与折叠前的实现逐字相同（不让大多数用户为少数人的归并付 join 代价）。
+  const amap = dim === "model" ? modelAliasMap() : null;
+  const resolve = amap && amap.size ? (k) => amap.get(k) || k : (k) => k;
   const costByKey = new Map();
   for (const r of costRows) {
-    if (!costByKey.has(r.k)) costByKey.set(r.k, { s: 0, unpriced: 0 });
-    const e = costByKey.get(r.k);
+    const k = resolve(r.k);
+    if (!costByKey.has(k)) costByKey.set(k, { s: 0, unpriced: 0 });
+    const e = costByKey.get(k);
     e.s += toDisplay(r.s, r.cur);
     e.unpriced += r.unpriced;
   }
-  return rows.map((r) => {
+  const merged = amap && amap.size ? foldAggregateRows(rows, resolve) : rows;
+  return merged.map((r) => {
     const e = costByKey.get(r.k) || { s: 0, unpriced: 0 };
     return {
       key: r.kName || r.k,
@@ -1799,6 +1985,8 @@ function getAggregate(mode, dim, from, to, source = null, deviceId = null) {
       credits: r.credits || 0,
       totalTokens: r.total,
       count: r.count,
+      // 归并进来的原始写法数（>1 才给，前端据此标「N 种写法」，避免用户以为别的模型消失了）
+      variants: r.variants > 1 ? r.variants : undefined,
       cacheHitRate: cacheCond && r.cacheDomainInput > 0 ? r.cacheDomainRead / r.cacheDomainInput : null,
       cost: e.s,
       unpricedRecords: e.unpriced,
@@ -1807,13 +1995,23 @@ function getAggregate(mode, dim, from, to, source = null, deviceId = null) {
 }
 
 /** 维度取值列表（明细页下拉选项）：只 GROUP BY 走覆盖索引，不触碰计费视图与全量 SUM；
- *  按出现次数降序（常用值在前，与原 getAggregate 下拉的「热的在前」顺序一致），空值原样保留 */
+ *  按出现次数降序（常用值在前，与原 getAggregate 下拉的「热的在前」顺序一致），空值原样保留。
+ *  model 维度返回**归并后**的名字（与排行榜、明细筛选一致：下拉里给一个 deepseek-v4.1-flash，
+ *  选中后 expandModelGroup 把它展开成整组，变体名的记录一条不漏） */
 function getDimensions(dim, source = null) {
   const col = dim === "provider" ? "provider_id" : dim === "source" ? "source" : "model_id";
   const rows = get().prepare(
     `SELECT ${col} AS k, COUNT(*) AS c FROM usage_record${source ? " WHERE source = ?" : ""} GROUP BY k ORDER BY c DESC, k ASC`
   ).all(...(source ? [source] : []));
-  return rows.map((r) => r.k);
+  if (dim !== "model") return rows.map((r) => r.k);
+  const amap = modelAliasMap();
+  if (!amap.size) return rows.map((r) => r.k);
+  const cnt = new Map();
+  for (const r of rows) {
+    const k = amap.get(r.k) || r.k;
+    cnt.set(k, (cnt.get(k) || 0) + r.c);
+  }
+  return [...cnt.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).map((e) => e[0]);
 }
 
 /** 行 → UsageRecord（camelCase）；cost* 字段仅来自 v_record_cost 的查询（getRecordsByDay 无此列，导出 undefined） */
@@ -1825,6 +2023,8 @@ function rowToRecord(row) {
     source: row.source,
     providerId: row.providerId,
     modelId: row.modelId,
+    // 「归并到」不在此填充：它是对别名表的派生，导出要扫全表，逐行相关子查询会把 7 行小表
+    // 点查重复几万遍。统一由 attachModelGroup 在取完行后一次映射（与统计侧同一份事实源）
     variant: row.variant ?? undefined,
     taskType: row.taskType ?? undefined,
     sessionId: row.sessionId ?? undefined,
@@ -1856,6 +2056,18 @@ function getRecordDays(deviceId) {
   ).all(deviceId).map((r) => r.day);
 }
 
+/** 给明细行贴「归并到」列（原始模型名保留在 modelId，供与源客户端账单对账）。
+ *  无归并时原样返回，不产生任何额外开销。 */
+function attachModelGroup(records) {
+  const amap = modelAliasMap();
+  if (!amap.size) return records;
+  for (const r of records) {
+    const g = amap.get(r.modelId);
+    if (g) r.modelGroup = g;
+  }
+  return records;
+}
+
 /** 某设备某 UTC 日的全部记录（升序），返回 UsageRecord 结构 */
 function getRecordsByDay(deviceId, day) {
   const m = String(day || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
@@ -1883,7 +2095,6 @@ function buildRecordFilter(filter = {}) {
     ["started_at <= ?", filter.to],
     ["device_id = ?", filter.deviceId],
     ["source = ?", filter.source],
-    ["model_id = ?", filter.model],
     ["provider_id = ?", filter.provider],
     ["status = ?", filter.status],
   ];
@@ -1892,6 +2103,15 @@ function buildRecordFilter(filter = {}) {
       clauses.push(clause);
       params.push(val);
     }
+  }
+  // 模型条件按「归并组」展开：明细下拉里给的是归并后的名字，选中必须把组内全部变体名一起捞回，
+  // 否则排行榜那一行的数字与点进明细看到的条数对不上。传原始变体名同样命中整组
+  // （expandModelGroup 先解析到目标再取全组），从其它入口带名字进来也不会漏。
+  // 无归并时展开结果就是它自己，SQL 形态与逐条精确匹配时完全相同。
+  if (filter.model !== null && filter.model !== undefined && filter.model !== "") {
+    const group = expandModelGroup(filter.model);
+    clauses.push(group.length > 1 ? `model_id IN (${group.map(() => "?").join(",")})` : "model_id = ?");
+    params.push(...group);
   }
   return { whereStr: clauses.length ? ` WHERE ${clauses.join(" AND ")}` : "", params };
 }
@@ -1921,6 +2141,7 @@ function getRecords(filter = {}) {
       if (r.costNative != null && r.costCurrency) r.costDisplay = toDisplay(r.costNative, r.costCurrency);
       return r;
     });
+  attachModelGroup(records);
 
   return { records, total };
 }
@@ -1935,13 +2156,15 @@ function fmtLocal(ms) {
 
 function allRecords(filter = {}) {
   const { whereStr, params } = buildRecordFilter(filter);
-  return costDb().prepare(`${RECORD_SELECT}${whereStr} ORDER BY started_at ASC`)
-    .all(...params)
-    .map(rowToRecord)
-    .map((r) => {
-      if (r.costNative != null && r.costCurrency) r.costDisplay = toDisplay(r.costNative, r.costCurrency);
-      return r;
-    });
+  return attachModelGroup(
+    costDb().prepare(`${RECORD_SELECT}${whereStr} ORDER BY started_at ASC`)
+      .all(...params)
+      .map(rowToRecord)
+      .map((r) => {
+        if (r.costNative != null && r.costCurrency) r.costDisplay = toDisplay(r.costNative, r.costCurrency);
+        return r;
+      })
+  );
 }
 
 /** 导出 CSV；返回 { content, count }，count 用于空结果提示 */
@@ -1955,9 +2178,11 @@ function exportCsv(filter = {}) {
     return s;
   };
   // 费用列按显示币种保留 6 位小数（单条记录费用常为小额，4 位以内会大量截断为 0）
-  const head = "时间,设备,软件源,模型,供应商,输入,输出,推理,缓存命中,缓存写入,状态,费用";
+  // 「模型」列是客户端里的原始写法，「归并到」列是计费与统计采用的名字：导出数据要能同时
+  // 对上源客户端账单与本页排行榜，所以两列都给，不用合并后的名字替换原始名
+  const head = "时间,设备,软件源,模型,归并到,供应商,输入,输出,推理,缓存命中,缓存写入,状态,费用";
   const rows = records.map((r) =>
-    [fmtLocal(r.startedAt), r.deviceName, r.source, r.modelId, r.providerId,
+    [fmtLocal(r.startedAt), r.deviceName, r.source, r.modelId, r.modelGroup || "", r.providerId,
      r.inputTokens, r.outputTokens, r.reasoningTokens, r.cacheReadTokens, r.cacheCreationTokens, r.status,
      r.priced ? (r.costDisplay ?? 0).toFixed(6) : ""]
       .map(esc).join(",")
@@ -2039,7 +2264,7 @@ module.exports = {
   setBillingFx,
   savePrice, deleteModelPrices,
   listAllPrices, listCurrentPrices, listPriceVersions, listUnpricedModels,
-  listAliases, addAlias, removeAlias,
+  listAliases, addAlias, removeAlias, modelUsageStats, expandModelGroup, normalizeAliasRows,
   replacePrices, applyRemotePricing, applySourcePricing, countSourcePrices,
   // 价格段（schema 13）：状态查询 / 强制重建，供对账脚本与诊断用
   priceSegmentStatus, rebuildPriceSegments, ensurePriceSegments,

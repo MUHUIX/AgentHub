@@ -153,6 +153,7 @@ function openRecord(r: UsageRecord) {
     { k: "记录 ID", v: r.id },
     { k: "时间", v: formatDateTime(r.startedAt) },
     { k: "模型", v: r.modelId },
+    ...(r.modelGroup ? [{ k: "归并到", v: r.modelGroup }] : []),
     { k: "供应商", v: r.providerId },
     { k: "变体 variant", v: r.variant || "—" },
     { k: "会话 session_id", v: r.sessionId || "—" },
@@ -202,7 +203,7 @@ const totalPages = () => Math.max(1, Math.ceil(usage.recordsTotal / pageSize));
             @update:model-value="pickTo"
           />
         </div>
-        <div class="f-group"><label>模型</label>
+        <div class="f-group"><label title="做过归并的模型在此只出现归并后的名字；选中会把组内全部变体名的记录一起筛出">模型</label>
           <el-select :model-value="filter.model || ''" placeholder="全部模型" popper-class="glass-popper" class="f-el-select" @update:model-value="pickModel">
             <el-option value="" label="全部模型" />
             <el-option v-for="m in modelOptions" :key="m" :value="m" :label="m" />
@@ -247,7 +248,11 @@ const totalPages = () => Math.max(1, Math.ceil(usage.recordsTotal / pageSize));
           <tbody>
             <tr v-for="(r, i) in usage.records" :key="r.id" :style="{ '--i': i }" @click="openRecord(r)">
               <td class="mono">{{ formatDateTime(r.startedAt) }}</td>
-              <td class="mono">{{ r.modelId }}</td>
+              <td class="mono">
+                {{ r.modelId }}
+                <!-- 模型列一律是客户端里的原始写法（要与源客户端账单对得上）；归并目标只做标注 -->
+                <span v-if="r.modelGroup" class="mg" :title="`已归并到 ${r.modelGroup}：按该模型的价格计费，模型排行与趋势里合成一行`">↳ {{ r.modelGroup }}</span>
+              </td>
               <td>{{ r.providerId }}</td>
               <td class="num mono">{{ formatToken(r.inputTokens) }}</td>
               <td class="num mono">{{ formatToken(r.outputTokens) }}</td>
@@ -366,5 +371,13 @@ const totalPages = () => Math.max(1, Math.ceil(usage.recordsTotal / pageSize));
   font-family: var(--font-mono, monospace);
   min-width: 0;
   word-break: break-all;
+}
+/* 模型列的「已归并到」标注：与原始名同一行，不撑高表格行 */
+.mg {
+  margin-left: 6px;
+  font-size: 10.5px;
+  font-weight: 400;
+  color: var(--text-3);
+  white-space: nowrap;
 }
 </style>

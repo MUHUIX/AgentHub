@@ -117,6 +117,7 @@ const ALLOWED_COMMANDS = new Set([
   "list_aliases",
   "add_alias",
   "remove_alias",
+  "get_model_stats",
   "pull_pricing_source",
   "get_pricing_sources_status",
   // 数据目录与缓存（用量模块自己的数据目录，与框架 get_data_dir 区分开）

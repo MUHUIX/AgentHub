@@ -17,7 +17,10 @@ export interface UsageRecord {
   deviceName: string; // 用户起的电脑名
   source: string; // 软件源："zcode" | "raccoon" | "mimo" | "codex" | "dsh" | "workbuddy" | "workbuddy-ai" | "reasonix" | "codebuddy" | "qoder" | "qoder-cn" | "loomy" | ...
   providerId: string; // 供应商
-  modelId: string; // 具体模型
+  modelId: string; // 具体模型（客户端原始写法，永不被归并改写：明细与导出要能对上源客户端账单）
+  /** 归并目标模型名（仅 getRecords / 导出返回；未归并时 undefined）。
+   *  计费与模型维度统计按它合成一行，原始名保留在 modelId */
+  modelGroup?: string;
   variant?: string; // 变体（reasoning 档位 low/max/high）
   taskType?: string;
   sessionId?: string;
@@ -55,7 +58,7 @@ export const TOTAL_MODES: Record<TotalMode, { label: string; desc: string }> = {
 
 /** 聚合结果（某维度下的分项统计） */
 export interface AggregateRow {
-  key: string; // 维度键（模型名 / 供应商名 / 设备名 / 日期）
+  key: string; // 维度键（模型名 / 供应商名 / 设备名 / 日期）；模型维度是**归并后**的目标模型名
   inputTokens: number;
   outputTokens: number;
   reasoningTokens: number;
@@ -68,6 +71,9 @@ export interface AggregateRow {
   cacheHitRate?: number | null;
   cost: number; // 费用（显示币种，Antigravity 配额点不计入）
   unpricedRecords: number; // 未配置价格的记录条数
+  /** 该行为多少个原始模型写法合成（仅模型维度且 >1 时返回）：前端据此标「N 种写法」，
+   *  让用户知道别的变体名是被归并进来而不是消失了 */
+  variants?: number;
 }
 
 /** 总览摘要 */
@@ -365,7 +371,10 @@ export interface UnpricedModel {
   firstSeen: number;
 }
 
-/** 模型别名（归并计费）：alias 的用量按 targetModelId 的价格计费 */
+/** 模型别名（归并）：alias 的用量按 targetModelId 的价格计费，并在模型维度的统计里合成一行。
+ *  不变量：alias 永远直接指向链尾，即 alias 本身不会是任何 alias（写入侧折叠、成环直接拒绝），
+ *  所以计费视图与价格段的「一层解析」就等于完全解析。旧版允许链与环，会把记录静默算成
+ *  中间层的价格、或让被归并的模型整组失价，历史脏数据在 schema 14 迁移里清洗。 */
 export interface ModelAlias {
   alias: string;
   targetModelId: string;

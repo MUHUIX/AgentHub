@@ -189,7 +189,9 @@ function goBilling() {
             <tbody>
               <tr v-for="(r, i) in rank" :key="r.key" :style="{ '--i': i }">
                 <td class="rank-cell mono">{{ i + 1 }}</td>
-                <td class="mono">{{ r.key }}</td>
+                <td class="mono">
+                  {{ r.key }}<span v-if="r.variants" class="cg-merged" :title="`这一行由 ${r.variants} 种模型写法归并而成；原始写法在用量明细与导出 CSV 里逐条保留`">×{{ r.variants }}</span>
+                </td>
                 <td class="num mono">{{ formatInteger(r.count) }}</td>
                 <td class="num mono">{{ formatToken(r.totalTokens) }}</td>
                 <td class="num mono cost-col">
@@ -245,6 +247,8 @@ function goBilling() {
 .share .track { display: block; flex: 1; height: 5px; border-radius: 999px; background: var(--surface-3); overflow: hidden; }
 .share .fill { display: block; height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--accent-2), var(--accent-strong)); }
 .share .pct { font-size: 11px; color: var(--text-3); min-width: 44px; text-align: right; }
+/* 按模型时的归并标记：×N 表示这一行由 N 种写法合成（悬停说明，明细里原始写法逐条保留） */
+.cg-merged { font-size: 10.5px; color: var(--text-3); margin-left: 4px; cursor: help; border-bottom: 1px dashed var(--border); }
 .footnote-card { padding: 14px 20px; }
 .caliper { display: flex; align-items: flex-start; gap: 10px; font-size: 12px; color: var(--text-3); line-height: 1.7; }
 .caliper svg { width: 15px; height: 15px; flex-shrink: 0; margin-top: 2px; color: var(--text-3); }

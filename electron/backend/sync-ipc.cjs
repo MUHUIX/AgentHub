@@ -410,15 +410,22 @@ function registerSync(ctx) {
     }
   });
 
-  // 模型别名（归并计费）：用量里的变体模型名按目标模型的价格计费，历史费用随视图即时重算
+  // 模型别名（归并）：变体模型名按目标模型计费，并在模型维度的统计里合成一行，历史费用即时重算
   ipcMain.handle("add_alias", (_e, args) => {
     try {
       const r = db.addAlias(args.alias, args.targetModelId);
-      // 归并生效但目标无可匹配价格行时明说（模型会滞留未配置列表），别让用户以为「点了没反应」
-      let message = `已将 ${args.alias} 归并到 ${args.targetModelId}，历史费用已重算`;
-      if (r.affected === 0) message = `已将 ${args.alias} 归并到 ${args.targetModelId}（该模型暂无用量记录）`;
-      else if (r.unresolved > 0) message = `归并已生效，但仍有 ${r.unresolved} 条记录无价格可套用：目标模型缺少可匹配的价格行，请拉取价格或手动填价`;
-      return { ok: true, message };
+      const t = r.targetModelId;
+      // 消息分级：目标名拼错要说清「价格表里没这个模型」——旧版把它报成"暂无用量记录"，
+      // 用户以为归并成功，实际记录仍无价、模型滞留未配置列表（issue #96 同族）
+      let message = `已将 ${args.alias} 归并到 ${t}，历史费用已重算`;
+      // ① 选的目标自身已被归并 → 实际落到链尾；② 折叠会带着原本归并到中间层的其它写法一起走，
+      // 这两处连带变化都在用户的别名列表里看得见，不报出来就像"我点的不是这个"
+      if (r.foldedFrom) message += `（你选的 ${r.foldedFrom} 自身已被归并，这里直接指向链尾）`;
+      if (r.moved) message += `；另有 ${r.moved} 个写法随之一并指向 ${t}`;
+      if (!r.targetKnown) message += "；注意：价格表里没有该模型的任何价格版本，这批记录仍按未配置计，请先拉取价格或手动填价";
+      else if (r.affected === 0) message += "；该模型暂无用量记录";
+      else if (r.unresolved > 0) message += `；仍有 ${r.unresolved} 条记录无价格可套用，请拉取价格或手动填价`;
+      return { ok: true, message, ...r };
     } catch (e) {
       return { ok: false, message: e.message };
     }
@@ -432,6 +439,8 @@ function registerSync(ctx) {
     }
   });
   ipcMain.handle("list_aliases", () => db.listAliases());
+  // 价格表行「并入…」要显示记录数/Token/最早日：该行不在未配置列表里，前端手上没有这些数
+  ipcMain.handle("get_model_stats", (_e, args) => db.modelUsageStats(args.modelId));
 
   // ===== 其它 =====
   ipcMain.handle("sync_open_data_dir", async () => {

@@ -194,7 +194,7 @@ Under **Configure · Usage stats** you can toggle each source and point it at a 
 | Overview | KPI cards, yearly heatmap, usage trend (hourly for today), and per-machine breakdown |
 | Records | Filter by source / model / project, page through entries, export to CSV |
 | Cost | Cost converted from model prices; configure prices under Billing rules first |
-| Billing rules | Model price table, remote price sources, model alias merging (variant names billed at the target price) |
+| Billing rules | Model price table, remote price sources, model merging (fold channel variants like `sn-glm-5-3-flash` into the main model: billed at the target's price and shown as a single row in the rankings, trend and detail views, while the original client-side name is kept in the detail rows and CSV export) |
 | Sync log | Time, window, row count and result of every sync — the first place to look when something is off |
 
 ### Sync cadence

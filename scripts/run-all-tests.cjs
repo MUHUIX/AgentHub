@@ -58,6 +58,9 @@ const EXTRA_FILES = [
   // 缓存命中率口径回归：取不到缓存拆分的源（如商汤小浣熊）显示「-」、不计入「全部」平均，
   // summary/trend/heatmap/deviceBreakdowns 四处同口径（2026-11-04 需求）
   "tools/usage-cache-scope-selftest.cjs",
+  // 模型归并回归：计费解析链（含链式折叠与成环拒绝）、归并不变量清洗、
+  // 以及模型维度统计是否真的按归并后分组（排行榜/下拉/明细筛选/CSV 四处同口径）
+  "tools/usage-alias-merge-selftest.cjs",
 ];
 
 const targets = [

@@ -123,6 +123,8 @@ function onKeydown(e: KeyboardEvent) {
 }
 
 const totalSum = computed(() => rows.value.reduce((a, r) => a + (r.totalTokens || 0), 0));
+/** 被归并进来的额外写法数（variants-1 求和）：让「共 N 个模型」不会被误读成「只有 N 个名字出现过」 */
+const mergedVariants = computed(() => rows.value.reduce((a, r) => a + Math.max(0, (r.variants || 1) - 1), 0));
 
 function hitText(r: AggregateRow): string {
   return r.cacheHitRate != null ? formatPercent(r.cacheHitRate) : "-";
@@ -153,7 +155,7 @@ function hitText(r: AggregateRow): string {
           <span class="mrm-range-sep">→</span>
           <input type="date" class="mrm-date" v-model="rangeEnd" :max="todayStr" :min="rangeStart" @change="onRangeChange" />
         </template>
-        <div v-if="timeWindow" class="mrm-total">共 {{ rows.length }} 个模型 · 合计 {{ formatToken(totalSum) }}</div>
+        <div v-if="timeWindow" class="mrm-total">共 {{ rows.length }} 个模型<template v-if="mergedVariants"> · 含归并进来的 {{ mergedVariants }} 种写法</template> · 合计 {{ formatToken(totalSum) }}</div>
       </div>
 
       <div class="mrm-body">
@@ -194,7 +196,7 @@ function hitText(r: AggregateRow): string {
               <span class="mrm-rank" :class="{ top: i < 3 }">{{ i + 1 }}</span>
               <div class="mrm-model">
                 <div class="mrm-name" :title="r.key || '未知模型'">{{ r.key || "未知模型" }}</div>
-                <div class="mrm-split">输入 {{ formatToken(r.inputTokens) }} · 输出 {{ formatToken(r.outputTokens) }} · 缓存读 {{ formatToken(r.cacheReadTokens) }}</div>
+                <div class="mrm-split">输入 {{ formatToken(r.inputTokens) }} · 输出 {{ formatToken(r.outputTokens) }} · 缓存读 {{ formatToken(r.cacheReadTokens) }}<template v-if="r.variants"> · <span class="mrm-merged" :title="`这一行由 ${r.variants} 种模型写法归并而成；原始写法在用量明细与导出 CSV 里逐条保留，归并可在计费规则页取消`">归并 {{ r.variants }} 写法</span></template></div>
               </div>
               <div class="mrm-val mono">{{ formatToken(r.totalTokens) }}</div>
               <div class="mrm-val mono" :class="{ dim: r.cacheHitRate == null }">{{ hitText(r) }}</div>
@@ -438,6 +440,12 @@ function hitText(r: AggregateRow): string {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+/* 归并标记：虚线下划线提示可悬停查看，不与模型名抢视觉重量 */
+.mrm-merged {
+  color: var(--text-2);
+  border-bottom: 1px dashed var(--border);
+  cursor: help;
 }
 .mrm-val {
   text-align: right;

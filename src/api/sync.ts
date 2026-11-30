@@ -132,8 +132,11 @@ export const deleteModelPrices = (providerId: string | null, modelId: string) =>
 export const getUnpricedModels = () => call<UnpricedModel[]>("get_unpriced_models");
 export const listAliases = () => call<ModelAlias[]>("list_aliases");
 export const addAlias = (alias: string, targetModelId: string) =>
-  call<{ ok: boolean; message: string }>("add_alias", { alias, targetModelId });
+  call<{ ok: boolean; message: string; affected?: number; unresolved?: number; targetKnown?: boolean; targetModelId?: string; foldedFrom?: string | null; moved?: number }>("add_alias", { alias, targetModelId });
 export const removeAlias = (alias: string) => call<{ ok: boolean; message: string }>("remove_alias", { alias });
+/** 某模型名的记录数 / Token / 最早记录日（价格表行发起「并入」时弹窗要显示，该行不在未配置列表里） */
+export const getModelStats = (modelId: string) =>
+  call<{ records: number; tokens: number; firstSeen: number }>("get_model_stats", { modelId });
 export const importPricesPreview = (source: "litellm" | "openrouter") =>
   call<ImportPreview>("import_prices_preview", { source });
 export const importPricesApply = (items: ImportPreviewItem[], effectiveFrom: number) =>

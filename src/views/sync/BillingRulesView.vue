@@ -11,6 +11,7 @@
 <script setup lang="ts">
 import { onMounted, ref, reactive, computed, watch } from "vue";
 import { useSyncStore } from "../../stores/sync";
+import { useUsageStore } from "../../stores/usage";
 import { formatToken, formatInteger, formatDateTime } from "../../composables/useFormat";
 import { toast as ElMessage } from "../../utils/toast";
 import * as api from "../../api/sync";
@@ -18,6 +19,9 @@ import type { PriceRow, PriceEntry, UnpricedModel, ImportPreview, ImportPreviewI
 import QMark from "../../components/QMark.vue";
 
 const app = useSyncStore();
+// 归并同时改写模型维度的统计（不只是价格），改完要把总览/趋势那一套口径静默重拉一次，
+// 否则用户回到总览看到的还是按变体名拆开的旧排行
+const usage = useUsageStore();
 
 // ===== 在线定价源：三套内置价格表（官方倍率预设 > models.dev > 远程价格表）=====
 // 链接内置在代码里（与后端 PRICING_SOURCES 一致），界面只展示域名，不需要用户填地址。
@@ -259,7 +263,12 @@ function tokenizeModel(name: string): string[] {
   return name.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
 }
 
-/** 归并候选（模型级去重）：命中关键字 > 0 的已配置模型按重合度排序在前 */
+/** 归并候选（模型级去重）。
+ *  两类模型不给当目标：① 本身已被归并的模型 —— 选中它就形成链，后端虽会折到链尾，
+ *  但候选里出现中间层名本身就是误导（旧版正是这条路径把记录静默算成了中间层的价格，
+ *  且 `deepseek-flash` 对 `x-deepseek-flash` 的关键字重合度比 `deepseek-v4.1-flash` 更高，
+ *  会被排到第一位并默认选中）；② 待归并模型自己（后端同样拒绝自归并，issue #98）。
+ *  只有「待生效」价格的模型仍收进候选但排在最后并标注：刚加完价还没生效是常态。 */
 interface MergeCandidate {
   modelId: string;
   hit: number; // 目标模型关键字被命中的个数
@@ -267,13 +276,17 @@ interface MergeCandidate {
   tokens: string[]; // 命中的关键字
   source?: string; // 目标现行价格的来源（手动/远程/内置），下拉里展示供选择参考
   exactOnly?: boolean; // 目标仅有供应商精确价（无通配价）——其它供应商记录归并后按估算价计
+  pending?: boolean; // 目标只有待生效价格（现行无价，归并后仍按未配置计，需要用户确认）
 }
 function mergeCandidates(aliasModelId: string): MergeCandidate[] {
   const src = new Set(tokenizeModel(aliasModelId));
+  const mergedAway = new Set(aliases.value.map((a) => a.alias));
+  const activeSet = new Set<string>();
   // 目标价格侧信息：来源（manual 优先展示）+ 是否「仅有」供应商精确价
   const meta = new Map<string, { source?: string; exact: boolean; generic: boolean }>();
   for (const p of prices.value) {
     if (!p.active) continue;
+    activeSet.add(p.modelId);
     const m = meta.get(p.modelId) || { exact: false, generic: false };
     if (p.source === "manual" || !m.source) m.source = p.source;
     if (p.providerId) m.exact = true;
@@ -281,22 +294,36 @@ function mergeCandidates(aliasModelId: string): MergeCandidate[] {
     meta.set(p.modelId, m);
   }
   const hits: MergeCandidate[] = [];
+  const pendHits: MergeCandidate[] = [];
   const missed: string[] = [];
+  const pendMissed: MergeCandidate[] = [];
   const seen = new Set<string>();
   for (const p of prices.value) {
-    // 排除待归并模型自身：同名价格行不构成归并目标（后端同样拒绝自归并，issue #98），
-    // 它的正确出路是把生效日期补到最早记录日（见 activePriceByModel / extendRowPriceBack）
-    if (!p.active || p.modelId === aliasModelId || seen.has(p.modelId)) continue;
+    // 排除待归并模型自身与「已是别名」的模型：它们都不构成可用的归并目标
+    if (p.modelId === aliasModelId || mergedAway.has(p.modelId) || seen.has(p.modelId)) continue;
+    // 同一模型已有现行价时，它的待生效版本行不单独成候选（目标就是那个模型本身）
+    const pendingOnly = !activeSet.has(p.modelId);
+    if (!p.active && !pendingOnly) continue;
     seen.add(p.modelId);
     const tokens = [...new Set(tokenizeModel(p.modelId))];
     const hitTokens = tokens.filter((t) => src.has(t));
     const info = meta.get(p.modelId);
-    if (hitTokens.length) hits.push({ modelId: p.modelId, hit: hitTokens.length, total: tokens.length, tokens: hitTokens, source: info?.source, exactOnly: !!(info?.exact && !info?.generic) });
+    const cand: MergeCandidate = {
+      modelId: p.modelId, hit: hitTokens.length, total: tokens.length, tokens: hitTokens,
+      source: info?.source ?? p.source, exactOnly: !!(info?.exact && !info?.generic), pending: pendingOnly || undefined,
+    };
+    if (pendingOnly) (hitTokens.length ? pendHits : pendMissed).push(cand);
+    else if (hitTokens.length) hits.push(cand);
     else missed.push(p.modelId);
   }
+  const byOverlap = (a: MergeCandidate, b: MergeCandidate) =>
+    b.hit / b.total - a.hit / a.total || b.total - a.total || a.modelId.localeCompare(b.modelId);
   // 命中占比高者优先；占比相同取关键字更多的（更精确，如 glm-5.3-flash 优于 glm-5.3）
-  hits.sort((a, b) => b.hit / b.total - a.hit / a.total || b.total - a.total || a.modelId.localeCompare(b.modelId));
-  return [...hits, ...missed.sort().map((m) => ({ modelId: m, hit: 0, total: 0, tokens: [] as string[], source: meta.get(m)?.source, exactOnly: !!(meta.get(m)?.exact && !meta.get(m)?.generic) }))];
+  hits.sort(byOverlap);
+  pendHits.sort(byOverlap);
+  // 无关键字命中的现行价模型与「只有待生效价格」的模型一律排到最后（下拉里仍可选，只是不该被默认选中）
+  const missedRows: MergeCandidate[] = missed.sort().map((m) => ({ modelId: m, hit: 0, total: 0, tokens: [] as string[], source: meta.get(m)?.source, exactOnly: !!(meta.get(m)?.exact && !meta.get(m)?.generic) }));
+  return [...hits, ...missedRows, ...pendHits, ...pendMissed];
 }
 
 /** 价格表里的同名现行行（按 modelId 取首个：通配组在前、来源优先级已由 listCurrentPrices 排好）。
@@ -323,31 +350,55 @@ const mergeModal = reactive({
   firstSeen: 0,
   candidates: [] as MergeCandidate[],
   selfPrice: null as PriceRow | null, // 本模型的现行价格行（存在 = 应走「补生效日期」，而不是归并）
+  fromPriceTable: false, // 入口是价格表行：用户已明确要归并，不再置顶「补生效日期」块
   target: "",
   submitting: false,
   extending: false,
   error: "",
 });
 
-function openMerge(u: UnpricedModel) {
-  mergeModal.aliasModelId = u.modelId;
-  mergeModal.records = u.records;
-  mergeModal.tokens = u.tokens;
-  mergeModal.firstSeen = u.firstSeen;
-  mergeModal.candidates = mergeCandidates(u.modelId);
-  mergeModal.selfPrice = activePriceByModel.value.get(u.modelId) || null;
-  // 自有现行价格时不再默认选中「最像的」其它模型：自动归并过去会改错计费口径；
-  // 正确动作是给自有价格补生效日期，归并目标需用户显式改选
-  mergeModal.target = mergeModal.selfPrice ? "" : mergeModal.candidates[0]?.modelId || "";
+/** 打开归并弹窗（未配置列表与价格表两个入口共用）。
+ *  forceMerge = 从价格表「并入…」进来：那里每行都有现行价，selfPrice 存在会把弹窗变成
+ *  「你其实该补生效日期」的说教，而用户已经明确表达了要归并 —— 此时只保留归并动作。 */
+function openMergeFor(modelId: string, records: number, tokens: number, firstSeen: number, forceMerge: boolean) {
+  mergeModal.aliasModelId = modelId;
+  mergeModal.records = records;
+  mergeModal.tokens = tokens;
+  mergeModal.firstSeen = firstSeen;
+  mergeModal.candidates = mergeCandidates(modelId);
+  mergeModal.selfPrice = forceMerge ? null : activePriceByModel.value.get(modelId) || null;
+  mergeModal.fromPriceTable = forceMerge;
+  // 默认选中只考虑「现行有价」的候选：只有待生效价格的模型归并后仍按未配置计，
+  // 不能替用户默认选一个算不出钱的出口
+  mergeModal.target = mergeModal.selfPrice
+    ? ""
+    : mergeModal.candidates.find((c) => !c.pending)?.modelId || "";
   mergeModal.error = "";
   mergeModal.show = true;
 }
 
-/** 是否为该别名的最优推荐（命中 > 0 即有资格标注「推荐」） */
-const bestMerge = computed(() => {
-  const c = mergeModal.candidates[0];
-  return c && c.hit > 0 ? c : null;
-});
+function openMerge(u: UnpricedModel) {
+  openMergeFor(u.modelId, u.records, u.tokens, u.firstSeen, false);
+}
+
+/** 价格表行的「并入…」：该行不在未配置列表里，记录数/Token/最早日要单独取一次 */
+async function openMergeFromPrice(p: PriceRow) {
+  let s = { records: 0, tokens: 0, firstSeen: 0 };
+  try {
+    s = await api.getModelStats(p.modelId);
+  } catch {
+    /* 取不到统计不拦归并，弹窗里显示 0 条 */
+  }
+  openMergeFor(p.modelId, s.records, s.tokens, s.firstSeen, true);
+}
+
+/** 最优推荐：现行有价且命中 > 0 才配「推荐」标注（只有待生效价的候选不能当默认，也不该被推荐） */
+const bestMerge = computed(() => mergeModal.candidates.find((c) => !c.pending && c.hit > 0) || null);
+
+/** 选中的目标只有待生效价格：归并后这批记录仍然无价可套，必须在弹窗里说破 */
+const mergeTargetPending = computed(() =>
+  mergeModal.candidates.some((c) => c.modelId === mergeModal.target && c.pending)
+);
 
 /** 「补生效日期」按钮文案：现行价确实晚于最早记录才说「提前」，否则说「补录」（供应商维度未覆盖的场景） */
 const extendLabel = computed(() => {
@@ -414,6 +465,7 @@ async function submitMerge() {
       // 提示走全局 toast：弹窗随即关闭，顶部 flash 会被遮罩挡住、3.6 秒自动消失，用户会以为「没反应」
       ElMessage.success(r.message || "已归并");
       mergeModal.show = false;
+      usage.refreshQuietly();
       await Promise.all([loadPrices(), loadAliases(), loadUnpriced()]);
     } else {
       mergeModal.error = r.message || "归并失败，请重试";
@@ -427,6 +479,11 @@ async function submitMerge() {
   }
 }
 
+/** 本模型自己已被归并到别处 → 它这一行的价格永远不参与计费。
+ *  统计合并后这现象更扎眼：模型排行里看不见它，价格表却还挂着一张用不到的价
+ *  （真实库里就有一条：deepseek-flash 归并到 deepseek-v4.1-flash 后，远程源仍给它自己补了价）。 */
+const aliasTargetOf = computed(() => new Map(aliases.value.map((a) => [a.alias, a.targetModelId])));
+
 /** 目标模型 → 归并到它的别名列表（价格表模型列下展示） */
 const aliasesByTarget = computed(() => {
   const m = new Map<string, ModelAlias[]>();
@@ -439,10 +496,13 @@ const aliasesByTarget = computed(() => {
 });
 
 async function removeAliasRow(a: ModelAlias) {
-  if (!window.confirm(`取消「${a.alias} → ${a.targetModelId}」的归并？\n\n取消后该模型回到未配置状态，相关记录费用按未配置处理（计 0）。`)) return;
+  if (!window.confirm(`取消「${a.alias} → ${a.targetModelId}」的归并？\n\n取消后该模型回到未配置状态，相关记录费用按未配置处理（计 0），模型排行里它也会拆回独立的一行。`)) return;
   const r = await api.removeAlias(a.alias);
   flash(r);
-  if (r.ok) await Promise.all([loadPrices(), loadAliases(), loadUnpriced()]);
+  if (r.ok) {
+    usage.refreshQuietly();
+    await Promise.all([loadPrices(), loadAliases(), loadUnpriced()]);
+  }
 }
 
 async function saveDraft(u: UnpricedModel) {
@@ -671,9 +731,13 @@ watch(() => app.activePage, (p) => {
             <tr v-for="p in prices" :key="p.id" :class="{ 'tr-unpriced': !p.active }">
               <td class="mono">
                 {{ p.modelId }}
+                <!-- 统计合并后这类行在排行榜里根本不会出现，价格表却还挂着一张永远用不到的价 -->
+                <div v-if="aliasTargetOf.get(p.modelId)" class="alias-line merged-away">
+                  <span>⚠ 已归并到 {{ aliasTargetOf.get(p.modelId) }}，本行价格不参与计费（要让它自己计价就先取消归并）</span>
+                </div>
                 <div v-for="a in aliasesByTarget.get(p.modelId)" :key="a.alias" class="alias-line">
                   <span>↳ {{ a.alias }}</span>
-                  <el-tooltip content="取消归并" placement="top">
+                  <el-tooltip :content="`取消「${a.alias}」的归并：取消后它按未配置计费，并在模型排行与明细下拉里拆回独立一行`" placement="top">
                     <button class="alias-del" @click="removeAliasRow(a)">×</button>
                   </el-tooltip>
                 </div>
@@ -703,6 +767,12 @@ watch(() => app.activePage, (p) => {
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
                   历史
                 </button>
+                <!-- 从价格表行发起归并：渠道变体名自己往往也有远程价，进不了「未配置」列表，
+                     旧版因此根本没有归并入口（只能先删价，下一轮又被价格源拉回来） -->
+                <button class="btn-link" @click="openMergeFromPrice(p)">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h6a4 4 0 0 1 4 4v7"/><path d="M11 13l3 4 3-4"/></svg>
+                  并入…
+                </button>
                 <button class="btn-link danger" @click="removeModel(p)">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>
                   删除
@@ -722,7 +792,7 @@ watch(() => app.activePage, (p) => {
     <!-- 未配置模型（从用量生成草稿） -->
     <div class="card" v-if="unpriced.length">
       <div class="card-head">
-        <h2>未配置价格的模型 <QMark text="来自本机真实用量；填写后保存即计价（生效日期默认该模型最早记录日，历史一并计入）。已有同名价格的行可「补生效日期」，渠道变体名可「归并」到已配置模型。" /></h2>
+        <h2>未配置价格的模型 <QMark text="来自本机真实用量；填写后保存即计价（生效日期默认该模型最早记录日，历史一并计入）。已有同名价格的行可「补生效日期」，渠道变体名可「归并」到已配置模型——归并既并价格，也把模型排行与明细里的行合成一条。" /></h2>
       </div>
       <div class="table-scroll">
         <table class="table">
@@ -935,24 +1005,25 @@ watch(() => app.activePage, (p) => {
         </button>
       </div>
       <div class="form-field" v-if="mergeModal.candidates.length">
-        <label>{{ mergeModal.selfPrice ? "或：归并到其它已配置模型（渠道变体名场景）" : "归并目标（该模型的全部记录按目标价格计费，生效日期不适用）" }}</label>
+        <label>{{ mergeModal.fromPriceTable ? "归并目标（本模型自己的价格不再用于这些记录，全部改按目标价格计费）" : mergeModal.selfPrice ? "或：归并到其它已配置模型（渠道变体名场景）" : "归并目标（该模型的全部记录按目标价格计费，生效日期不适用）" }}</label>
         <el-select v-model="mergeModal.target" class="f-el-select" popper-class="glass-popper" style="width: 100%" filterable>
           <el-option
             v-for="c in mergeModal.candidates"
             :key="c.modelId"
             :value="c.modelId"
-            :label="c.modelId + (c.hit > 0 ? ` · 命中 ${c.tokens.join(' / ')}` : '') + (c.source ? ` · ${sourceLabel[c.source] || c.source}` : '') + (c.exactOnly ? ' · 仅供应商精确价' : '')"
+            :label="c.modelId + (c.hit > 0 ? ` · 命中 ${c.tokens.join(' / ')}` : '') + (c.source ? ` · ${sourceLabel[c.source] || c.source}` : '') + (c.exactOnly ? ' · 仅供应商精确价' : '') + (c.pending ? ' · 仅待生效价格' : '')"
           />
         </el-select>
       </div>
-      <template v-if="!mergeModal.selfPrice">
+      <template v-if="!mergeModal.selfPrice && !mergeModal.fromPriceTable">
         <p v-if="bestMerge" class="m-hint">
           关键字匹配：<code>{{ mergeModal.aliasModelId }}</code> 与 <b>{{ bestMerge.modelId }}</b> 命中
           {{ bestMerge.hit }}/{{ bestMerge.total }}{{ bestMerge.hit === bestMerge.total ? "（全命中）" : "" }}，已默认选中；也可改选其它模型。
         </p>
         <p v-else class="m-hint">未能按关键字自动匹配（与已配置模型无重合关键字），请从列表手动选择归并目标。</p>
       </template>
-      <p class="m-hint">归并后该模型历史费用按目标模型价格自动重算。</p>
+      <p v-if="mergeTargetPending" class="m-error">目标模型只有待生效的价格版本，归并后这批记录仍按未配置计（费用 0）。要么把目标价格的生效日期提前，要么改选一个现行有价的模型。</p>
+      <p class="m-hint">归并后这批记录按目标模型的价格重算，模型排行 / 费用榜 / 趋势 / 明细下拉里也合成目标模型一行；明细表与导出 CSV 的「模型」列仍是客户端里的原始写法，另给一列「归并到」。</p>
       <p v-if="mergeModal.error" class="m-error">{{ mergeModal.error }}</p>
       <div class="modal-actions">
         <button class="btn-outline" @click="mergeModal.show = false">取消</button>
@@ -1048,6 +1119,8 @@ td.op-cell { text-align: right; white-space: nowrap; }
 .settings-dialog :deep(.el-dialog__body) { padding: 14px 16px 16px; }
 /* 价格表模型名下方的归并别名行 */
 .alias-line { display: flex; align-items: center; gap: 4px; font-size: 11px; color: var(--text-3); margin-top: 2px; }
+/* 自己已被归并的模型：这一行的价格不参与计费，用警示色而不是正文色，别让用户以为它还在生效 */
+.alias-line.merged-away { color: var(--warn); }
 .alias-line .alias-del { border: none; background: none; color: var(--text-3); cursor: pointer; font-size: 13px; line-height: 1; padding: 0 2px; border-radius: 4px; }
 .alias-line .alias-del:hover { color: var(--err); }
 .modal-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 14px; }

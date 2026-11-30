@@ -75,6 +75,18 @@ function genRecords(count: number) {
 
 const allRecords = genRecords(240);
 
+// 预览形态的归并映射：可变，让浏览器里的「归并 / 取消归并」也能真的把统计行合成一条
+// （与后端 model_alias 同一语义：alias 直接指向链尾，明细里保留原始写法）
+const mockAliases: { alias: string; targetModelId: string }[] = [
+  { alias: "deepseek-flash", targetModelId: "deepseek-v4.1-flash" },
+];
+const mockResolve = (m: string) => mockAliases.find((a) => a.alias === m)?.targetModelId || m;
+/** 归并名 → 组内全部原始写法（明细筛选按组展开，与后端 expandModelGroup 同语义） */
+function mockExpandGroup(name: string): string[] {
+  const target = mockResolve(name);
+  return [target, ...mockAliases.filter((a) => a.targetModelId === target && a.alias !== target).map((a) => a.alias)];
+}
+
 /** 与后端 db.cjs 同值：Qoder 系额度点 → token 固定折算率（实测输入 ≈ 22,500 token/credit，取 22,000） */
 const CREDITS_TO_TOKENS = 22000;
 
@@ -90,6 +102,8 @@ function calcTotal(r: any, mode: string): number {
 const mockPrices: Record<string, { i: number; o: number; cr: number; cur: "CNY" | "USD" }> = {
   "deepseek-v4-pro": { i: 2, o: 8, cr: 0.4, cur: "CNY" },
   "deepseek-v4-flash": { i: 1, o: 4, cr: 0.2, cur: "CNY" },
+  // 初始归并映射的目标必须带价，否则预览里「归并后费用变 0」看着像 bug 而不是未配置提示
+  "deepseek-v4.1-flash": { i: 1, o: 4, cr: 0.2, cur: "CNY" },
   "GLM-5.3": { i: 2, o: 8, cr: 0.4, cur: "CNY" },
   "GLM-5-Turbo": { i: 1, o: 4, cr: 0.2, cur: "CNY" },
   "qwen3.7-max": { i: 2.4, o: 9.6, cr: 0.5, cur: "CNY" },
@@ -98,7 +112,8 @@ const mockPrices: Record<string, { i: number; o: number; cr: number; cur: "CNY" 
 
 /** mock 记录费用（原生币种；USD 按 7.2 折算为 CNY 显示） */
 function calcCost(r: any): number {
-  const p = mockPrices[r.modelId];
+  // 与后端 v_record_cost 同口径：被归并的写法一律按目标模型的价格计（自己的价不参与）
+  const p = mockPrices[mockResolve(r.modelId)];
   if (!p) return 0;
   const native = ((r.inputTokens - r.cacheReadTokens) * p.i + r.cacheReadTokens * p.cr + (r.outputTokens + r.reasoningTokens) * p.o) / 1e6;
   return p.cur === "USD" ? native * 7.2 : native;
@@ -308,8 +323,11 @@ const mock = {
             const map: Record<string, any> = {};
             allRecords.filter((r) => !args.source || r.source === args.source).forEach((r) => {
               // 设备维度按 deviceId 分组（与后端一致，防同名合并），展示时取 deviceName
-              const key = dim === "provider" ? r.providerId : dim === "model" ? r.modelId : dim === "source" ? r.source : r.deviceId;
-              if (!map[key]) map[key] = { key, name: r.deviceName, inputTokens: 0, outputTokens: 0, reasoningTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0, credits: 0, totalTokens: 0, count: 0, cost: 0, unpricedRecords: 0 };
+              // 模型维度按归并后的名字分组（与后端 foldAggregateRows 一致），并数出合并了几种写法
+              const rawKey = dim === "provider" ? r.providerId : dim === "model" ? r.modelId : dim === "source" ? r.source : r.deviceId;
+              const key = dim === "model" ? mockResolve(rawKey) : rawKey;
+              if (!map[key]) map[key] = { key, name: r.deviceName, inputTokens: 0, outputTokens: 0, reasoningTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0, credits: 0, totalTokens: 0, count: 0, cost: 0, unpricedRecords: 0, raws: new Set<string>() };
+              map[key].raws.add(rawKey);
               map[key].inputTokens += r.inputTokens; map[key].outputTokens += r.outputTokens;
               map[key].reasoningTokens += r.reasoningTokens; map[key].cacheReadTokens += r.cacheReadTokens;
               map[key].cacheCreationTokens += r.cacheCreationTokens;
@@ -319,15 +337,21 @@ const mock = {
             });
             const out = Object.values(map).sort((a: any, b: any) => b.totalTokens - a.totalTokens);
             if (dim === "device") out.forEach((e: any) => { e.key = e.name; });
+            out.forEach((e: any) => {
+              e.variants = dim === "model" && e.raws.size > 1 ? e.raws.size : undefined;
+              delete e.raws;
+            });
             resolve(out);
             break;
           }
           case "get_dimensions": {
-            // 下拉选项：与后端 getDimensions 同口径（按出现次数降序，空值原样保留）
+            // 下拉选项：与后端 getDimensions 同口径（按出现次数降序，空值原样保留）；
+            // 模型维度返回归并后的名字（后端 expandModelGroup 会把选中项展开成整组）
             const dim = args.dim || "model";
             const cnt: Record<string, number> = {};
             allRecords.filter((r) => !args.source || r.source === args.source).forEach((r) => {
-              const key = dim === "provider" ? r.providerId : dim === "source" ? r.source : r.modelId;
+              const raw = dim === "provider" ? r.providerId : dim === "source" ? r.source : r.modelId;
+              const key = dim === "model" ? mockResolve(raw) : raw;
               cnt[key] = (cnt[key] || 0) + 1;
             });
             resolve(Object.keys(cnt).sort((a, b) => cnt[b] - cnt[a] || (a < b ? -1 : a > b ? 1 : 0)));
@@ -335,20 +359,22 @@ const mock = {
           }
           case "get_records": {
             const limit = args.limit || 50, offset = args.offset || 0;
+            const modelGroup = args.model ? mockExpandGroup(args.model) : null;
             const filtered = allRecords.filter((r) =>
               (!args.source || r.source === args.source)
               && (!args.deviceId || r.deviceId === args.deviceId)
-              && (!args.model || r.modelId === args.model)
+              && (!modelGroup || modelGroup.includes(r.modelId))
               && (!args.provider || r.providerId === args.provider)
               && (!args.status || r.status === args.status)
             );
             resolve({
               records: filtered.slice(offset, offset + limit).map((r) => ({
                 ...r,
+                modelGroup: mockResolve(r.modelId) === r.modelId ? undefined : mockResolve(r.modelId),
                 costNative: calcCost(r),
                 costCurrency: "CNY" as const,
                 costDisplay: calcCost(r),
-                priced: !!mockPrices[r.modelId],
+                priced: !!mockPrices[mockResolve(r.modelId)],
               })),
               total: filtered.length,
             });
@@ -453,9 +479,63 @@ const mock = {
             });
             break;
           case "import_prices_apply": resolve({ ok: true, message: `已导入 ${(args.items || []).length} 条价格，历史费用已重算` }); break;
-          case "list_aliases": resolve([{ alias: "deepseek-flash", targetModelId: "deepseek-v4.1-flash" }]); break;
-          case "add_alias": resolve({ ok: true, message: `已将 ${args.alias} 归并到 ${args.targetModelId}，历史费用已重算` }); break;
-          case "remove_alias": resolve({ ok: true, message: `已取消 ${args.alias} 的归并，相关费用按未配置重算` }); break;
+          case "list_aliases": resolve(mockAliases.map((a) => ({ ...a }))); break;
+          case "add_alias": {
+            // 预览形态同样维持「alias 直接指向链尾、成环拒绝」的不变量，
+            // 否则浏览器里能造出真实后端拒绝的数据形态，预览就失去参考价值
+            const a = String(args.alias || "").trim();
+            const want = String(args.targetModelId || "").trim();
+            if (!a || !want) { resolve({ ok: false, message: "别名与归并目标都不能为空" }); break; }
+            if (a === want) { resolve({ ok: false, message: "归并目标不能是模型自身" }); break; }
+            let target = want, cycle = false, guard = 0;
+            const chainPath: string[] = [want];
+            const seen = new Set<string>([a, want]);
+            for (;;) {
+              const nxt = mockAliases.find((x) => x.alias === target)?.targetModelId;
+              if (!nxt) break;
+              if (seen.has(nxt)) { cycle = true; break; }
+              seen.add(nxt); chainPath.push(nxt); target = nxt;
+              if (++guard > 8) { cycle = true; break; }
+            }
+            if (cycle) { resolve({ ok: false, message: `归并会形成环：${a} → ${want} → …，请改选链尾的模型名` }); break; }
+            const found = mockAliases.find((x) => x.alias === a);
+            if (found) found.targetModelId = target;
+            else mockAliases.push({ alias: a, targetModelId: target });
+            // 目标降级成别名后，原本归并到它的写法一起改指链尾（与后端 addAlias 同一条不变量，
+            // 否则预览形态能造出真实后端拒绝的两层链）
+            const rewire = new Set<string>([a, ...chainPath]);
+            let moved = 0;
+            for (const x of mockAliases) {
+              if (x.alias !== a && x.targetModelId !== target && rewire.has(x.targetModelId)) { x.targetModelId = target; moved++; }
+            }
+            const targetKnown = !!mockPrices[target];
+            const affected = allRecords.filter((r) => r.modelId === a).length;
+            resolve({
+              ok: true, targetModelId: target, foldedFrom: target !== want ? want : null, moved,
+              targetKnown, affected, unresolved: targetKnown ? 0 : affected,
+              message: `已将 ${a} 归并到 ${target}，历史费用已重算`
+                + (target !== want ? `（你选的 ${want} 自身已被归并，这里直接指向链尾）` : "")
+                + (moved ? `；另有 ${moved} 个写法随之一并指向 ${target}` : "")
+                + (targetKnown ? "" : "；注意：价格表里没有该模型的任何价格版本，这批记录仍按未配置计"),
+            });
+            break;
+          }
+          case "remove_alias": {
+            const a = String(args.alias || "").trim();
+            const i = mockAliases.findIndex((x) => x.alias === a);
+            if (i >= 0) mockAliases.splice(i, 1);
+            resolve({ ok: true, message: `已取消 ${a} 的归并，相关费用按未配置重算` });
+            break;
+          }
+          case "get_model_stats": {
+            const rs = allRecords.filter((r) => r.modelId === args.modelId);
+            resolve({
+              records: rs.length,
+              tokens: rs.reduce((s, r) => s + r.inputTokens + r.outputTokens + r.reasoningTokens, 0),
+              firstSeen: rs.length ? Math.min(...rs.map((r) => r.startedAt)) : 0,
+            });
+            break;
+          }
           case "pull_pricing_source":
             resolve({ ok: true, message: "已更新：新增 3 · 调价 1 · 未变 4（命中 8/399 个模型）" });
             break;
