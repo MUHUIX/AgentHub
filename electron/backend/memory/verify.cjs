@@ -73,11 +73,14 @@ const MCP_HOST_BASENAME = "agenthub-mcp";
 // 报 "Invalid file descriptor to ICU data received" 且脚本不执行）。
 const MCP_HOST_DATA_FILES = ["icudtl.dat", "v8_context_snapshot.bin"];
 
-/** 同一份文件？硬链接看 inode，复制件退回 size+mtime。 */
+/** 同一份文件？硬链接看 inode；复制件（跨卷 / 非 NTFS）inode 必然不同，退回比大小
+ *  —— 版本身份已由主程序 size+mtime 的目录键保证，复制件再比 mtime（copyFileSync 不保留）
+ *  会让每次 connectionCommand 都把整个 exe 重拷一遍。 */
 function sameFile(srcStat, dstPath) {
   try {
     const cur = fs.statSync(dstPath);
-    return cur.ino === srcStat.ino && cur.size === srcStat.size && cur.mtimeMs === srcStat.mtimeMs;
+    if (cur.size !== srcStat.size) return false;
+    return cur.ino === srcStat.ino ? cur.mtimeMs === srcStat.mtimeMs : true;
   } catch {
     return false;
   }
@@ -161,16 +164,26 @@ function resolveMcpHostExe(appPath) {
     if (!linkOrCopy(appPath, dst)) return legacyFallback(appPath, src, legacydst);
     for (const name of MCP_HOST_DATA_FILES) {
       const from = path.join(path.dirname(appPath), name);
-      if (fs.existsSync(from)) linkOrCopy(from, path.join(dir, name));
+      if (!fs.existsSync(from)) continue;
+      // 缺 icudtl.dat 时宿主会静默跑不起来（Invalid file descriptor to ICU data received），
+      // 备不齐就不能把配置指过来，退回安装目录内的旧行为
+      if (!linkOrCopy(from, path.join(dir, name))) return legacyFallback(appPath, src, legacydst);
     }
     pruneHostVersions(root, key);
+    // 兼容旧配置：本版之前注入的条目里 command 仍指向 INSTDIR 内的 agenthub-mcp.exe。
+    // convergeHost 首启会改写它们，但「升级完成 → 应用启动」之间 MCP 客户端可能先拉起宿主，
+    // 这里顺手把旧位置刷新成当前主程序的链接，让这个窗口也有东西可跑；升级期间旧宿主的
+    // 镜像锁由安装器 taskkill agenthub-mcp.exe 收口（build/installer.nsh），不靠"文件不存在"绕。
+    legacyFallback(appPath, src, legacydst);
     return dst;
   } catch {
     try { return legacyFallback(appPath, fs.statSync(appPath), legacydst); } catch { return appPath; }
   }
 }
 
-/** 兜底：仍放安装目录内（旧行为）。宁可升级受阻，也不能让记忆中枢接不上。 */
+/** 兜底：仍放安装目录内（旧行为）。宁可升级受阻，也不能让记忆中枢接不上。
+ *  正常路径下也每次刷新它：存量配置在 convergeHost 跑之前仍指向这个位置（客户端可能先于
+ *  应用启动拉起宿主），删掉/不重建它等于让这些接入在升级窗口里全部失效。 */
 function legacyFallback(appPath, srcStat, dst) {
   try {
     if (!sameFile(srcStat, dst)) {

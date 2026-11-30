@@ -262,6 +262,35 @@ function jsonHasEntry(adapter) {
   return { present: true, disabled: false, agentTag };
 }
 
+/** 本程序写入的 JSON MCP 条目的当前 command（宿主路径收敛用）。
+ *  条目不存在 / 无法解析 / 被用户停用（uninject 会写 enabled=false）一律返回 null ——
+ *  收敛只修「旧宿主路径」，绝不能把用户主动停用的条目重新启用。 */
+function jsonManagedCommand(adapter) {
+  const data = readJson(adapter.configPath);
+  if (!data) return null;
+  let node = data;
+  for (const key of adapter.container) {
+    if (!node || typeof node[key] !== "object") return null;
+    node = node[key];
+  }
+  const entry = node[SERVER_KEY];
+  if (!entry || typeof entry !== "object") return null;
+  if (adapter.hasEnabledField && entry.enabled === false) return null;
+  return typeof entry.command === "string" && entry.command ? entry.command : null;
+}
+
+/** 本程序写入的 TOML 受控表的当前 command。只从受控表块里读 command 一行——
+ *  与写入侧同一条铁律：绝不全量解析用户 config.toml。 */
+function tomlManagedCommand(adapter) {
+  let text = "";
+  try { text = fs.readFileSync(adapter.configPath, "utf8"); } catch { return null; }
+  const range = tomlBlockRange(text, `[${adapter.table}.${SERVER_KEY}]`, { exact: true });
+  if (!range) return null;
+  const m = /^\s*command\s*=\s*("(?:[^"\\]|\\.)*")/m.exec(text.slice(range.start, range.end));
+  if (!m) return null;
+  try { return JSON.parse(m[1]); } catch { return null; } // tomlString 的转义与 JSON 同形
+}
+
 // ---------- DSH cordis.patch.yml（issue #170：DSH 不读 mcp.json，接入走 profile patch 层） ----------
 // patch 文件是顶层 YAML 数组，条目形如（与官方 patch 实样同构）：
 //   - insert:
@@ -539,5 +568,6 @@ module.exports = {
   injectJsonConfig, uninjectJsonConfig, injectTomlConfig, uninjectTomlConfig,
   injectCordisPatch, uninjectCordisPatch, cordisHasEntry, cordisManagedCommand,
   legacyCordisCommand, rewriteLegacyCordisCommand,
-  tomlHasEntry, jsonHasEntry, backupFile, writeAtomic, tomlBlockRange, tomlString,
+  tomlHasEntry, jsonHasEntry, jsonManagedCommand, tomlManagedCommand,
+  backupFile, writeAtomic, tomlBlockRange, tomlString,
 };

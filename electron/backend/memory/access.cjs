@@ -116,44 +116,69 @@ class AgentAccess {
     return { ok: true, command: cmd, steps, configPath: adapter.configPath, instructionPath: adapter.instruction ? adapter.instruction.path : "" };
   }
 
-  /** 存量收敛：把旧版写入的「MCP 宿主＝主程序 exe」改成独立命名的宿主。
-   *  只动我们自己的受控块，且仅当块里 command 仍是主程序 exe 时才重写——
-   *  用户手改成别的命令不碰。应用升级后主程序换了文件，宿主链接会被重建，
-   *  但配置里指的还是旧名字，不收敛的话下次升级仍会被 NSIS 的映像名判定挡住。 */
+  /** 存量收敛：把旧版写入的宿主路径改成本版宿主（JSON / TOML / cordis 三种形态全覆盖）。
+   *  只动我们自己的受控条目，且仅当条目里的 command 仍落在旧宿主位置时才重写——
+   *  用户手改成别的命令不碰、已停用（enabled=false）的条目也不碰。
+   *  版本键目录随每次升级变化，不收敛的话存量条目会指向被清理的旧目录，记忆中枢直接断连。
+   *  应用升级后主程序换了文件，宿主链接会被重建，但配置里指的还是旧名字/旧目录。 */
   convergeHost(cfgAgents) {
     const changed = [];
-    // 只收敛「宿主住在安装目录里」的旧形态（含最早期直接用主程序 exe 的写法），
-    // 用户手改成安装目录之外的命令不碰。
-    const instDir = this.appPath ? path.resolve(path.dirname(this.appPath)) : "";
+    // 收敛判据只认「我们写过的宿主位置」：
+    //   ① 最早期直接用主程序 exe；② #186 把独立宿主放在 INSTDIR 里；
+    //   ③ #189 把宿主放在安装目录旁的运行根下（`<INSTDIR>-runtime\<版本键>\`），
+    //      版本键随主程序 size+mtime 变化 —— 每次升级都会换目录，不收敛的话所有存量条目
+    //      都会指向被 pruneHostVersions 清掉的旧目录；④ APPDATA 兜底运行目录。
+    // 用户手改成其它命令（哪怕同样叫 agenthub-mcp.exe，但文件还在）不碰。
+    const appFull = this.appPath ? path.resolve(this.appPath) : "";
+    const instDir = appFull ? path.resolve(path.dirname(appFull)) : "";
+    const runtimeRoot = instDir ? `${instDir}-runtime` : "";
+    // 与 verify.cjs 的 mcpHostRoot 兜底表达式逐字同形，否则 APPDATA 缺失时识别不到旧路径
+    const hostRoot = process.env.APPDATA || process.env.USERPROFILE
+      ? path.resolve(path.join(process.env.APPDATA || path.join(process.env.USERPROFILE || "", "AppData", "Roaming"), "AgentHub", "mcp-host"))
+      : "";
+    const lower = (s) => String(s).toLowerCase();
+    const within = (full, root) => {
+      if (!root) return false;
+      const f = lower(full);
+      const r = lower(root);
+      return f === r || f.startsWith(r + "\\") || f.startsWith(r + "/");
+    };
     const isOldHostPath = (p) => {
       if (!p) return false;
       try {
-        const full = path.resolve(p);
-        if (this.appPath && full === path.resolve(this.appPath)) return true;
-        return !!instDir && path.dirname(full) === instDir;
+        const full = path.resolve(String(p));
+        if (appFull && lower(full) === lower(appFull)) return true;                 // ① 宿主＝主程序
+        if (instDir && lower(path.dirname(full)) === lower(instDir)) return true;   // ② 宿主住 INSTDIR
+        if (within(full, runtimeRoot) || within(full, hostRoot)) return true;       // ③④ 运行目录的旧版本键
+        // 换过安装目录 / 旧目录已清理的残留引用：只认我们自己的宿主名，且文件确实已不存在
+        return lower(path.basename(full)) === "agenthub-mcp.exe" && !fs.existsSync(full);
       } catch {
         return false;
       }
     };
     try {
       for (const adapter of agents.list(cfgAgents)) {
-        if (adapter.format !== "yml-cordis-patch") continue;
         const desired = verify.connectionCommand({
           appPath: this.appPath,
           resourcesPath: this.resourcesPath,
           agentId: adapter.id,
         }).command;
         if (!desired) continue;
-        const current = inject.cordisManagedCommand(adapter);
+        // 当前写入的 command（停用的条目返回 null：收敛不能把用户主动停用的重新启用）
+        const current = adapter.format === "yml-cordis-patch"
+          ? inject.cordisManagedCommand(adapter)
+          : adapter.format === "toml-mcp_servers"
+            ? inject.tomlManagedCommand(adapter)
+            : inject.jsonManagedCommand(adapter);
         if (current) {
           if (current === desired) continue;
-          // 只收敛「宿主就是主程序」这一种旧形态，其余差异留给用户
           if (!isOldHostPath(current)) continue;
           const r = this.injectOne(adapter.id, cfgAgents);
           changed.push({ id: adapter.id, ok: !!r.ok, from: current, to: desired, message: r.message || "" });
           continue;
         }
-        // 受控块之前的旧版插入块：同样指为主程序，只改它的 command 一行
+        // cordis 受控块之前的旧版插入块（无 begin/end 标记）：同样指为主程序，只改 command 一行
+        if (adapter.format !== "yml-cordis-patch") continue;
         const legacy = inject.legacyCordisCommand(adapter);
         if (!legacy || legacy === desired) continue;
         if (!isOldHostPath(legacy)) continue;

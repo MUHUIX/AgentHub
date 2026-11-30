@@ -38,6 +38,13 @@
     Pop $0
     nsExec::Exec `taskkill /F /T /IM "${APP_EXECUTABLE_FILENAME}"`
     Pop $0
+    ; 记忆中枢的 MCP 宿主是独立映像名（agenthub-mcp.exe，PR #186/#189）：它由外部 MCP 客户端
+    ; 常驻拉起，不是本程序的子进程，按 ${APP_EXECUTABLE_FILENAME} 强杀杀不到。宿主只要还住在
+    ; INSTDIR 里（或硬链着主程序映像），就会锁住 AgentHub.exe / icudtl.dat / v8_context_snapshot.bin，
+    ; 旧版卸载器的原子重命名随即失败（Abort 退出码 2）。新版本已把宿主移到安装目录外，但存量配置
+    ; 仍可能从 INSTDIR 拉起旧宿主（见 verify.cjs 的兼容链接），所以这里一并杀；杀不到也无妨。
+    nsExec::Exec `taskkill /F /T /IM "agenthub-mcp.exe"`
+    Pop $0
     Sleep 300
   AgentHubProbeReprobe:
     ClearErrors
@@ -59,4 +66,11 @@
     Pop $8
     Pop $7
     Pop $R6
+!macroend
+
+; 卸载/升级清理：宿主运行目录在 $INSTDIR 之外（PR #189 引入的 `<INSTDIR 名>-runtime` 兄弟目录，
+; 字符串上就是 "$INSTDIR-runtime"），默认卸载器只删 $INSTDIR，不碰它。里面的宿主 exe 多为硬链接，
+; 链接本身占的磁盘要等这里删掉才真正释放；被占用的文件删不掉就留给用户，不影响卸载结果。
+!macro customUnInstall
+  RMDir /r "$INSTDIR-runtime"
 !macroend
