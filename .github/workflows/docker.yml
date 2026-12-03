@@ -156,7 +156,15 @@ jobs:
           [ "$code" = "401" ] || { echo "A: 未带凭据访问 /api/status 应 401，实际 $code"; exit 1; }
           echo "A ✓ 有 token：livez/capabilities 可达，私有端点 401（不是静默放行）"
           # A 态（有 token、未设 PUBLIC）不该触发任何一条守卫标记：
-          # 出现了就说明状态判定串了（比如把"有 token"也当成降级）
+          # 出现了就说明状态判定串了（比如把"有 token"也当成降级）。
+          # 同样必须等后端装配完再判"没有"——livez 可达时守卫判定才刚跑完没几行，
+          # 抓早了这条负向断言永远绿（它绿得越轻松，越是假的）。
+          ready_a=""
+          for i in $(seq 1 30); do
+            if docker logs ah-a 2>&1 | grep -q "管理 API 已监听"; then ready_a=1; break; fi
+            sleep 2
+          done
+          [ -n "$ready_a" ] || { docker logs ah-a; echo "A: 等 60s 管理 API 仍未监听"; exit 1; }
           if docker logs ah-a 2>&1 | grep -qE "\[guard\] (downgrade-loopback|public-admin-requires-token|public-admin-authorized|secret-key-required)"; then
             echo "A: 不该出现守卫标记（A 态是正常带令牌路径）"; docker logs ah-a; exit 1
           fi
@@ -178,9 +186,33 @@ jobs:
             sleep 2
           done
           [ -n "$up" ] || { docker logs ah-b; echo "B: 降级态没能启动"; exit 1; }
-          sleep 3
           # 只 grep 机器标记，不 grep 中文：文案润色不该弄断流水线
-          docker logs ah-b 2>&1 | grep -q "\[guard\] downgrade-loopback" || { echo "B: 缺降级 WARN（[guard] downgrade-loopback）"; docker logs ah-b; exit 1; }
+          #
+          # ⚠️ 这里必须是**轮询等待**，不能"sleep 固定秒数 + 抓一次"。上一版就是这么写的，
+          # v2.8.1 那次直接判红：上面的循环只等 `State.Running=true`，而容器一 spawn 就是 true
+          # （tini 已起、node 还没 require 完），守卫 WARN 要等整个后端装配完才打印。
+          # sleep 3 撞上冷启动就抓空 → 报「缺降级 WARN」，可紧接着的诊断转储里那行明明在。
+          # 竞态型门禁比没有门禁更坏：它会在最不该红的时候红、在最不该绿的时候绿。
+          got=""
+          for i in $(seq 1 30); do
+            if docker logs ah-b 2>&1 | grep -q "\[guard\] downgrade-loopback"; then got=1; break; fi
+            # 后端如果已经打印到「管理 API 已监听」却仍没有降级标记，说明这条路径根本没被走到，
+            # 不用再等 60 秒 —— 立刻失败并留证，比让它一直转到超时更好查。
+            if docker logs ah-b 2>&1 | grep -q "管理 API 已监听"; then
+              docker logs ah-b; echo "B: 后端已就绪但没有 [guard] downgrade-loopback（降级分支未被走到）"; exit 1
+            fi
+            sleep 2
+          done
+          [ -n "$got" ] || { docker logs ah-b; echo "B: 等 60s 仍未出现 [guard] downgrade-loopback"; exit 1; }
+          # 互斥断言要等后端**装配完**再判：降级标记只是启动早期的一行，其余守卫标记（若有）
+          # 可能在它之后才打印。等到「管理 API 已监听」这一行出现，四态判定就已全部走完，
+          # 此时"没有别的标记"才是真正的证据，而不是"还没来得及打印"。
+          ready=""
+          for i in $(seq 1 30); do
+            if docker logs ah-b 2>&1 | grep -q "管理 API 已监听"; then ready=1; break; fi
+            sleep 2
+          done
+          [ -n "$ready" ] || { docker logs ah-b; echo "B: 等 60s 管理 API 仍未监听"; exit 1; }
           # 互斥断言：B 态是"降级"，绝不能同时命中公开需令牌 / SECRET_KEY / 已授权公开这三条标记
           if docker logs ah-b 2>&1 | grep -qE "\[guard\] (public-admin-requires-token|secret-key-required|public-admin-authorized)"; then
             echo "B: 降级态里出现了别的守卫标记，说明四态判定串了"; docker logs ah-b; exit 1
