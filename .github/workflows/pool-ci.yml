@@ -71,6 +71,12 @@ jobs:
           run_sbx tools/proxy-checkin-auto-selftest.cjs
           # 号池页渠道切换的源码契约（收起 / 展开形态、图标单一来源、定高与横向滚动约束）
           run_sbx tools/proxy-agents-switch-selftest.cjs
+          # 页面可达性：MODULES 声明与 App.vue 挂载块必须一一对应（无路由库，两处共同决定
+          # 一个页面能不能打开；vue-tsc 抓不到模板字符串，只能靠这条断言）。
+          # 破坏性验证已做：把任一挂载块改名，本步立刻判红。
+          # 放这里而不是只留在 npm test：pool-ci 的这份清单是手挑的，不挂进来就等于
+          # 一条只有本机会跑的门禁 —— 而它守的恰恰是"新增板块时最容易成片出现"的那类错。
+          node tools/verify/modules-mount-check.cjs
 
       - name: 文档锚点自检（活文档里的每个 文件:行号 必须与磁盘一致）
         shell: bash
