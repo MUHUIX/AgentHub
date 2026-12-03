@@ -4,17 +4,21 @@
 # 而旧 pool-ci.yml 的注释曾声称「镜像构建在 release 执行」（不实陈述，本次已更正）。
 # 后果是老路子升级一次 Docker 版 = 目标机装 Docker + clone 仓库 + 现场 npm ci 几百个包
 # + 编译前端，NAS 上尤其慢。有了本流水线，**镜像发布之后**用户侧只剩 `docker compose pull && up -d`
-# （注意：截至 2026-11-12 GHCR 上只有 main 手工触发产出的 `dev-<sha>`，还没有 latest/semver 标签，
-#   所以 deploy/compose.yml 刻意把 AGENTHUB_IMAGE_TAG 设为**必填无默认** —— 宁可报错也不静默拉错）
+# （deploy/compose.yml 的默认标签是 latest；2026-12-03 起恢复默认值，不再必填无默认）
 
 #
-# 触发口径（19:3x 实测更正，别再照旧说法理解）：下面 `push: tags: v*` 这条**不会**因发版自动接上。
-# 原因：tag 是 release.yml 用 GITHUB_TOKEN 在发版时创建并推送的，而 GitHub 明确规定
-# 由 GITHUB_TOKEN 产生的事件**不触发其它 workflow**（防递归），所以发版那一刻本流水线收不到 push。
-# → 要给某个版本出正式标签镜像，必须**手工触发**，二选一：
-#   (a) `gh workflow run "Docker image" --ref v<版本>` —— `--ref` 必须是 tag；填分支名（如 main）
+# 触发口径（2026-12-03 用 v2.8.0 实测更正，之前这段写得太绝对）：
+# ✅ **本地推 tag 会触发本流水线**：`git tag -a v2.8.0 && git push origin v2.8.0`（凭 gh 登录的
+#    个人令牌）→ 实测立刻产生一条 `event=push` / `head_branch=v2.8.0` 的运行。这是当前推荐发版姿势。
+# ⚠️ 但**由 release.yml 用 GITHUB_TOKEN 创建的 tag 不会**级联触发本流水线 —— GitHub 规定
+#    GITHUB_TOKEN 产生的事件不触发其它 workflow（防递归）。旧注释把这条写成了"`push: tags: v*`
+#    这条不会因发版自动接上"，字面上像在说 tag 一律无效，实际只约束"机器造的 tag"，
+#    读的人据此以为必须手工 dispatch，白绕一圈（本仓库 11-12 到 12-03 之间就是这么过的）。
+# → 所以要给某个版本出正式标签镜像，任选：
+#   (a) 发版时顺手本地推 tag（推荐，见上）；
+#   (b) `gh workflow run "Docker image" --ref v<版本>` —— `--ref` 必须是 tag；填分支名（如 main）
 #       只会产出 `dev-<sha>`，拿不到 latest 与 semver 标签；
-#   (b) Actions 页面 Run workflow 并勾 `mark_latest=true`。
+#   (c) Actions 页面 Run workflow 并勾 `mark_latest=true`。
 # 自查产出的是哪一类标签（本机可跑，绕开 ghcr 出网限制）：
 #   curl -s https://api.github.com/repos/MUHUIX/AgentHub/actions/workflows/docker.yml/runs?per_page=5
 #   看每条 run 的 `event` 与 `head_branch`：head_branch 是 v* 且 conclusion=success 才有 latest/semver。
