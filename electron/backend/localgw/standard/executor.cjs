@@ -16,13 +16,13 @@ function classify(error) {
     switchable: status !== 400 && status !== 413, resetMs: error?.retryAfterMs > 0 ? Date.now() + error.retryAfterMs : 0 };
 }
 
-async function executeStandard({ provider, pool, store, model, input, signal, onEvent, authorize, excludeAccounts = [], probe = false, onFailure, attemptLedger, deadlineAt = null, pinAccountId = "" }) {
+async function executeStandard({ provider, pool, store, model, input, signal, onEvent, authorize, excludeAccounts = [], probe = false, onFailure, attemptLedger, deadlineAt = null, pinAccountId = "", pinForced = false }) {
   if (authorize() !== true) throw Object.assign(new Error("执行来源未授权"), { status: 403 });
   signal?.throwIfAborted();
   attemptLedger?.assertAvailable();
   const account = probe ? pool.accountPlan(provider.id, undefined, excludeAccounts, 0, model).find(row => row.eligible)?.account
     : pool.pickAccount(provider.id, undefined, excludeAccounts, 0, model, pinAccountId,
-      { allowSqueeze: lgwConfig.get().routing.allowSqueeze === true });
+      { allowSqueeze: lgwConfig.get().routing.allowSqueeze === true, forcePreferred: pinForced === true });
   if (!account) return { ok: false, status: 503, errCode: "no_account", error: "渠道当前无可用账号", switchable: true, events: [] };
   let leased = false, committed = false, firstAt = 0, usage, finish, releaseAuthority, attemptScope, reservation;
   const ownsLedger = !attemptLedger;
@@ -89,6 +89,10 @@ async function executeStandard({ provider, pool, store, model, input, signal, on
       status: cancelled ? signal.reason?.code === "TIMEOUT" ? 504 : 499 : reason.status,
       errCode: cancelled ? signal.reason?.code === "TIMEOUT" ? "timeout" : "cancelled" : reason.kind,
       failureScope: reason.kind === "egress" ? "egress" : reason.scope,
+      // 上游明示的等待时长（相对毫秒）透传给转发循环：retry-policy 用它区分
+      // 「429 带重置时间 → 重发必白费，直接冷却换号」与「429 没给时间 → 同号退避一次」。
+      // 不透传的话，循环只能看见 errCode="rate"，会把「上游说等 2 小时」也当短窗限流重发。
+      ...(reason.resetMs > 0 ? { retryAfterMs: Math.max(0, reason.resetMs - Date.now()) } : {}),
       error: cancelled ? "模型调用已取消或超时" : String(error?.message || "标准上游调用失败").slice(0, 200),
       switchable: !cancelled && !committed && reason.switchable, ms: Date.now() - started, firstByteMs: firstAt ? firstAt - started : 0 };
   } finally {

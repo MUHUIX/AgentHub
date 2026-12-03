@@ -21,6 +21,7 @@ const forwarder = require("./forwarder.cjs");
 const creditPicker = require("./credit-picker.cjs");
 const routeState = require("./route-state.cjs");
 const routeAssist = require("./route-assist.cjs");
+const retryPolicy = require("./retry-policy.cjs");
 const pool = require("../proxy/pool.cjs");
 const services = require("./services.cjs");
 const { waitForDrain } = require("./output-drain.cjs");
@@ -335,6 +336,19 @@ async function handleCompletion(req, res, ctx, protocol) {
   res.once("close", close);
   let releaseBody, releaseGlobal, slot, deadline, heartbeat, releaseAuthority, attemptLedger;
   let body, sink, channelUsed = "", forwardResult;
+  // 被「同账号原地重发」推迟的号池记账（见下面 retryPolicy.advice 那段注释）。
+  // 声明在函数作用域而不是循环内：转发抛出时也要能在外层 catch 里补记，
+  // 否则一次异常就把「该罚的号没罚」变成偶发现象。
+  let pendingPenalty = null;
+  const replayPending = () => {
+    if (!pendingPenalty) return;
+    const p = pendingPenalty;
+    pendingPenalty = null;
+    try {
+      if (p.mode === "extension") forwarder.applyExtensionFailure(p.accountId, p.model, p.error);
+      else forwarder.applyFailure(p.accountId, p.model, p.cls, p.message);
+    } catch { /* 记账失败绝不能反过来打挂这次转发（与执行器内层同一纪律） */ }
+  };
   const attempts = [];
   let requestState, authorizedChannels;
   try {
@@ -406,7 +420,14 @@ async function handleCompletion(req, res, ctx, protocol) {
     slot = acquireKeySlot(ctx.key);
     if (!slot.ok) { sendJson(res, 429, { error: { message: `超过该密钥的并发上限（${slot.limit}）` } }); return; }
     const bodyKey = require("node:crypto").createHash("sha256").update(JSON.stringify(body)).digest("hex");
-    releaseBody = await bodyQueue.acquire(`${ctx.apiKeyId || ctx.apiKeyPrefix}:${protocol}:${bodyKey}`, c.dedupeWaitMs, ac.signal);
+    // 同 body 去重（同一密钥对同一请求体的并发重试串行化）。总闸 settings.proxy.dedupeSameBody：
+    // 改造前队列是无条件排的，用户在设置页关掉**没有任何效果**（配置项零消费），
+    // 长流式期间的客户端重试一律被塞进 dedupeWaitMs 排队，观感就是「网关自己把重试吃了」。
+    // 关掉 = 并发直发（会更像机器，也更容易把上游的拦截窗口续期），所以默认仍为开。
+    const dedupeOn = retryPolicy.proxySettings().dedupeSameBody !== false;
+    if (dedupeOn) {
+      releaseBody = await bodyQueue.acquire(`${ctx.apiKeyId || ctx.apiKeyPrefix}:${protocol}:${bodyKey}`, c.dedupeWaitMs, ac.signal);
+    }
     concurrencyGuard.max = c.concurrency;
     concurrencyGuard.maxQueue = Math.min(512, c.concurrency * 4);
     releaseGlobal = await concurrencyGuard.acquire(c.queueTimeoutMs, ac.signal);
@@ -424,6 +445,10 @@ async function handleCompletion(req, res, ctx, protocol) {
     // 组内成员级排重：同一渠道的不同模型要分开判死，不能因为一个模型失败把整条渠道排掉
     const blockedMembers = new Set();
     const triedAccounts = new Map();
+    // 同账号原地重发的位次表：accountId → { transient, rate }。
+    // 按**账号**而不是按请求计次：一次请求可能横跨好几个号，用全局计数会让第一个号
+    // 把预算吃光、后面的号一次都不重发（与旧实现 transientRetried / rateRetried 同口径）。
+    const resends = new Map();
     const budget = c.routing.failover === false ? 1 : Math.max(1, Math.min(10, Math.floor(c.routing.maxRetriesPerRequest || 3)));
     const totalBudget = body.stream ? c.streamTotalTimeoutMs : c.requestTimeoutMs;
     const until = totalBudget > 0 ? Date.now() + totalBudget : Infinity;
@@ -451,6 +476,12 @@ async function handleCompletion(req, res, ctx, protocol) {
     }
 
     let loops = 0;
+    // 强制派号：bestEffort（全池冷却时强试恢复最早的那个）与同账号原地重发都要求
+    // 「就是这一号，别看它冷却了就悄悄换人」。形如 { accountId, channel, memberKey }
+    // —— 必须带渠道：round-robin / 模型组 / 积分优先这几条路，下一轮 pick 出来的
+    // 渠道**不一定**还是刚才那个，把 A 渠道的号强制派给 B 渠道会静默落回 B 的首个可用号，
+    // 于是「同账号重发」名不副实，且被推迟的那笔账会被无声丢掉。
+    let forcedPin = null;
     while (attemptLedger.remaining > 0 && loops++ < 128) {
       ac.signal.throwIfAborted();
       let binding, pinAccountId = "";
@@ -459,6 +490,11 @@ async function handleCompletion(req, res, ctx, protocol) {
         binding = bestEffort.binding;
         pinAccountId = bestEffort.accountId;
         bestEffort = null;
+        // 这里的号**必定**处于 cooling（bestEffort 只从 cooling 里挑），
+        // 不加 forcePreferred 就会被 pickAccount 的 eligible 闸挡回去 → 直接 no_account，
+        // 整条「三级兜底」从此静默失效（v1.96 迁 localgw 后一直是这个状态）。
+        // 走与原地重发同一条通道（channel 天然与 binding 一致，下面的归属校验必然通过）。
+        forcedPin = { accountId: pinAccountId, channel: binding.channel, memberKey: groupMode ? routing.groupMemberKey(binding) : "" };
       } else if (groupMode && group.strategy === "credit") {
         const picked = creditPicker.pick({
           bindings: groupRows, excludeChannels: excluded, excludeMembers: blockedMembers, triedAccounts,
@@ -506,6 +542,25 @@ async function handleCompletion(req, res, ctx, protocol) {
           needs,
           tried: [...(triedAccounts.get(accountScope) || [])],
         });
+      }
+      // 强制派号：优先级最高，且必须**核对渠道归属**后才生效。
+      // pinForBinding 的返回值在这里一并作废：它是按「可用」排序算出的首选，
+      // 与「刻意重用一个刚失败的号」是两回事。
+      let pinForced = false;
+      if (forcedPin) {
+        const want = forcedPin;
+        forcedPin = null;
+        const sameLane = want.channel === channel
+          && (!groupMode || want.memberKey === routing.groupMemberKey(binding));
+        if (sameLane) {
+          pinAccountId = want.accountId;
+          pinForced = true;
+        } else {
+          // 换渠道/换成员了 —— 同账号重发的前提不成立（把 A 的号派给 B 只会静默回落成
+          // 「B 的首个可用号」，既不是原渠道也不是原账号）。这时**必须把上一轮推迟的账补记**，
+          // 否则一次真实的 5xx 就这样悄悄免单，熔断计数被无声地少记一次。
+          replayPending();
+        }
       }
       channelUsed = channel;
       requestState.phase = "等待上游";
@@ -562,13 +617,20 @@ async function handleCompletion(req, res, ctx, protocol) {
         await waitForDrain(res, ac.signal);
       };
       try {
+        // 每次尝试前清掉上一轮的推迟记账：sink 是闭包，跨轮复用会把旧账号的失败记到新账号头上。
+        pendingPenalty = null;
+        // 标准链与插件链的 onFailure 签名不同（(id,model,cls,message) vs (id,model,cause)），
+        // 用 mode 标签区分，补记时各走各的 forwarder 入口，不在这里做字段拼装翻译。
+        const penaltySink = binding.serviceRef?.kind === "extension"
+          ? (accountId, model, error) => { pendingPenalty = { mode: "extension", accountId, model, error }; }
+          : (accountId, model, cls, message) => { pendingPenalty = { mode: "standard", accountId, model, cls, message }; };
         forwardResult = await forwarder.forward({ ...body, model: binding.realModel }, channel, binding.realModel, model,
           { ...ctx, serviceRef: binding.serviceRef, clientHeaders: req.headers, clientRawHeaders: req.rawHeaders,
             stateContext: () => executionStateContext(ctx), authorize: () => !combinedSignal.aborted && authorizeChannel(channel),
             catalogExcludeAccounts: () => snapshot.catalog.excludedAccounts(channel, binding.realModel),
             catalogModels: accountId => snapshot.catalog.accountModels(channel, accountId), attempt: attemptLedger.used + 1,
             attemptsRemaining: attemptLedger.remaining - 1, attemptLedger, excludeAccounts: [...(triedAccounts.get(accountScope) || [])],
-            pinAccountId }, Number.isFinite(until) ? Math.max(1, until - Date.now()) : 0, emit, combinedSignal);
+            pinAccountId, pinForced, penaltySink }, Number.isFinite(until) ? Math.max(1, until - Date.now()) : 0, emit, combinedSignal);
       } catch (err) {
         if (!committed && (err.code === "STREAM_STALL" || err.code === "REFUSAL_BLOCKED")) {
           forwardResult = {
@@ -606,6 +668,58 @@ async function handleCompletion(req, res, ctx, protocol) {
         sink.endOk(finish, protocol === "openai" && body.stream && body.stream_options?.include_usage === false ? null : usage);
         break;
       }
+      // ── 同账号原地重发（把 retrySameAccountCount / rateRetryDelayMs 接回数据面）────────
+      // 判据全部在 localgw/retry-policy.cjs（纯函数、可单测），这里只负责落地三件事：
+      //   ① 把这次失败的**全部记账**（号池冷却 + 退避/沉底/excluded/渠道降级）整体推迟；
+      //   ② 从 triedAccounts 里放掉这个号，并强制把它再派一次；
+      //   ③ 把这一次如实记进 attempts（审计链里「同一个号连着打两次」必须看得见）。
+      //
+      // 为什么记账必须推迟：5xx 三连即触发账号熔断（pool.noteServerError 默认 3 次/30min），
+      // 429 一次即沉底 30 分钟。而执行器是在自己的 catch 里就地调 applyFailure 的 ——
+      // 不推迟的话，「吸收一次网络抖动」这个动作本身先把号罚停，重发沦为
+      // 「等 1 秒再给这个号判死刑」。补记函数 replayPending 在循环外定义：
+      // **只有决定不重发（或换渠道导致重发前提不成立）时才落账**，与已下线旧实现
+      // （废弃 proxy/server.cjs:1166-1204 的 `continue` 跳过 `applyCool`）逐条同语义。
+      if (forwardResult.accountId) {
+        const used = resends.get(forwardResult.accountId) || { transient: 0, rate: 0 };
+        const resend = retryPolicy.advice({
+          errCode: forwardResult.errCode,
+          failureScope: forwardResult.failureScope,
+          committed: committed || forwardResult.committed === true,
+          switchable: forwardResult.switchable,
+          cancelled: ac.signal.aborted,
+          retryAfterMs: forwardResult.retryAfterMs,
+          errorText: forwardResult.error,
+          transientUsed: used.transient,
+          rateUsed: used.rate,
+          // 减 1 = 排除「重发自己」即将占用的那一格；余量必须 ≥1，
+          // 否则一次抖动会把整次请求的故障转移预算用光（外层直接 no_route）。
+          remaining: attemptLedger.remaining - 1,
+        });
+        if (resend.action === "resend") {
+          if (resend.kind === "rate") used.rate = 1; else used.transient += 1;
+          resends.set(forwardResult.accountId, used);
+          const tried = triedAccounts.get(accountScope);
+          if (tried) tried.delete(forwardResult.accountId);
+          forcedPin = { accountId: forwardResult.accountId, channel, memberKey: groupMode ? routing.groupMemberKey(binding) : "" };
+          attempts.push({ channel, model: binding.realModel, code: "resend", ms: resend.delayMs,
+            committed: false, accountId: forwardResult.accountId, note: resend.reason });
+          if (resend.delayMs > 0) {
+            // 可中断退避：客户端断开 / 总时限到点时必须立刻醒。退避不是无限等价的，
+            // 让一个已经被放弃的请求再挂 1 秒，是拿真实用户体感换一次注定无人接收的重发。
+            // 定时器**故意不 unref**：此刻响应还在飞行中，进程不该因为"只剩这个定时器在等"
+            // 而提前退出（unref 会让这条 await 永远悬不到 resolve）。
+            await new Promise((resolve) => {
+              const done = () => { clearTimeout(t); ac.signal.removeEventListener?.("abort", done); resolve(); };
+              const t = setTimeout(done, resend.delayMs);
+              ac.signal.addEventListener?.("abort", done, { once: true });
+            });
+          }
+          continue;
+        }
+      }
+      // 决定不重发（含 committed / 不可换号 / 已取消这几条 break 路径）：把推迟的账补记上
+      replayPending();
       if (committed || forwardResult.switchable === false || ac.signal.aborted) break;
       // 失败写回：只对「还没向客户端吐过内容」的失败记状态 —— 已吐字后的超时多半是客户端断开，
       // 罚账号会让它在接下来 15 分钟里被无谓地排到后面。
@@ -633,6 +747,9 @@ async function handleCompletion(req, res, ctx, protocol) {
       }
       if (c.routing.failover === false) break;
     }
+    // 循环出口兜底补记：走到这里若还压着一笔账，说明它是在某次 `break` 的前一刻
+    // 被推迟的（渠道被 excluded、预算耗尽、failover 关闭等），不补就等于这次 5xx 免单。
+    replayPending();
     if (!forwardResult?.ok && !res.writableEnded && !res.destroyed) {
       const noRoute = group ? `模型组「${model}」当前没有可用成员` : "当前没有可用渠道";
       sink.endErr(forwardResult?.status || 503, forwardResult?.error || noRoute, "upstream_error",
@@ -647,6 +764,9 @@ async function handleCompletion(req, res, ctx, protocol) {
     if (ok) usagehook.afterRequest({ apiKeyId: ctx.apiKeyId, channel: channelUsed, model, ms, promptTokens: aggregatedUsage(events, "in"), completionTokens: aggregatedUsage(events, "out") });
     await maybeWriteToMemory(body, channelUsed, model, ok ? "success" : "error");
   } catch (e) {
+    // 异常路径同样要把推迟的账补记：emit 抛错、sink 写失败这些都会在「执行器已经
+    // 报告了失败」之后才炸，此时 pendingPenalty 里正压着一条真实的账号故障。
+    replayPending();
     const status = ac.signal.aborted ? ac.signal.reason?.code === "TIMEOUT" ? 504 : 499 : /QUEUE/.test(e?.message) ? 429 : e?.status || 502;
     if (attempts.length) oplog.insert({ ts: Date.now(), apiKeyPrefix: ctx.apiKeyPrefix, channel: channelUsed, model: body?.model || "", status: status === 499 ? "cancelled" : "error", ms: Date.now() - t0, errCode: status === 504 ? "timeout" : status === 499 ? "cancelled" : "request_failed", attempts });
     if (!res.destroyed && !res.writableEnded) {

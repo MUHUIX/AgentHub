@@ -15,9 +15,28 @@ const store = require("../proxy/store.cjs");
 const pool = require("../proxy/pool.cjs");
 const services = require("./services.cjs");
 const outbound = require("./outbound.cjs");
+const outboundHook = require("../proxy/outbound-hook.cjs");
 const lgwConfig = require("./config.cjs");
 const { executeStandard } = require("./standard/executor.cjs");
 const { watchAuthority } = require("./requests.cjs");
+
+/** 拟人抖动的上下界（毫秒）。对齐 `config.cjs:343` 的口径注释「40~220ms」。
+ *  为什么存在：同一账号被网关驱动着「齐步走」地发请求是最典型的机器特征之一，
+ *  在派号与真实出网之间插一个小额外延时即可打散节奏；上限 220ms 是「用户感觉不到、
+ *  风控特征消得掉」的折中。关掉（humanizeJitter=false 或渠道 passthrough）零开销。 */
+const JITTER_MIN_MS = 40;
+const JITTER_MAX_MS = 220;
+
+/** 取本渠道的**已编译**出站策略（body 脱敏 + 头覆盖 + 抖动三件事共用一份）。
+ *  为什么单独抽出来：以前 scrubRequest 内部各取一次，头覆盖那一半（outbound-hook.run）
+ *  压根没被任何调用方接进 ALS，导致 `headerOverride` 与档案 UA 在标准链上静默失效
+ *  —— 用户界面显示「头覆盖 3 / 移除 1」，线上一个字节都没改（outbound-hook.cjs:41 的
+ *  契约注释原本就假定「forwarder.forward 会 await run()」，是迁移时漏接的那一步）。
+ *  取策略失败 = 无策略：脱敏与伪装一并跳过，请求原样出门，绝不因配置脏而打挂调用。 */
+function policyFor(channel) {
+  try { return outbound.policyFor(channel, lgwConfig.get()); }
+  catch { return null; }
+}
 
 /**
  * 出站脱敏：把请求体按渠道策略洗一遍（自定义规则 + 内置指纹规则）。
@@ -34,14 +53,28 @@ const { watchAuthority } = require("./requests.cjs");
  * ── 失败一律原样放行 ──────────────────────────────────────────
  * 规则写坏 / 正则炸了 / JSON 循环引用：宁可少脱敏一次，也不能把请求打挂（sanitizeBody 内部已兜）。
  */
-function scrubRequest(req, channel) {
+function scrubRequest(req, policy) {
+  if (!policy) return { input: req, hits: "" };
   try {
-    const policy = outbound.policyFor(channel, lgwConfig.get());
     const r = outbound.sanitizeBody(req, policy);
     return r && r.changed ? { input: r.body, hits: r.hits || "" } : { input: req, hits: "" };
   } catch {
     return { input: req, hits: "" };
   }
+}
+
+/** 拟人抖动：策略要求且在模拟模式下才停一下。passthrough 时 `policy.jitter` 已被
+ *  compilePolicy 短路成 false（outbound.cjs:427-445），所以这里只看一个字段就够。
+ *  与退避重试的抖动是两回事：那个打散「同一批失败同时醒来」，这个打散「正常流量齐步走」。 */
+function humanizePause(policy, signal) {
+  if (!policy || policy.jitter !== true) return Promise.resolve();
+  const ms = JITTER_MIN_MS + Math.floor(Math.random() * (JITTER_MAX_MS - JITTER_MIN_MS + 1));
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason);
+    const timer = setTimeout(() => { signal?.removeEventListener?.("abort", onAbort); resolve(); }, ms);
+    function onAbort() { clearTimeout(timer); reject(signal.reason); }
+    signal?.addEventListener?.("abort", onAbort, { once: true });
+  });
 }
 
 function applyFailure(accountId, model, cls, message) {
@@ -92,20 +125,33 @@ async function forward(req, channel, realModel, modelRequested, ctx = {}, timeou
     } });
     requestSignal.throwIfAborted();
     if (budget > 0) timer = setTimeout(() => controller.abort(Object.assign(new Error("请求总时限已到"), { code: "TIMEOUT" })), budget);
+    // 策略只取一次：脱敏（body）、头覆盖（ALS）、拟人抖动三件事必须同源，
+    // 各自 policyFor 一遍会出现「同一渠道两种策略视图」这种查得出现象查不出根因的分歧。
+    // 插件链不吃 body/头策略（见 scrubRequest 注释），但吃抖动——抖动不涉及请求内容，
+    // 而且插件链才是绝大多数专有渠道的通路，只在标准链抖等于没抖。
+    const policy = policyFor(channel);
+    await humanizePause(policy, requestSignal);
     if (captured.ref.kind === "extension") {
       return await captured.executor.execute({ ref: captured.ref, model: realModel, input: req,
         authorize, signal: requestSignal, onEvent, deadlineAt, probe: !!ctx.probe,
         excludeAccounts: [...new Set([...(ctx.excludeAccounts || []), ...(ctx.catalogExcludeAccounts?.() || [])])], attempt: ctx.attempt || 1,
         attemptsRemaining: ctx.attemptsRemaining || 0, attemptLedger: ctx.attemptLedger, idempotencyKey: ctx.idempotencyKey,
         clientHeaders: ctx.clientHeaders, clientRawHeaders: ctx.clientRawHeaders, stateContext: ctx.stateContext,
-        catalogModels: ctx.catalogModels, pinAccountId: ctx.pinAccountId || "" });
+        catalogModels: ctx.catalogModels, pinAccountId: ctx.pinAccountId || "", pinForced: ctx.pinForced === true,
+        // 上层要「先罚后看」的延迟记账：见 localgw/server.cjs 的 retry-policy 接线处。
+        // 传 undefined 时执行器沿用构造期注入的 applyExtensionFailure（行为与改动前逐字节一致）。
+        onFailure: ctx.penaltySink || undefined });
     }
     // 出站脱敏：拿到渠道后才拿得到策略（见 scrubRequest 注释）
-    const scrubbed = scrubRequest(req, channel);
-    const result = await executeStandard({ provider: captured.provider, pool, store, model: realModel,
+    const scrubbed = scrubRequest(req, policy);
+    // 头覆盖必须**在 ALS 上下文内**执行：真正的头是 executeStandard 深处经
+    // proxy/util.byteSafeHeaders → outbound-hook.applyHeaders 取当前 store 落地的。
+    // run() 为空策略时直通执行（outbound-hook.cjs:46），非标准链/未配渠道零开销。
+    const result = await outboundHook.run(policy, () => executeStandard({ provider: captured.provider, pool, store, model: realModel,
       input: scrubbed.input, signal: requestSignal, onEvent, authorize, probe: !!ctx.probe,
-      excludeAccounts: ctx.excludeAccounts || [], attemptLedger: ctx.attemptLedger, deadlineAt, onFailure: applyFailure,
-      pinAccountId: ctx.pinAccountId || "" });
+      excludeAccounts: ctx.excludeAccounts || [], attemptLedger: ctx.attemptLedger, deadlineAt,
+      onFailure: ctx.penaltySink || applyFailure,
+      pinAccountId: ctx.pinAccountId || "", pinForced: ctx.pinForced === true }));
     // 命中摘要回传给 server.cjs 落 oplog 的 sensitiveHits 列（日志页「敏」列的数据源）
     return scrubbed.hits ? { ...result, outboundHits: scrubbed.hits } : result;
   } catch (error) {

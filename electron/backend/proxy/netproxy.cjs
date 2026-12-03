@@ -307,9 +307,83 @@ function pickEgress(accountId) {
   // rotate：只在启用条目里轮，且必须能拼出合法 URI
   const usable = state.items.filter((it) => it.enabled !== false && proxyUri(it));
   if (!usable.length) throw Object.assign(new Error("代理池中没有可用出口"), { code: "EGRESS_UNAVAILABLE", netproxy: {} });
-  const item = usable[rotateCursor % usable.length];
+  // 先按健康度分流：坏出口绕开；全坏则挑**最早恢复**的那个照发（见模块头「全摘除不等于没出口」）。
+  // 取模基准一律用 rotationPool.length —— 两条路都必须有结果，
+  // 不能因为「刚被自己摘完」而把一次正常请求变成 EGRESS_UNAVAILABLE。
+  const healthy = usable.filter((it) => !egressBlocked(it.id));
+  const rotationPool = healthy.length ? healthy : [...usable].sort((a, b) => (egressHealth.get(a.id)?.openUntil || 0) - (egressHealth.get(b.id)?.openUntil || 0));
+  const item = rotationPool[rotateCursor % rotationPool.length];
   rotateCursor = (rotateCursor + 1) % 1e9;
   return item;
+}
+
+// ===== 出口健康（连接类失败自动摘除 + 到点自动恢复）=====
+//
+// ── 为什么需要这一层 ──────────────────────────────────────────
+// rotate 模式原先「轮到谁就是谁」，坏出口要等**用户手动**去「网络代理」页点测试才能被发现。
+// 一条被 Clash 删掉监听器的条目在轮询里会稳定地每 N 次命中一次，而那 N 次全部 502；
+// 更糟的是插件链拿不到 `error.netproxy` 标记（跨 RPC 只剩 code+message，见
+// localgw/forwarder.cjs 的 applyExtensionFailure），于是「出口不通」会被上游错误分类
+// 归成账号故障并冷却 —— 一条坏出口能慢慢把整条渠道的号逐个罚停。这是最典型的雪崩形状。
+//
+// ── 只作用于 rotate ──────────────────────────────────────────
+// fixed 与「账号绑定出口」都是用户的**显式指认**：显式选择被自动改道，是网关替用户
+// 做了他没做的决定（且直连/别的出口意味着换 IP，对某些渠道等于换风控语境）。
+// 这两条一律不跳过，只在失败时如实标 egress 让上层不罚账号（既有行为）。
+//
+// ── 只统计连接类失败 ─────────────────────────────────────────
+// HTTP 4xx/5xx 是上游的答复，不是出口的病，一个字节都不进这张表。
+// 判据取「fetch 直接抛错 + 请求 signal 未被 abort」：abort 是调用方主动收的，
+// 记它等于把「客户端关页面」算成代理故障。
+//
+// ── 全摘除不等于没出口 ──────────────────────────────────────
+// 所有条目都被标记不健康时**照样发**（挑最早恢复的那个）：这张表回答的是
+// 「优先绕开谁」，不是「能不能拒了这个请求」。宁可撞一次已知坏的出口，
+// 也不要因为自己的健康判定把一次正常流量变成 502。
+const EGRESS_FAIL_THRESHOLD = 2;     // 连续连接类失败 2 次即摘除
+const EGRESS_PROBE_BASE_MS = 30000;  // 摘除后 30s 放回来再试
+const EGRESS_PROBE_CAP_MS = 600000;  // 反复坏则翻倍封顶 10min（不永久拉黑：Clash 会自己重启）
+const egressHealth = new Map();      // item.id → { fails, openUntil, strikes }
+
+/** 记一次连接类失败。返回当前状态供调用方打日志。 */
+function noteEgressFailure(id, now = Date.now()) {
+  const key = String(id || "");
+  if (!key) return null;
+  const prev = egressHealth.get(key) || { fails: 0, openUntil: 0, strikes: 0 };
+  prev.fails += 1;
+  if (prev.fails >= EGRESS_FAIL_THRESHOLD) {
+    prev.strikes += 1;
+    prev.fails = 0;
+    prev.openUntil = now + Math.min(EGRESS_PROBE_BASE_MS * Math.pow(2, prev.strikes - 1), EGRESS_PROBE_CAP_MS);
+  }
+  egressHealth.set(key, prev);
+  return prev;
+}
+
+/** 出口成功回过话：整条清零（连败与摘除时长都不带走，避免「偶发一次成功但永远半死不活」） */
+function noteEgressSuccess(id) {
+  const key = String(id || "");
+  if (key) egressHealth.delete(key);
+}
+
+/** 该出口此刻是否被摘除 */
+function egressBlocked(id, now = Date.now()) {
+  const hit = egressHealth.get(String(id || ""));
+  if (!hit) return false;
+  if (hit.openUntil <= now) return false;
+  return true;
+}
+
+/** 出口健康快照（诊断/界面用；不暴露地址与凭证） */
+function egressHealthView(now = Date.now()) {
+  const out = [];
+  for (const [id, hit] of egressHealth) if (hit.openUntil > now) out.push({ id, until: hit.openUntil, strikes: hit.strikes });
+  return out;
+}
+
+/** 清理过期项（长跑进程里这张表也必须有人收） */
+function pruneEgressHealth(now = Date.now()) {
+  for (const [id, hit] of egressHealth) if (hit.openUntil <= now) egressHealth.delete(id);
 }
 
 // ===== dispatcher 缓存（LRU）=====
@@ -382,6 +456,10 @@ function closeAll() {
     closeAgent(agent);
   }
   agents.clear();
+  // 出口健康一并清零：与 route-state 的「重启清零」同口径 —— 这些判定回答的是
+  // 「接下来这一会儿优先绕开谁」，跨重启保留没有意义（进程重启本身就是一次人工介入，
+  // 且 Clash 可能已在两次启动之间改好了监听器）。留着会把刚起来的实例先挡一轮。
+  egressHealth.clear();
   // 直连常驻池同样释放（停机时调用；置 null 让极端场景下的再次 start 重新建）
   const direct = directDispatcher;
   directDispatcher = null;
@@ -422,11 +500,27 @@ async function fetchThrough(url, opts) {
   if (!agent) throw Object.assign(new Error("代理配置无效"), { code: "EGRESS_UNAVAILABLE", netproxy: { id: item.id } });
   const { fetch: undiciFetch } = require("undici");
   try {
-    return await undiciFetch(url, { ...(opts || {}), dispatcher: agent });
+    const resp = await undiciFetch(url, { ...(opts || {}), dispatcher: agent });
+    // 拿到响应头就算出口「说过话」：HTTP 429/5xx 是上游的答复，与出口健康无关，
+    // 但能收到答复说明这条 TCP+CONNECT+TLS 隧道是通的 —— 必须清零连败，
+    // 否则一条偶尔抽风的出口会被永久摘着。
+    noteEgressSuccess(item.id);
+    return resp;
   } catch (e) {
     // 代理侧失败要能一眼看出是出口的问题：把出口名挂到错误上，转发层文案随之带上
     if (e && typeof e === "object") {
       e.netproxy = { id: item.id, name: item.name, protocol: item.protocol, host: item.host, port: item.port };
+    }
+    // 调用方主动 abort（客户端断连 / 首字节预算到点 / 总时限到点）不是出口的病：
+    // 记它会在全池高并发时把正常出口集体摘掉，制造一次自伤式雪崩。
+    if (!opts?.signal?.aborted) {
+      const h = noteEgressFailure(item.id);
+      pruneEgressHealth();
+      if (h?.openUntil > Date.now()) {
+        // 摘除事实也要挂在错误上：转发层据此能在日志/统计里写「出口 X 已被临时摘除」，
+        // 而不是只留一句「上游连接失败」让人去猜是不是账号问题。
+        if (e && typeof e === "object") e.netproxy.openUntil = h.openUntil;
+      }
     }
     throw e;
   }
@@ -708,6 +802,8 @@ module.exports = {
   list, save, remove, toggle, test, saveSettings,
   clashOptions, syncClash, bindAccount, accountEgress, accountBinding,
   fetchThrough, webSocketThrough, closeAll, proxyUri, cacheKey, endpointOf,
+  // 出口健康：只读视图 + 手动清障（「网络代理」页点测试通过、或用户明知是误判时手动放行）
+  egressHealthView, egressBlocked, noteEgressSuccess, noteEgressFailure, pruneEgressHealth,
   // 供自测与排障：当前生效出口（不含凭证）。Clash 镜像条目的 port 要现取（条目本身不存）
   currentEgress: (accountId) => {
     const it = pickEgress(accountId);

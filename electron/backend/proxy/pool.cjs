@@ -127,16 +127,47 @@ function accountPlan(channel, strategy, excludeIds, maxInFlight, model) {
   });
 }
 
+/** 强制重派（`opts.forcePreferred`）允许被「哪个原因」挡住的指定账号重新上岗。
+ *  白名单制，逐条说清为什么可以：
+ *   · 「本轮已尝试」——上层在同账号原地重发（retry-policy 的 transient resend），
+ *     这正是「先在这个号上再看一眼」的定义，不绕开它就退化成「换号重试」，
+ *     与日志里写的「同账号重发」不符（口径必须一致，否则排障时两边对不上）；
+ *   · 「该账号模型冷却中」——模型×账号负缓存的时长是**猜的档位**（30s/60s/6h），
+ *     上层显式要求再试一次时放行；
+ *   · 「账号非在线状态」且状态恰为 `cooling`——只有这一种 status 是「等一会儿就好」，
+ *     这正是三级选路兜底（`route-assist.bestEffort`）与 5xx 短冷却（10s）的载体。
+ *  **绝不放行**：缺少凭据 / 余额耗尽 / 余额已过期 / disabled / relogin / exhausted ——
+ *  前三条是「等了也没用」，后三条是「需要人介入」，强试只会白打一次上游并续期风控窗口。 */
+function forcable(row) {
+  if (!row || row.eligible) return false;
+  switch (row.reason) {
+    case "本轮已尝试":
+    case "该账号模型冷却中":
+      return true;
+    case "账号非在线状态":
+      return row.account && row.account.status === "cooling";
+    default:
+      return false;
+  }
+}
+
 /** 取值：`preferredId` 是「本轮已由上层定好的账号」（跨渠道积分优先选号的结果）。
  *  只在它**当下仍然 eligible** 时采用；不可用就回落到原排序的首个可用账号——
  *  选号与执行之间有一个毫秒级窗口（账号刚被别的请求冷却 / 并发打满），
  *  上层不需要为此再写第二套兜底：这里回落的就是既有行为。
+ *  `opts.forcePreferred`（v1.96 后补）：上层**明确声明这是对同一个号的刻意重试**
+ *  （`bestEffort` 全池冷却时的强试、retry-policy 的同账号原地重发）时用 ——
+ *  此前 preferred 只在 eligible 时才被采纳，而这两条链路的 preferred 恰恰就是
+ *  「刚被判冷却」的那个号，于是强试永远落到 `rows.find(eligible)`=undefined，
+ *  最终回 `no_account`：**兜底与原地重发都是死路径**（本参数就是为了把它们接通）。
+ *  放行范围见 `forcable`（白名单制，非冷却/缺凭据类不参与）。
  *  `opts.allowSqueeze`（对应设置 routing.allowSqueeze，默认关）：借示例 Agent2API
  *  三级选路的第二级「全忙时按余量挤占」（upstream/rotate.rs）——没有任何可用号时，
  *  从「仅因并发已满被挡」的账号里挑超额最小的强塞一个，宁可多占一格也不直接 503。
  *  只挤并发档：冷却/耗尽/无凭据是「等了也没用」的状态，不参与挤占。 */
 function pickAccount(channel, strategy, excludeIds, maxInFlight, model, preferredId, opts) {
   const squeeze = opts && opts.allowSqueeze === true;
+  const forcePreferred = opts && opts.forcePreferred === true;
   const rows = accountPlan(channel, strategy, excludeIds, maxInFlight, model);
   for (const r of rows) {
     if (r.reason === "余额耗尽" || r.reason === "余额已过期") {
@@ -146,7 +177,11 @@ function pickAccount(channel, strategy, excludeIds, maxInFlight, model, preferre
   const preferred = preferredId
     ? rows.find((r) => r.eligible && String(r.account.id) === String(preferredId))
     : null;
-  let row = preferred || rows.find((r) => r.eligible);
+  // 强制重派只在「正常 preferred 不成立」时才查，健康池零额外开销
+  const forced = !preferred && forcePreferred && preferredId
+    ? rows.find((r) => String(r.account.id) === String(preferredId) && forcable(r))
+    : null;
+  let row = preferred || forced || rows.find((r) => r.eligible);
   if (!row && squeeze) {
     let best = null;
     for (const r of rows) {

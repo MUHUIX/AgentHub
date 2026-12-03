@@ -61,6 +61,8 @@ const EXTRA_FILES = [
   // 模型归并回归：计费解析链（含链式折叠与成环拒绝）、归并不变量清洗、
   // 以及模型维度统计是否真的按归并后分组（排行榜/下拉/明细筛选/CSV 四处同口径）
   "tools/usage-alias-merge-selftest.cjs",
+  // 本地网关原地重发策略：旋钮边界、429/证书/预算排除面、插件错误码归一表回归
+  "tools/localgw-retry-policy-selftest.cjs",
 ];
 
 const targets = [

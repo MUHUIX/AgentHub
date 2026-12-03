@@ -33,6 +33,10 @@ const pool = require("../proxy/pool.cjs");
 const routePlan = require("./route-plan.cjs");
 const routeState = require("./route-state.cjs");
 const lgwConfig = require("./config.cjs");
+// 只借它的「错误码归一表」。retry-policy 自身只 require ../config.cjs，
+// 不会与 route-assist → pool → … 形成环（这点必须守住：一旦出现环，
+// 这里的 require 会拿到半初始化的模块对象，表现是 failureAction 偶发不可用）。
+const retryPolicy = require("./retry-policy.cjs");
 
 /** 这次请求需要哪些能力。判定与 Agent2API 的 RequestNeeds 同口径。 */
 function requestNeeds(body) {
@@ -69,12 +73,19 @@ function supportsBinding(binding, needs) {
  *   rest —— 记退避（上游 5xx / 超时 / 网络，账号本身可能没问题，凉一会儿再试）
  *   sunk —— 记限流垫底（429 / 额度类，疑似共享池被抢，30 分钟后自动回来）
  *   none —— 不记（模型级错误已有账号×模型冷却；取消与出口问题不该罚账号）
+ *
+ * ── 归一表与 retry-policy.cjs 共用同一份（CODE_ALIAS）──────────
+ * 改造前这里只剥 `UPSTREAM_` 前缀，于是「插件自己写语义码」的那批渠道
+ * （RATE_LIMITED / PLAN_LIMIT / AUTH_REQUIRED…，即除 workbuddy 之外的绝大多数）
+ * 在这里一律落到 `none`：**429 不垫底、额度不沉底、5xx 不退避**，
+ * 而它们又因为 category=account 被 `applyExtensionFailure` 冷了一次 ——
+ * 结果就是 route-state 的退避/垫底/熔断三层对插件链完全空转。
+ * 现在两处（记账 + 重发）共用一张表，新增码族只改 retry-policy 一处。
  */
 function failureAction(errCode, failureScope) {
   if (failureScope === "egress") return "none";
-  let code = String(errCode || "").toLowerCase();
-  // 插件协议码统一是 UPSTREAM_<KIND> 形态（provider 侧 KIND_SHAPE），剥前缀后与号池 kind 同口径判定
-  if (code.startsWith("upstream_")) code = code.slice("upstream_".length);
+  // 归一（剥 UPSTREAM_ 前缀 + 语义码别名）由 retry-policy 单点负责，本函数只写动作表
+  const code = retryPolicy.normalizeCode(errCode);
   // 模型级限流罚「账号×模型」负缓存（applyExtensionFailure/applyFailure 已落），不再让账号垫底
   if (code === "model_rate" || code === "model_blocked" || code === "not_found") return "none";
   if (["rate", "quota", "credit", "account_blocked", "429"].includes(code)) return "sunk";

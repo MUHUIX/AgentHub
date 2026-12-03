@@ -28,6 +28,10 @@ const outbound = require("./outbound.cjs");
 const cooldownUntil = new Map();
 /** 渠道连续失败次数（用于指数退避计算） */
 const failCount = new Map();
+/** 渠道 → 最近一次失败时刻（ms）：连败窗的唯一依据。
+ *  必须有这张表：只靠 failCount 判「连续」的话，两次相隔一个月的失败也会被
+ *  当成连败，让一家早就恢复正常的渠道因为陈年旧账被降级翻倍。 */
+const lastFailAt = new Map();
 /** round-robin 轮转游标（进程内；重启归零，不落盘——轮转只是负载分散，不是持久状态） */
 let rrCursor = 0;
 
@@ -70,22 +74,53 @@ function isCooling(id) {
   return true;
 }
 
-/** 渠道失败：记录 + 进入指数退避冷却 */
-function markFailed(id) {
+/** 渠道降级的连败门槛：**首次**「本请求内把这家账号全打光」不降级渠道。
+ *  理由是这一条已经不再影响当次请求 —— failover 循环当时就跳去别的渠道并成功服务了客户端，
+ *  再降级只是对同一次故障的第二重惩罚，正是账号侧「单次 5xx 不罚号」刻意保留的防雪崩节奏
+ *  （语义取自已下线的 proxy/server.cjs:1217-1231，迁 localgw 时这条门槛连同
+ *  `noteChannelFail(chan) >= 2` 一起丢了，变成一次抖动就把渠道关 2 分钟）。 */
+const CHANNEL_FAIL_STRIKE = 2;
+/** 连败判定窗（毫秒）：只有落在窗内的失败才算「连续」。
+ *  没有这道窗，一次今天的失败 + 一次下周的失败也会凑满 2 连 → 降级翻倍，
+ *  等于把「偶发」逐步累积成「结构性故障」的判定 —— 旧实现同样有这扇窗（60s）。 */
+const CHANNEL_FAIL_WINDOW_MS = 60000;
+/** 渠道冷却的抖动比例（±15%）。与 retry-policy 的同名参数同口径：
+ *  多家渠道同时被上游的批量故障（一次上游发布/一次网络抖动）打到时，
+ *  纯指数退避会让它们在**同一毫秒**一起恢复、一起把流量推回那个刚恢复的上游。 */
+const CHANNEL_COOLDOWN_JITTER = 0.15;
+
+/** 渠道失败：记次；达到连败门槛才进入指数退避冷却。
+ *  返回 `{ strikes, cooling, until }` 供调用方打日志（冷却与不冷却两条路都要能被观察到，
+ *  否则「为什么这家没被降级」只能靠人脑补这套计数）。 */
+function markFailed(id, now = Date.now()) {
   const c = lgwConfig.get();
-  const n = (failCount.get(id) || 0) + 1;
+  const prevAt = lastFailAt.get(id) || 0;
+  // 出窗 = 重新起算（不是清零后从 1 开始之外的第二种状态）
+  const n = (now - prevAt <= CHANNEL_FAIL_WINDOW_MS ? (failCount.get(id) || 0) : 0) + 1;
   failCount.set(id, n);
+  lastFailAt.set(id, now);
+  if (n < CHANNEL_FAIL_STRIKE) return { strikes: n, cooling: false, until: 0 };
   const base = c.routing.cooldownMs;
   const cap = c.routing.cooldownCapMs;
-  // 指数退避：base * 2^(n-1)，封顶 cap
-  const backoff = Math.min(cap, base * Math.pow(2, n - 1));
-  cooldownUntil.set(id, Date.now() + backoff);
+  // 指数退避：base * 2^(n-1)，封顶 cap；再叠 ±15% 抖动（钳回 cap，抖动只向下不越过封顶）
+  const raw = Math.min(cap, base * Math.pow(2, n - 1));
+  const jittered = Math.max(1000, Math.round(raw * (1 - CHANNEL_COOLDOWN_JITTER + Math.random() * CHANNEL_COOLDOWN_JITTER * 2)));
+  const until = now + Math.min(jittered, cap);
+  cooldownUntil.set(id, until);
+  return { strikes: n, cooling: true, until };
+}
+
+/** 当前连败计数（只读；出窗的计数按 0 报，与判定口径一致） */
+function failStrikes(id, now = Date.now()) {
+  if (now - (lastFailAt.get(id) || 0) > CHANNEL_FAIL_WINDOW_MS) return 0;
+  return failCount.get(id) || 0;
 }
 
 /** 渠道成功：解除冷却并重置计数 */
 function markSucceeded(id) {
   cooldownUntil.delete(id);
   failCount.delete(id);
+  lastFailAt.delete(id);
 }
 
 /** 渠道打分只比较可用账号数，不跨渠道折算余额。 */
@@ -400,6 +435,7 @@ module.exports = {
   isChannelEnabled,
   isCooling,
   markFailed,
+  failStrikes,
   markSucceeded,
   activeCount,
   testChannel,

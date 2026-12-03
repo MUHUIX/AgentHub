@@ -75,3 +75,7 @@ gateway/public/
 
 # 已停止维护模块的归档代码（本地保留备查，禁止提交与推送）
 /废弃代码（禁止git提交推送）/
+
+# 本机调研附件与截图（不入库）
+/IM Context *.pdf
+/f4fd4e26f0107e62e950f9b28c1f2ad1-2b660ab5-ad36-4216-9344-bf1fcc8b09e1.png

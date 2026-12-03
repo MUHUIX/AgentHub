@@ -84,14 +84,26 @@ function buildArchivedIndex(dir) {
   return index;
 }
 
-function firstModel(value) {
-  if (!value || typeof value !== "object") return null;
-  if (typeof value.model === "string" && value.model.trim()) return value.model;
-  for (const child of Object.values(value)) {
-    const found = firstModel(child);
-    if (found) return found;
+/** 从一个 rollout 事件里取「本轮真正生效的模型」。
+ *  只认权威字段，绝不取 session_meta.base_instructions.provenance.model——
+ *  后者是 Codex 内置 base prompt 的来源戳，恒等于 config 默认 slug（如 gpt-5.6-luna），
+ *  与本次会话用户选的模型无关。曾误用 firstModel 深度递归抓第一个 model 键，
+ *  把整段会话全量 token 记到了默认模型名下。权威优先级（Codex 实测三处均写实际模型）：
+ *    turn_context.model → world_state.state.collaboration_mode.model → thread_settings.model。 */
+function eventModel(item) {
+  if (!item || typeof item !== "object") return null;
+  const p = item.payload;
+  if (!p || typeof p !== "object") return null;
+  const ok = (v) => (typeof v === "string" && v.trim() ? v.trim() : null);
+  // 逐轮权威：turn_context 直接带本轮 model（含 effort），优先采信
+  if (item.type === "turn_context") {
+    return ok(p.model) || ok(p.collaboration_mode && p.collaboration_mode.model) || null;
   }
-  return null;
+  if (item.type === "world_state") {
+    return ok(p.state && p.state.collaboration_mode && p.state.collaboration_mode.model) || null;
+  }
+  // resume / thread_settings_applied 等事件里的线程级模型（若存在）
+  return ok(p.thread_settings && p.thread_settings.model) || null;
 }
 
 function sessionIdFromFile(file) {
@@ -103,7 +115,9 @@ function sessionIdFromFile(file) {
 function parseRolloutFile(file, deviceId, deviceName, since) {
   const events = [];
   let sessionId = sessionIdFromFile(file);
-  let model = null;
+  // 当前权威模型：按文档顺序随 turn_context / world_state / thread_settings 更新；
+  // 每条 token_count 事件绑定「当时」的模型，支持会话中途换模型时正确归属。
+  let activeModel = null;
   // fallback 序号须混入文件维度：会话 resume 后同一 sessionId 会写入新的
   // rollout 文件，纯文件内序号会让两个文件的无 ordinal 事件 id 碰撞，被去重吞掉
   const fileSeqSalt = crypto.createHash("sha1").update(file).digest("hex").slice(0, 8);
@@ -121,7 +135,9 @@ function parseRolloutFile(file, deviceId, deviceName, since) {
     if (item.type === "session_meta" && typeof item.payload?.id === "string") {
       sessionId = item.payload.id;
     }
-    if (!model) model = firstModel(item);
+    // 更新当前权威模型（只在遇到权威事件时改写；provenance 等无关字段不参与）
+    const em = eventModel(item);
+    if (em) activeModel = em;
 
     if (item.type !== "event_msg" || item.payload?.type !== "token_count") continue;
     const usage = item.payload.info?.last_token_usage;
@@ -136,13 +152,17 @@ function parseRolloutFile(file, deviceId, deviceName, since) {
       sequence: item.ordinal ?? `${fileSeqSalt}:${fallbackSequence}`,
       startedAt,
       usage,
+      model: activeModel,
     });
   }
 
-  const modelId = normalizeModel(model || "unknown");
+  // 兜底：文件里出现过权威模型但个别早期事件早于首个权威事件时，用文件级最后已知模型；
+  // 全无则 unknown（不再回落到 provenance 默认名，避免错误归属）
+  const fileModel = activeModel;
   const out = [];
   for (const event of events) {
     const usage = event.usage;
+    const modelId = normalizeModel(event.model || fileModel || "unknown");
     out.push({
       id: `${deviceId}:codex:${sessionId}:${event.sequence}`,
       deviceId,

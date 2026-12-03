@@ -1450,7 +1450,11 @@ async function shutdown(signal) {
   extensionPool.close();
   pluginHost.killAll();
   console.log(`[AgentHub Gateway] 本地网关已停（${drained.drained ? "已排空" : "超时强断"}）`);
-  try { proxyIndex.stopTimers(); } catch { /* 未装配 */ }
+  // shutdown() = stopTimers() + netproxy.closeAll()。原先这里只调 stopTimers()，
+  // 于是容器停机**不释放 undici 出口池**（直连池 + 每条出口的 ProxyAgent），
+  // 靠进程退出兜：滚动重启时这些 keep-alive 连接不会优雅关闭，出口侧会看到
+  // 一批半开连接，短窗口内的新实例请求更容易撞上「同 origin 连接数暴涨」。
+  try { proxyIndex.shutdown(); } catch { /* 未装配 */ }
   try { await poolsync.cancel(); } catch { /* 在途同步收尾 */ }
   try { const p = require(path.join(BACKEND_DIR, "prompts", "index.cjs")); p.shutdown(); } catch { /* 未装配 */ }
   try { const m = require(path.join(BACKEND_DIR, "memory", "index.cjs")); m.shutdown(); } catch { /* 未装配 */ }
