@@ -63,6 +63,12 @@ const EXTRA_FILES = [
   "tools/usage-alias-merge-selftest.cjs",
   // 本地网关原地重发策略：旋钮边界、429/证书/预算排除面、插件错误码归一表回归
   "tools/localgw-retry-policy-selftest.cjs",
+  // 页面可达性：MODULES 声明 ↔ App.vue 挂载块必须一一对应。
+  // 为什么值得进闸（而不是只留在 tools/ 里当手动脚本）：本仓库没有路由库，一个页能不能打开
+  // 由两份清单共同决定，vue-tsc 对模板字符串一条都抓不到。本轮新增三个容器板块 + 两个隐藏
+  // 详情页时，正是这类"少写一处就永远进不去 / 与兜底卡同屏"的错最容易成片出现的时刻。
+  // 已做破坏性验证：故意把 container/overview 的挂载块改名，本脚本立刻判红。
+  "tools/verify/modules-mount-check.cjs",
 ];
 
 const targets = [
