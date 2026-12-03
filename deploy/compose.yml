@@ -18,26 +18,19 @@ services:
   agenthub-gateway:
     # 镜像名小写是 GHCR 的硬要求。标签策略见 .github/workflows/docker.yml：
     #   :latest 最新正式版 · :2 主版本滚动 · :2.0 主.次 · :2.0.5 精确锁 · :dev-<sha> 未发版的手工构建
-    # ⚠️ 截至 2026-11-12 **GHCR 上只有 `dev-<sha>` 这一类标签**：latest 与 semver 只在
-    # `--ref v<tag>` 触发的运行里打，而那样一次成功的运行还没有发生过（第一次尝试失败了，
-    # 原因待用户在 Actions 页面看 job 日志）。所以本文件**不再给默认标签**：
-    # 早期那样做时，用户照文档跑第一步 pull 就 manifest unknown，报错还像网络问题。
-
     #
-    # 该填什么（本机就能查，绕开 ghcr 出网限制）：
+    # 2026-12-03（Docker 方案 P0-0.2）恢复默认 latest：
+    # 这里原本写成 `:?必填`，理由是"截至 2026-11-12 GHCR 上只有 dev-<sha>，没有 latest/semver"。
+    # 那个护栏要防的事已经过去了 —— 自 2026-11-18 的 v2.4.0 起，tag 触发的运行是成功的，
+    # :latest 与 :<版本号> 都在打。留着它只会把"两条命令起服务"变成"先去查 API 找一个存在的标签"。
+    #
+    # ⚠️ 一条必须知道的运维事实（也是 P0-0.1 要根治的）：**发版不会自动出镜像**。
+    # release.yml 里没有 docker 步骤，而 GitHub 规定 GITHUB_TOKEN 创建的 tag 不再触发其它 workflow，
+    # 所以 `docker.yml` 要人手跑一次：`gh workflow run "Docker image" --ref v<版本>`。
+    # 自查镜像到没到（本机可跑，绕开 ghcr 出网限制）：
     #   curl -s https://api.github.com/repos/MUHUIX/AgentHub/actions/workflows/docker.yml/runs?per_page=5
-    #   取最近一条 conclusion=success 的运行，看它的 head_branch：
-    #     · head_branch 是 v* → 有 latest / 2.x.y，可填 `latest` 或精确版本
-    #     · head_branch 是 main（workflow_dispatch）→ 只有 dev-<该 run 的 head_sha 前 7 位>
-    # 想让 latest 真的存在，两条路：(a) `gh workflow run "Docker image" --ref v<版本>`（--ref 必须是 tag）
-    #                        (b) Actions 页面 Run workflow 勾 mark_latest=true
-
-    # ⚠️ 标签**必填、故意不给默认值**。早期这里是"默认取 latest"的写法，
-    # 但 GHCR 上今天只有 main 手工触发产出的 `dev-<sha>`，**没有 :latest、也没有 semver 标签**
-    # （latest/semver 只在 tag 触发的运行里打，见 .github/workflows/docker.yml 顶部说明）。
-    # 给个不存在的默认值 = 用户照文档跑，第一步 pull 就 manifest unknown，报错还像网络问题。
-    # 现在缺它会当场停下并给出可操作的修法，而不是静默去拉一个拉不到的镜像。
-    image: ghcr.io/muhuix/agenthub-gateway:${AGENTHUB_IMAGE_TAG:?必填：GHCR 上当前只有 dev-<sha>，没有 latest/semver 标签；先在 deploy/.env 里填一个真实存在的标签，取法见本文件顶部注释与 upgrade.md}
+    #   → 最近一条 conclusion=success 且 head_branch 是 v* 的运行，就是 :latest 当前指向的版本。
+    image: ghcr.io/muhuix/agenthub-gateway:${AGENTHUB_IMAGE_TAG:-latest}
 
 
     container_name: agenthub-gateway
@@ -70,19 +63,35 @@ services:
       # 透传"我要公开"的意图：入口据此判断 公开+无 token → 拒绝启动（四态表第 ① 态）
       AGENTHUB_ADMIN_PUBLIC: ${AGENTHUB_ADMIN_PUBLIC:-}
       TZ: ${TZ:-Asia/Shanghai}
-      # ── 插件相关（可选，默认全部注释）───────────────────────────────
-      # 形态边界、为什么 v1 界面型不做、该指哪份 feed：见 gateway/README.md
+      # ── 插件相关 ───────────────────────────────────────────────
+      # 形态边界、为什么 v1 界面型不做：见 gateway/README.md
       # 「插件：容器形态只支持 v2 provider 型」一节（唯一权威出处，本文件不复述）。
-      # 容器默认**不**跑插件自动更新链路；要开再取消注释。
+      #
+      # ⚠️ **这一行是打开的，不要顺手注释掉**（Docker 方案 P0-0.3 / 问题 A3）。
+      # 程序内置的 DEFAULT_FEED 指向 `plugin-index.json` —— 那是**给 Windows 桌面版**的索引，
+      # 里面只有 win32/x64 的包。容器是 linux/glibc，装了会被验签的平台检查当场拒
+      # （electron/backend/extensions/manifest.cjs:146），报错文案里还带 "libc" 这种用户看不懂的字。
+      # 之前这一行是注释态，等于"开箱装插件必然失败"。
+      #
+      # 代价（必须写清，别让人以为坏了）：设了它 → `GET /api/plugins/feed` 回
+      # `source="env"` / `lockedByEnv=true`，插件页的 feed 输入框**开箱就是灰的**，
+      # 在页面上改 feed 会被 409 明确拒绝（不是 bug，是"由 compose 固定"）。
+      # 要用镜像站/内网源：改这一行的 URL 后 `docker compose up -d` 重建容器。
+      # ARM 机器（部分群晖/树莓派）把文件名换成 `plugin-index-linux-arm64-glibc.json`；
+      # alpine/musl 基础镜像换 `-musl` 那份。
+      AGENTHUB_PLUGIN_FEED: ${AGENTHUB_PLUGIN_FEED:-https://github.com/UltimateREN/AgentHub_skill/releases/latest/download/plugin-index-linux-x64-glibc.json}
+      # 容器默认**不**跑插件自动更新链路（无人值守的服务器上自动换执行引擎不划算）；要开再取消注释。
       # AGENTHUB_PLUGIN_AUTO_UPDATE: "1"
       # 装完即信任（跳过"人工确认授权"）——只建议个人 NAS 图省事时用。
       # AGENTHUB_PLUGIN_TRUST_ON_INSTALL: "1"
-      # 固定插件 feed 到 glibc 专用索引。**注意一设就会 lockedByEnv**：
-      # 之后在插件页改 feed 会被明确拒绝（409），不是坏了。详见上面那一节。
-      # AGENTHUB_PLUGIN_FEED: https://github.com/UltimateREN/AgentHub_skill/releases/latest/download/plugin-index-linux-x64-glibc.json
       # 出站代理：容器形态**只认环境变量**（不探本机端口，容器里的 127.0.0.1 是它自己）。
+      # 自 2026-12-03 起这条对**号池同步也生效**（P1.4：入口挂了 undici 全局代理分发器，
+      # 让 webdav.cjs / s3.cjs 的裸 fetch 同样按 HTTP_PROXY / HTTPS_PROXY / NO_PROXY 出网）。
+      # 之前只有插件更新与价格拉取认代理，号池同步只走直连 —— 需要代理出网的机器上会表现成
+      # "插件能连、号池死活同步不上、报错像口令填错了"。
       # HTTP_PROXY: http://192.168.1.10:7890
       # HTTPS_PROXY: http://192.168.1.10:7890
+      # NO_PROXY: 192.168.1.0/24,localhost
     volumes:
       # 相对路径按本文件所在目录 deploy/ 解析 → 默认 deploy/data。
       # 跨机部署或路径不确定时用绝对路径更稳：AGENTHUB_DATA_DIR_HOST=/vol1/docker/agenthub-data

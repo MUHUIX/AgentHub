@@ -2,32 +2,53 @@
 
 面向**使用者**的部署资料。
 
-## ⚠️ 先看清你现在处在哪一档（**今天**是第 1 档）
+## 先看清你现在处在哪一档
 
-`compose.yml` 拉的是 GHCR 预构建镜像。**镜像已经有了，但没有 `:latest`、也没有 `2.x.y` 这类正式标签** ——
-`.github/workflows/docker.yml` 已经在主干上并成功跑过一次，可那次是从 `main` 手工触发的，
-而 `latest` / semver 标签的规则只在"`--ref` 指向 `v*` tag 的运行"里才打（另一次 `--ref v2.1.0`
-的运行**失败了，原因待查 Actions 日志**）。所以今天 GHCR 上只有 `dev-<sha>` 这种一次性标签。
+`compose.yml` 拉的是 GHCR 预构建镜像，**默认标签是 `latest`**（2026-12-03 起恢复默认；
+在此之前这里是"必填无默认"，因为当时 GHCR 上确实只有 `dev-<sha>` 这类一次性标签 ——
+那个护栏要防的事已经过去了，`v2.4.0` 起 tag 触发的构建成功、`:latest` 与 `:2.x.y` 都在打）。
 
-这比"镜像不存在"更容易踩：产物在、名字不对，`pull` 的报错还长得像网络问题。
-因此 `compose.yml` 已把 `AGENTHUB_IMAGE_TAG` 改成**必填无默认**（缺了立刻报错，不会静默去拉 `latest`）。
+⚠️ 但有一条运维事实必须知道：**发版不会自动出镜像**。
+`.github/workflows/docker.yml` 是独立一条流水线，而 GitHub 规定 `GITHUB_TOKEN` 创建的 tag
+不会再触发其它 workflow —— 所以每次发版要**人手跑一次**：
 
-**先查一眼现在能填什么**（本机就能跑，不依赖能不能连上 ghcr）：
+```bash
+gh workflow run "Docker image" --ref v<版本>     # --ref 必须是 tag；填分支名只会产出 dev-<sha>
+```
+
+**不确定 latest 指到哪？**（本机就能查，不依赖能不能连上 ghcr）
 
 ```bash
 curl -s https://api.github.com/repos/MUHUIX/AgentHub/actions/workflows/docker.yml/runs?per_page=5
 ```
 
-看最近一条 `conclusion=success` 的运行：`head_branch` 是 `v*` → 可以填 `latest` 或该版本号；
-是 `main` → 只能填 `dev-<那条 run 的 head_sha 前 7 位>`。
+看最近一条 `conclusion=success` 的运行：`head_branch` 是 `v*` → `latest` 就是那个版本；
+只有 `main` 的手工运行 → 那会儿的产物是 `dev-<head_sha 前 7 位>`，用它或回到 ① 档现场 build。
 
 | 档 | 什么时候适用 | 怎么起 |
 | --- | --- | --- |
-| **① 现场 build（今天最省事）** | 不想先查标签、或要跑未发布的改动 | 见下面「三条命令（现场 build 版）」 |
-| ② 拉预构建镜像 | 你已经按上面查到一个**真实存在**的标签并填进 `.env` | 见「两条命令（镜像已发布版）」 |
+| **① 拉预构建镜像（默认路径）** | 正常部署与升级，目标机不装 Node、不 clone 仓库 | 见下面「两条命令（拉镜像版）」 |
+| ② 现场 build | 要跑未发布的改动、或镜像确实还没出 | 用 `gateway/docker-compose.yml`（那份带 `build:`） |
 
 
-## 三条命令（现场 build 版 —— 当前默认路径）
+## 两条命令（拉镜像版 —— 默认路径）
+
+
+```bash
+# ① 准备配置与数据目录
+cp deploy/.env.example deploy/.env
+#    编辑 deploy/.env，只填两个必填项：AGENTHUB_SECRET_KEY 与 AGENTHUB_ADMIN_TOKEN
+#    （镜像标签不用填，默认 latest）
+mkdir -p deploy/data && sudo chown 1000:1000 deploy/data     # 容器内是 uid 1000 在写
+
+# ② 起服务
+docker compose -f deploy/compose.yml up -d
+
+# ③ 打开控制台
+#    http://127.0.0.1:19528/     输入 AGENTHUB_ADMIN_TOKEN 登录
+```
+
+## 三条命令（现场 build 版 —— 要跑未发布的改动时用）
 
 需要本机有 Docker；**不需要** clone 整个仓库，但需要仓库里的 `gateway/` 目录
 （Dockerfile 的 build context 是仓库根，所以要带上根 `package.json`、`package-lock.json`、`src/`、`index.html`、`vite.config.ts`、`electron/backend`）。最省事就是 clone 后切到要部署的版本。
@@ -40,22 +61,6 @@ mkdir -p gateway-data && sudo chown 1000:1000 gateway-data     # 容器内是 ui
 
 # ② 现场构建并启动（这一份 compose 就是 build 版）
 docker compose --env-file gateway/.env -f gateway/docker-compose.yml up -d --build
-
-# ③ 打开控制台
-#    http://127.0.0.1:19528/     输入 AGENTHUB_ADMIN_TOKEN 登录
-```
-
-## 两条命令（镜像已发布版 —— 前提是你查到一个真实存在的标签）
-
-
-```bash
-# ① 准备配置与数据目录
-cp deploy/.env.example deploy/.env
-#    编辑 deploy/.env，只填两个必填项：AGENTHUB_SECRET_KEY 与 AGENTHUB_ADMIN_TOKEN
-mkdir -p deploy/data && sudo chown 1000:1000 deploy/data     # 容器内是 uid 1000 在写
-
-# ② 起服务
-docker compose -f deploy/compose.yml up -d
 
 # ③ 打开控制台
 #    http://127.0.0.1:19528/     输入 AGENTHUB_ADMIN_TOKEN 登录

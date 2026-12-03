@@ -13,7 +13,9 @@
 #
 # 账号从哪来（两条路，详见 gateway/README.md）：
 #   ① 配同一个 WebDAV/S3：PUT /api/config/webdav 写入后由 poolsync 调度器接管（推荐，桌面版↔容器互联）
-#      注意：保存本身不会立刻跑一次同步（"保存即同步"属总纲阶段 3）；要马上拉号请手动触发 proxy_poolsync_run
+#      **首次配置会自动排定一次号池同步**（响应里 autoSyncTriggered:true，见 index.cjs 的
+#      registerConfigRoutes）；已配置过再改字段不触发（与桌面同口径，免得每次微调都发一轮全量同步）。
+#      要立刻手动拉一次号：调 RPC proxy_poolsync_run，或用设置页的「立即同步号池」按钮。
 #   ② POST /api/accounts/import 导入 JSON（桌面版导出的快照或手工凭据）
 # 注意：与桌面版共用同一个数据卷拿不到凭据——桌面凭据是 safeStorage 密文，容器解不开
 #
@@ -98,6 +100,6 @@ services:
       resources:
         # 512M 是四模块 + sqlite 的历史值（**未实测**，实测与调参归总纲阶段 5）。
         # 要装外置插件请先提到 1G：插件子进程与容器共享同一 cgroup
-        # （stdio-transport.cjs:46 的 spawn 继承资源限制），512M 下 OOM 会连坐宿主被杀、
+        # （electron/backend/extensions/stdio-transport.cjs:46 的 spawn 继承资源限制），512M 下 OOM 会连坐宿主被杀、
         # 服务整体不可用（专项 §S7 / 风险 R4）。改法：limits.memory: 1G
         limits: { memory: 512M }

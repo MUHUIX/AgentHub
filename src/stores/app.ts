@@ -11,12 +11,30 @@
 // 应用级状态：配置（主题 / 模块顺序 + 技能仓库配置）、当前模块与子页面、技能仓库全局数据
 import { defineStore } from "pinia";
 import { MODULES } from "../types";
-import { moduleEnabled } from "../api/caps";
-import type { AppConfig, SettingsTab, ModuleDef, ModuleKey, PageDef, Overview, ToolRow, ProxyChannelId } from "../types";
+import { moduleEnabled, isWebTransport, serverModules, pageHidden, moduleReason } from "../api/caps";
+import type { AppConfig, SettingsTab, ModuleDef, ModuleKey, DesktopModuleKey, PageDef, Overview, ToolRow, ProxyChannelId } from "../types";
 // 提示词库默认值：单一事实源在 types（配置页从 promptTypes re-export 拿同一份），
 // 这里只做「后端缺字段 / 浏览器 mock」时的深合并基线
 import { PROMPTS_CONFIG_DEFAULTS, LOCALGW_CONFIG_DEFAULTS, PET_CONFIG_DEFAULTS } from "../types";
 import * as api from "../api/ipc";
+import { getFrameworkConfig, putFrameworkConfig } from "../api/gateway";
+
+/** 点路径读值（只服务 framework 白名单那 43 条，不接任意路径） */
+function readPath(obj: Record<string, unknown> | undefined, dotted: string): unknown {
+  if (!obj) return undefined;
+  return dotted.split(".").reduce<unknown>((acc, k) => (acc && typeof acc === "object" ? (acc as Record<string, unknown>)[k] : undefined), obj);
+}
+/** 点路径写值，中间层缺失时建对象（只用于把白名单路径摊回嵌套结构发 PUT，不碰任意路径） */
+function writePath(obj: Record<string, unknown>, dotted: string, value: unknown): void {
+  const keys = dotted.split(".");
+  let cur = obj;
+  for (let i = 0; i < keys.length - 1; i++) {
+    const k = keys[i];
+    if (!cur[k] || typeof cur[k] !== "object") cur[k] = {};
+    cur = cur[k] as Record<string, unknown>;
+  }
+  cur[keys[keys.length - 1]] = value;
+}
 
 /** 递归合并：以 base 为基线补全 patch 缺失的嵌套字段；数组与原始值一律整体取 patch（有则覆盖）。
  *  用途：后端返回的配置一旦缺某个嵌套字段（旧版后端 / 字段重命名 / mock 未同步），浅合并会让
@@ -43,8 +61,10 @@ const defaultConfig: AppConfig = {
   fxPools: false,
   fxCursor: true,
   // moduleOrder 直接由 MODULES 派生：MODULES 里新增板块（如 prompts）时这里自动带上，
-  // 不需要再手工补一份顺序，避免两处清单不同步导致新板块在左栏「不存在」
-  moduleOrder: MODULES.map((m) => m.key),
+  // 不需要再手工补一份顺序，避免两处清单不同步导致新板块在左栏「不存在」。
+  // ⚠️ 只派生桌面板块：Web 专属板块（服务总览 / 用量中心 / 插件）不进这份持久化清单，
+  // 否则桌面版会开始往 config.json 里写三个它永远用不到的键 —— 那是磁盘语义变化，不是"零变化"。
+  moduleOrder: MODULES.filter((m) => !m.webOnly).map((m) => m.key),
   modules: { skills: { enabled: true }, sync: { enabled: true }, proxy: { enabled: true }, memory: { enabled: true }, prompts: { enabled: true }, localgw: { enabled: true } },
   tools: {},
   customDirs: [],
@@ -191,6 +211,11 @@ export const useAppStore = defineStore("app", {
     plugins: [] as api.PluginInfo[],
     /** 主区域正在内嵌的插件页；null = 显示普通模块页面 */
     pluginView: null as { id: string; url: string; title: string } | null,
+    // ===== 容器形态的可写配置（/api/config/framework）=====
+    /** 后端下发的可写路径清单（以那次 GET 返回的 writable 为准，前端不另存一份） */
+    frameworkWritable: [] as string[],
+    /** 上次读/写成功时各路径值的指纹：保存只发真的变过的，避免多带字段覆盖别人的改动 */
+    frameworkSnapshot: {} as Record<string, string>,
   }),
   getters: {
     isDark: (s) => s.config.theme === "dark",
@@ -200,27 +225,50 @@ export const useAppStore = defineStore("app", {
      *  Web 托管形态按服务端能力清单裁剪（容器版只有 proxy），桌面全量 */
     orderedModules(s): (ModuleDef & { enabled: boolean })[] {
       const byKey = new Map(MODULES.map((m) => [m.key, m]));
-      // 只按 moduleOrder 映射取模块是不够的：moduleOrder 是「用户顺序」的持久化快照，
-      // 一旦它缺某个 key（老配置没写过新板块、后端 normalizeModuleOrder 归一化、
-      // Web 托管形态下发的是旧清单、将来新增第七板块），该板块就从左栏凭空消失且没有任何提示。
-      // 与 electron/backend/config.cjs 的 normalizeModuleOrder()「缺失模块按默认顺序补尾」
-      // 保持对称：先按用户顺序取，再把 MODULES 里没被覆盖的 key 按内置顺序补到末尾。
-      const order = [...s.config.moduleOrder, ...MODULES.map((m) => m.key).filter((k) => !s.config.moduleOrder.includes(k))];
-      return order.map((k) => byKey.get(k)).filter((m): m is ModuleDef => !!m)
+      const web = isWebTransport();
+      // 容器（探到 capabilities）：板块的**存在与先后**一律以服务端下发清单为准。
+      // 为什么不在前端排：新板块「服务总览」要排第一，而桌面那条用户自定义 moduleOrder
+      // 里压根没有它（它不属于桌面语义）。让后端一处说了算，前端不再存第二份板块顺序。
+      //
+      // 桌面（caps===null）：保持原来的"先按用户顺序取，再把 MODULES 里没被覆盖的 key
+      // 按内置顺序补到末尾"——只按 moduleOrder 映射取是不够的：一旦它缺某个 key（老配置没写过
+      // 新板块、后端 normalizeModuleOrder 归一化、将来新增板块），该板块就从左栏凭空消失且
+      // 没有任何提示，这与 electron/backend/config.cjs 的 normalizeModuleOrder() 保持对称。
+      const order: ModuleKey[] = web
+        ? (serverModules() || []) as ModuleKey[]
+        : [...s.config.moduleOrder, ...MODULES.map((m) => m.key).filter((k) => !s.config.moduleOrder.includes(k))];
+      return order
+        .map((k) => byKey.get(k))
+        .filter((m): m is ModuleDef => !!m)
+        // Web 专属板块只在容器渲染：桌面探不到 capabilities ⇒ 这里滤掉 ⇒ 左栏逐字不变
+        .filter((m) => (web ? true : !m.webOnly))
         .filter((m) => moduleEnabled(m.key))
-        .map((m) => ({ ...m, enabled: !s.config.modules?.[m.key] || s.config.modules[m.key].enabled !== false }));
+        .map((m) => ({ ...m, enabled: !s.config.modules?.[m.key as DesktopModuleKey] || s.config.modules[m.key as DesktopModuleKey].enabled !== false }));
+    },
+    /** 本形态没有、但要**如实告诉用户为什么没有**的板块（容器里 = 用量统计 / 技能仓库）。
+     *  为什么不干脆不渲染：凭空少两块会让用户以为"装坏了"；置灰 + 一句原因才是诚实降级。
+     *  文案来自后端 moduleReasons（同一份事实只有一个出处，前端不重复维护提示语）。
+     *  桌面形态 orderedModules 本就含全部六块 ⇒ 本 getter 恒空 ⇒ 左栏不变。 */
+    offPlatformModules(): { key: ModuleKey; name: string; reason: string }[] {
+      const have = new Set(this.orderedModules.map((m) => m.key));
+      return MODULES.filter((m) => !m.webOnly && !have.has(m.key) && moduleReason(m.key))
+        .map((m) => ({ key: m.key, name: m.name, reason: moduleReason(m.key) as string }));
     },
     /** 当前模块的子页面：memory 模块按 ui.tabs 白名单过滤（空=默认核心页；dashboard/browse 保底），其余模块全量返回 */
     pagesOf(s): PageDef[] {
       const all = this.moduleOf(s.activeModule).pages;
-      if (s.activeModule !== "memory") return all;
+      // hidden 页（技能详情 / 提示词详情）在 MODULES 里声明只为让 pageValid 认它，不能进横条页签
+      let list = all.filter((p) => !p.hidden);
+      // 形态级隐藏页：容器把 localgw/stats 并入「用量中心」，同一份 localgw_logs 不该出现两个入口
+      if (isWebTransport()) list = list.filter((p) => !pageHidden(s.activeModule, p.id));
+      if (s.activeModule !== "memory") return list;
       // 默认核心页：接入/导入/同步三段已并入 hub；老配置显式勾选 agents/import/sync 的仍照常显示
       const DEFAULT_TABS = ["dashboard", "browse", "projects", "profile", "hub", "auto", "sync", "logic"];
       const allow = new Set(s.memoryTabs.length ? s.memoryTabs : DEFAULT_TABS);
       allow.add("dashboard");
       allow.add("browse");
       if (allow.has("sync")) allow.add("logic");
-      return all.filter((p) => allow.has(p.id));
+      return list.filter((p) => allow.has(p.id));
     },
     /** 子页面徽标：技能仓库的待裁决数走实时数据，其余模块暂用静态 mock 值 */
     pageBadge(s): (pageId: string) => string | undefined {
@@ -284,12 +332,28 @@ export const useAppStore = defineStore("app", {
         this.config = JSON.parse(JSON.stringify(defaultConfig));
         this.configLoadError = e instanceof Error ? e.message : String(e || "配置加载失败");
       }
+      // 容器形态的配置真身在下一条：load_config 被 DENY 是有意的（那是一条能把绝对路径、
+      // 口令类写进来的通路），但 /api/config/framework 开了**路径白名单**的读写口 —— 主题、
+      // 动效、板块顺序、号池与网关的限参这些"在容器里改了有意义"的项从那里读、也写回那里。
+      // 缺这一步的后果不是"不能改"，而是改了不报错、刷新就丢、界面还显示保存成功 —— 撒谎。
+      if (isWebTransport()) await this.loadFramework();
       // 启动默认板块：左栏模块自定义排序的第一个【已启用】板块（关闭的板块置灰不可选），
       // 页面取其第一个子页；全部未启用时回落第一个（后端 module_toggle 有「至少留一个」守卫）
       const first = this.orderedModules.find((m) => m.enabled) || this.orderedModules[0];
       if (first) {
         this.activeModule = first.key;
         this.activePage = first.pages[0].id;
+      }
+      // 容器形态改落「服务总览」：按 moduleOrder 裁出来的第一个是 memory（桌面那份默认顺序里
+      // 没有 container），而记忆中枢仪表盘在容器里几乎全是"写操作被拒"的入口 —— 首屏给人的
+      // 感觉就是"哪儿都不能点"。服务总览才是"这台服务现在怎么样"的正确答案。
+      // 前置 isWebTransport() 是硬要求：桌面 caps 为 null，绝不能进这个分支。
+      if (isWebTransport() && moduleEnabled("container")) {
+        const co = MODULES.find((m) => m.key === "container");
+        if (co) {
+          this.activeModule = "container";
+          this.activePage = co.pages[0].id;
+        }
       }
       // 恢复上次停留的页面（轻量模式销毁界面后唤回时，用户应回到原处而不是默认页）。
       // 只在模块与页面都仍然合法时恢复 —— 记忆页签白名单会变、模块顺序也可能被改过，
@@ -316,12 +380,76 @@ export const useAppStore = defineStore("app", {
     },
     async save() {
       try {
+        // 容器形态：写 /api/config/framework（路径白名单，全有或全无）。
+        // 桌面形态 api.saveConfig 原路不动 —— 这是"桌面行为不变"的落点，不是靠自觉。
+        if (isWebTransport()) return await this.saveFramework();
         return await api.saveConfig(this.config);
       } catch (e) {
         // 保存失败不抛断：设置弹窗内的表单区有自己的错误展示
         console.warn("配置保存失败", e);
         return { ok: false, message: String((e as Error).message || e) };
       }
+    },
+    /** 读容器可写配置并覆盖到 this.config 的对应路径上。
+     *  失败保持默认值并把原因留在 configLoadError —— 但**不覆盖** load_config 那条更具体的文案，
+     *  除非 framework 自己也失败（两处都失败才说"配置未加载"）。 */
+    async loadFramework() {
+      try {
+        const r = await getFrameworkConfig();
+        if (!r || r.ok !== true || !r.config) return;
+        this.frameworkWritable = Array.isArray(r.writable) ? r.writable : [];
+        for (const p of this.frameworkWritable) {
+          const v = readPath(r.config, p);
+          if (v === undefined) continue;
+          writePath(this.config as unknown as Record<string, unknown>, p, v);
+          this.frameworkSnapshot[p] = JSON.stringify(v);
+        }
+        // framework 读成功 ⇒ 容器里"配置由 /api/config 统一管理"那句不再是障碍，清掉横幅；
+        // 只在这一次真的拿到了数据时才清，否则等于把别的真实错误也抹了
+        this.configLoadError = "";
+        // 外观类改动要立刻作用到 DOM（load() 里 applyTheme 在本函数之后，但设置弹窗内
+        // 保存后重开、以及登录态恢复的路径不一定经过那里，这里补一次同源的 apply）
+        this.applyThemeQuiet(this.config.theme);
+      } catch {
+        /* 容器未实现该端点（老镜像）或只读令牌无权：静默保持默认值，不阻塞整个界面 */
+      }
+    },
+    async saveFramework() {
+      // 只把"相对上次快照真的变了"的可写路径发回去：
+      // ① 载荷小；② 不会因为前端多带了一个它以为没改的字段而覆盖别人的改动；
+      // ③ 后端对未列出的路径是"明确拒绝"而非忽略 —— 少发比多发安全。
+      const payload: Record<string, unknown> = {};
+      const sent: string[] = [];
+      for (const p of this.frameworkWritable) {
+        let v = readPath(this.config as unknown as Record<string, unknown>, p);
+        if (v === undefined) continue;
+        // 容器左栏的板块顺序含 Web 专属板块，而白名单只认那六个（后端 FRAMEWORK_MODULE_KEYS）：
+        // 保序滤掉，改一个就整次被拒并不等于用户做错了什么。
+        if (p === "moduleOrder" && Array.isArray(v)) {
+          v = (v as string[]).filter((k) => !MODULES.find((m) => m.key === k)?.webOnly);
+        }
+        const sig = JSON.stringify(v);
+        if (this.frameworkSnapshot[p] === sig) continue;
+        writePath(payload, p, v);
+        sent.push(p);
+      }
+      if (!sent.length) return { ok: true, message: "", accepted: [] as string[] };
+      try {
+        const r = await putFrameworkConfig(payload);
+        for (const p of sent) this.frameworkSnapshot[p] = JSON.stringify(readPath(this.config as unknown as Record<string, unknown>, p));
+        return { ok: true, message: "", accepted: r.accepted || sent };
+      } catch (e) {
+        const err = e as Error & { rejected?: { path: string; reason: string }[] };
+        const list = Array.isArray(err.rejected) && err.rejected.length
+          ? `（${err.rejected.map((x) => `${x.path}：${x.reason}`).join("；")}）`
+          : "";
+        // 逐项把被拒路径与原因带出去，不合并成一句"保存失败"—— 那是本方案要消灭的静默失败
+        return { ok: false, message: `${err.message || "配置保存失败"}${list}` };
+      }
+    },
+    applyThemeQuiet(theme: "dark" | "light") {
+      document.documentElement.setAttribute("data-theme", theme);
+      document.documentElement.classList.toggle("dark", theme === "dark");
     },
     applyTheme(theme: "dark" | "light") {
       this.config.theme = theme;
@@ -432,8 +560,12 @@ export const useAppStore = defineStore("app", {
       this.pageBeforeConfig = "";
       // 切模块即离开插件页面（插件页面不属于任何模块）
       this.pluginView = null;
-      // 已停用的板块置灰不可点（issue #91）：入口拦在切换处，避免渲染层绕过
-      if (this.config.modules?.[key] && this.config.modules[key].enabled === false) return;
+      // 已停用的板块置灰不可点（issue #91）：入口拦在切换处，避免渲染层绕过。
+      // ⚠️ 只对桌面板块查这份开关：config.modules 的类型是 Record<DesktopModuleKey,…>，
+      // Web 专属板块（服务总览 / 用量中心 / 插件）的显隐唯一依据是 capabilities，
+      // 这里查不到就是"没被关掉"，不去造第二个真相来源。
+      const toggleable = this.config.modules as Record<string, { enabled: boolean }> | undefined;
+      if (toggleable?.[key] && toggleable[key].enabled === false) return;
       if (this.activeModule === key) return;
       this.activeModule = key;
       this.activePage = this.moduleOf(key).pages[0].id;

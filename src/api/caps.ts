@@ -19,12 +19,29 @@ export interface CommandCaps {
   reason?: string;
 }
 
+/** 各事件流在容器里是否真的接得通（memory/prompts 的广播出口依赖 BrowserWindow，容器内会丢）。
+ *  后端把这件事变成一个可如实呈现的事实下发；前端据此标「非实时（轮询）」而不是挂一条永远不动的进度条。 */
+export interface RealtimeCaps {
+  proxy?: boolean;
+  localgw?: boolean;
+  pluginUpdate?: boolean;
+  memory?: boolean;
+  prompts?: boolean;
+}
+
 export interface Caps {
   platform: string;
   version: string;
   modules: string[];
   features: Record<string, boolean>;
   commands: Record<string, CommandCaps>;
+  /** 本实例到底有没有启用管理令牌（免鉴权下发，登录页与总览都要读） */
+  authRequired?: boolean;
+  realtime?: RealtimeCaps;
+  /** 被 capabilities.modules 裁掉的板块 → 一句可见原因（左栏置灰项用，而不是凭空消失） */
+  moduleReasons?: Record<string, string>;
+  /** 形态下要隐藏的页（如容器把 localgw/stats 并入「用量中心」，避免左栏出现两个同名页） */
+  hiddenPages?: string[];
 }
 
 let caps: Caps | null = null;
@@ -54,6 +71,13 @@ export function moduleEnabled(key: string): boolean {
   return !caps || caps.modules.includes(key);
 }
 
+/** 服务端下发的板块清单（**含顺序**）；桌面（无 caps）返回 null，调用方走用户自定义 moduleOrder。
+ *  容器板块的先后由这里给，不再靠前端猜：新板块「服务总览」要排第一，而桌面版那条 moduleOrder
+ *  默认清单里压根没有它 —— 让后端一处说了算，避免前后端各存一份板块顺序。 */
+export function serverModules(): string[] | null {
+  return caps ? caps.modules : null;
+}
+
 /** 命令模式：desktop（无 caps）返回 undefined，容器按服务端声明返回 read/write/deny */
 export function commandMode(cmd: string): CommandMode | undefined {
   return caps?.commands[cmd]?.mode;
@@ -63,4 +87,31 @@ export function commandMode(cmd: string): CommandMode | undefined {
 export function denyReason(cmd: string): string | null {
   const c = caps?.commands[cmd];
   return c && c.mode === "deny" ? c.reason || "该操作在容器形态不可用" : null;
+}
+
+/** 被裁板块的可见原因；桌面（无 caps）恒 null */
+export function moduleReason(key: string): string | null {
+  return caps?.moduleReasons?.[key] || null;
+}
+
+/** 页是否要在当前形态隐藏（如容器把网关用量并入「用量中心」）；桌面恒 false */
+export function pageHidden(moduleKey: string, pageId: string): boolean {
+  const hidden = caps?.hiddenPages;
+  return Array.isArray(hidden) && hidden.includes(`${moduleKey}/${pageId}`);
+}
+
+/** 能力位（serviceControl / fileDialog / sse）；桌面未下发 → undefined，调用方按"有能力"处理 */
+export function feature(name: string): boolean | undefined {
+  return caps?.features?.[name];
+}
+
+/** 某板块的事件流是否接得通；桌面（无 caps）按接通处理，保持今天的行为 */
+export function realtimeOf(section: keyof RealtimeCaps): boolean {
+  const r = caps?.realtime;
+  return r ? r[section] !== false : true;
+}
+
+/** 实例版本与平台（总览页状态条用）；桌面返回空串，由调用方回落既有来源 */
+export function capsMeta(): { version: string; platform: string } {
+  return { version: caps?.version || "", platform: caps?.platform || "" };
 }

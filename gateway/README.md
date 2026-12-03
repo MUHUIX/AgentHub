@@ -25,6 +25,20 @@ docker compose --env-file gateway/.env -f gateway/docker-compose.yml up -d --bui
 - Web 控制台：`http://127.0.0.1:19528/`（输入 `AGENTHUB_ADMIN_TOKEN` 登录）
 - 本地验证（无 Docker）：`npm run verify:gateway`（依赖闭包 + 第三方裸名断言 + 依赖纯净探测 + 临时数据目录冒烟）
 
+> **`gateway/public/` 只是本机调试副本，不代表镜像内容**：镜像里的 UI 由 Dockerfile 的 ui 构建层
+> 现场 `vite build` 产出（`COPY --from=ui /app/dist`，单源真相）。该目录被 `.gitignore` 排除，
+> 内容会停在"上一次手工拷贝"的那一刻——直接 `node gateway/src/index.cjs` 调试时看到旧界面，
+> 极容易被误判成"我改的代码没生效"。改了 `src/` 要在本地看效果，跑一条：
+>
+> ```bash
+> npm run gw:ui     # vite build 后把 dist/ 同步进 gateway/public/
+> ```
+
+> **出站代理是一个开关式的口径**：设了 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`，容器入口会挂一次
+> undici 全局代理分发器，让**号池同步（WebDAV/S3）与插件更新、价格拉取同源出网**；不设则一律直连。
+> 早先只有插件那条链认代理、号池同步走裸 fetch，症状是"插件能连、号池死活同步不上、报错像口令填错"。
+> 渠道转发的出口池是另一套业务层机制（Web 控制台「号池管家 → 网络代理」），别混为一谈。
+
 > **端口为什么是 19527 / 19528**（方案 v2 §D5）：桌面版把本地网关默认占在 `9527/127.0.0.1`。
 > 容器若沿用 9527 且无前缀映射，同机共存必冲突，而且冲突表现为"桌面版网关起不来"，排查成本极高。
 > 老部署要退回旧端口，在 `gateway/.env` 显式写 `AGENTHUB_PROXY_PORT=9527` / `AGENTHUB_ADMIN_PORT=9528` 一次即可。
@@ -55,7 +69,7 @@ docker compose --env-file gateway/.env -f gateway/docker-compose.yml up -d --bui
 
 1. **推荐**：容器配与桌面版同一个 WebDAV/S3：`PUT /api/config/webdav` 写入后，
    **首次配置会自动跑一次号池同步**（响应里 `autoSyncTriggered: true`；已配置过再改字段不触发，
-   与桌面 `ipc.cjs:250-267` 同口径，避免每次微调都发一轮全量同步；要手动跑请调
+   与桌面 `electron/backend/ipc.cjs:250-267` 同口径，避免每次微调都发一轮全量同步；要手动跑请调
    `proxy_poolsync_run` 或用设置页的「立即同步号池」按钮）。
    同时会通知 poolsync「口令可能变更」，让历史包按新口令重打包——桌面版有这一步，
    容器版早先漏了（会造成"只有在容器界面改过口令才同步解不开"的形态不一致 bug）。
@@ -71,6 +85,40 @@ docker compose --env-file gateway/.env -f gateway/docker-compose.yml up -d --bui
 - `GET /api/livez`（恒 200，HEALTHCHECK 用）· `GET /api/readyz`（有在线账号才 200；**空池 503 是合法状态**）
 - `GET /api/status` · `GET /api/channels` · `GET /api/accounts` · `GET /api/models`
 - `GET /api/config`（**只有 GET，没有 PUT**；需完整令牌）· `GET/PUT /api/config/webdav` · `GET/PUT /api/config/framework` · `GET /api/backup`（需完整令牌）
+- **用量中心（2026-12-03 新增，只读令牌即可用）**：
+  `GET /api/insights/usage?range=today|7d|30d|custom`（成本聚合 + 按 Key/模型/渠道 + 未定价清单）、
+  `GET /api/stats/export?…`（CSV 流式下载，带 BOM 供 Excel 直开；上限 5 万行并如实标 `x-truncated`）
+- **单价表**：`GET /api/config/pricing` · `PUT`（需完整令牌）· `POST /api/config/pricing/reset`。
+  落 `/data/pricing.json`，**默认 `enabled:false`**；未定价模型不计费并单列，界面标「估算口径」。
+  > 为什么自建一张表而不复用桌面「用量统计」的定价引擎：`db.cjs` 的库路径由
+  > `sync-config.cjs` 的 `dataDir()` 决定 = `os.homedir()/.Dosage_sync`（:106-119），
+  > 在容器里既不在持久卷 `/data` 上、又要动两端共用核心。两害相权取容器自持。
+- **插件**：`GET /api/plugins`（附 `updateStatus` / `feed` 三态 / `trustOnInstall`）· `POST /api/plugins/install`（zip 流式）· `:id/toggle` · `:id/uninstall` · `:id/authorize` · `update/check` · `update/apply` · `update/status` · `GET/PUT /api/plugins/feed`
+
+## 界面板块（容器比桌面多三块）
+
+左栏板块的唯一事实源是 `src/types/index.ts` 的 `MODULES`（桌面与容器共用一份代码），
+容器专属的三块标了 `webOnly: true`，**只在探到 `/api/capabilities` 时才渲染**，所以桌面左栏一字不变：
+
+| 板块 | 内容 | 数据源 |
+| --- | --- | --- |
+| `container` 服务总览（**登录后默认落这里**） | 版本/加密/数据目录、就绪灯、各渠道在线与额度、今日 KPI、24h 趋势、异常 Top、同步状态、插件健康、动作条 | `/api/status` + `localgw_stats_overview` + `proxy_poolsync_status` + `/api/plugins` |
+| `insights` 用量中心 | 用量与成本（按 Key / 模型 / 渠道 + 明细 + 导出）、单价表 | `/api/insights/usage` + `/api/stats/export` + `/api/config/pricing` |
+| `plugins` 外置插件 | 上传安装、授权范围、渠道绑定、启停卸载、检查/安装更新、feed 源 | `/api/plugins*` 十条路由 |
+
+被裁掉的 `sync` / `skills` **不再凭空消失**：`capabilities.moduleReasons` 下发一句原因，左栏显示为
+「仅桌面版」置灰项。容器里 `localgw/stats` 与 `insights` 同出一张 `localgw_logs`，故用
+`capabilities.hiddenPages` 只留用量中心一个入口。
+
+> **桌面版的空板块不会变成"仅桌面版"提示**：`capabilities` 不下发 `moduleReasons`，前端 `caps` 为 null ⇒
+> 那个 ghost 列表恒空。这条分支只在网关托管形态出现。
+
+**能力位现在真的被消费了**（此前 `features` / `realtime` 下发了但全仓零引用，等于没下发）：
+- `features.serviceControl=false` → 网关总览的启停按钮换成只读徽标「由容器编排管理」、顶栏窗口三键不渲染；
+- `features.fileDialog=false` → 文件类入口不出现；
+- `realtime.memory/prompts=false` → 记忆流与同步进度标「非实时（轮询）」，不再挂一条永远不动的进度条。
+接线点统一在 `src/composables/useCaps.ts`（薄封装，不含业务）。
+
 
 > **配置读写的分工（task-11 安全收口，务必按这张表接前端）**
 >
@@ -163,7 +211,7 @@ docker compose --env-file gateway/.env -f gateway/docker-compose.yml up -d --bui
 | 事实 | 出处 | 放到常驻服务器上意味着 |
 | --- | --- | --- |
 | v1 包走 `stageLegacyPackage`，这条路径**没有验签步骤**（v2 才有 `verifyManifest`） | `electron/backend/extensions/package.cjs:164-197`，对照 `:132` / `:236` | 任何 zip 都能当插件装，"官方签名"这道硬闸不存在 |
-| v1 子进程用 `env: buildEnv(...)`，而它是 `Object.assign({}, process.env, …)` —— **继承整个进程环境** | `electron/backend/plugin-host.cjs:457-459`、`:402`（v2 分支在 `:445` 走 `startExtension`，环境由 `extensions/stdio-transport.cjs:10-24` 把 PATH 裁到最小、不继承 process.env） | 容器里的 `AGENTHUB_SECRET_KEY` 等一并交给插件进程 |
+| v1 子进程用 `env: buildEnv(...)`，而它是 `Object.assign({}, process.env, …)` —— **继承整个进程环境** | `electron/backend/plugin-host.cjs:457-459`、`:402`（v2 分支在 `:445` 走 `startExtension`，环境由 `electron/backend/extensions/stdio-transport.cjs:10-24` 把 PATH 裁到最小、不继承 process.env） | 容器里的 `AGENTHUB_SECRET_KEY` 等一并交给插件进程 |
 | `plugin-bridge` 把**整池 token / refreshToken 明文镜像** POST 给插件（单次上限 2000 账号） | `electron/backend/plugin-bridge.cjs:28`（上限）、`:48-65`（解出明文，:58-59）、`:93` `postOnce` 的出站 `fetch`（:95） | 一次泄漏 = 全池凭据外流，而插件是别人写的代码 |
 | `ui.url` / `health.url` 只校验"是不是 http(s) 绝对地址"，宿主**不探测也不分配端口** | `electron/backend/plugin-host.cjs:255-257` | 清单里写死的 `127.0.0.1:<port>` 在容器网内，用户浏览器根本不可达 |
 
@@ -187,7 +235,7 @@ docker compose --env-file gateway/.env -f gateway/docker-compose.yml up -d --bui
 
 **feed 该指哪一份**：插件仓库按构建机平台各出一个索引 —— 桌面用默认 `plugin-index.json`，
 **linux/glibc 容器要指 `plugin-index-linux-x64-glibc.json`**（musl/alpine 镜像另出 `-musl` 那份；
-包名同样带平台标签，装错平台会被 `extensions/manifest.cjs:146` 当场拒，不会静默半坏）。
+包名同样带平台标签，装错平台会被 `electron/backend/extensions/manifest.cjs:146` 当场拒，不会静默半坏）。
 两种改法：插件页保存（`PUT /api/plugins/feed`，入口侧强制 https + full token + 落 oplog），
 或在 compose 里设 `AGENTHUB_PLUGIN_FEED`。**后者优先级更高**：一旦设置，页面上改 feed 会被明确拒绝
 （`feedSource="env"` / `lockedByEnv=true`），不会出现"保存成功却不生效"；所以除非你就是要锁死来源，

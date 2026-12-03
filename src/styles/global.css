@@ -1368,6 +1368,522 @@ body {
   }
 }
 
+/* ============================================================================
+   ===== 移动端两档断点（≤900px / ≤640px）——只服务浏览器窄视口（Docker 控制台） =====
+
+   【为什么桌面（Electron）物理上触发不到这两档】
+   主进程按窗口宽度整页缩放（本文件 :1330 上方原注释自述：1280 基准、zoomFactor
+   0.7~1.25 钳制），有效布局宽度恒被钉在 1280；要命中 max-width:900px，布局视口
+   得先被缩到 900 以下，而 0.7 的下限不允许。所以这两块对桌面是"不可达代码"，
+   桌面外观 0 像素变化 —— 这也是本次只敢新增断点、不动既有规则的前提。
+
+   【核对过的真实类名（全部读源码得到，无猜测）】
+     骨架       .app（grid-template-areas: topbar/tabs/main + side）
+     顶栏       header.app-topbar.glass > .tb-brand(.tb-logo/.tb-name) + TopBarActions
+     左栏       aside.side-col > .side.glass(>.modules>​.module-card) + .side-overview.glass
+     页签横条   nav.tabs.glass > div.tabs-scroll > button.tab(.active/.disabled/.tab-config/.tab-dot)
+     表格       .tbl(+.tbl-wrap) / .table(.table-bare/.tbl-static, +.table-scroll)
+                .mem-table(+.mem-table-wrap/.mem-table-scroll) / .sk-table
+     KPI/卡片   .kpis(.kpis-3/.kpis-6) > .kpi / .card / .grid-2
+     控件       .btn(.btn-sm/.btn-cta/.btn-link/.btn-ghost/.btn-outline) .input .select
+                .f-input .f-select .chip .cfg-subtab .switch .export-format-item
+     图表       .linechart .chart-wrap(ECharts canvas) .chart .trend-wrap>.trend-svg(SVG)
+                .mem-chart-wrap .heat
+
+   【位置说明】放在 @media (max-height:620px) 之后：窄 + 矮同时成立时（手机横屏）
+   以本块为准；同特异性靠后者胜出，不需要同步去改上面那条高度兜底。
+   ============================================================================ */
+
+/* 「非实时（轮询）」标注：容器形态 memory/prompts 的事件广播链路接不通（后端
+   capabilities.realtime 已如实标 false），进度与流水不会自己走。标出来而不是留一个
+   看起来在动的控件 —— 诚实优先于好看（Docker 方案 P1.3 / 板块7 的退化分支）。
+   桌面上 realtimeOf 恒 true、这两个节点根本不渲染，所以这里只是给已存在的分支上样式。 */
+.mem-live-note,
+.pr-live-note {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 8px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.6;
+  color: #fbbf24;
+  background: rgba(245, 158, 11, 0.1);
+  border: 1px solid rgba(245, 158, 11, 0.26);
+  cursor: help;
+  vertical-align: 1px;
+}
+
+/* ---------- 第一档：≤900px（平板竖屏 / 手机横屏 / 窄浏览器窗口） ---------- */
+@media (max-width: 900px) {
+  /* 1. 壳层：左栏从网格轨道里摘出去，主舞台独占整行
+        问题：侧栏常驻 200px（:1356），手机 375px 打开时正文只剩约 150px，实际不可用。
+        做法：.app 改单列三段（topbar / tabs / main），左栏改为覆盖式抽屉（见第 2 节）。
+        --gap-shell / --gap-block / --pad-page-x 是既有 token，在 .app 子树内被
+        .app-topbar 的 margin/padding-inline、.page-head、.page-body、.kpis/.grid-2 的 gap
+        共同读取，这里只整体收紧一档：改一处全站跟随，不新增变量、不硬写数字。 */
+  .app {
+    --gap-shell: 10px;
+    --gap-block: 10px;
+    --pad-page-x: 12px;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: var(--topbar-h) var(--topbar-h) minmax(0, 1fr);
+    grid-template-areas:
+      "topbar"
+      "tabs"
+      "main";
+    min-width: 0;
+    /* 手机地址栏让 100vh 比可视区高出一截，底部内容被顶出屏幕；
+       浏览器不认 100dvh 时上一行 100vh 继续生效（渐进增强，不引新依赖） */
+    height: 100vh;
+    height: 100dvh;
+  }
+  /* 主舞台与页面层不许被内容撑破轨道：站内大量 nowrap（.tbl td / .tab / .kpi b），
+     少了 min-width:0 横向溢出会把整条网格推走，表现为"页面能左右晃" */
+  .main,
+  .pages,
+  .page {
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  /* 2. 左栏 = 覆盖式抽屉：默认移出视口，靠 .sidebar-open 切回 transform:0
+        真实结构（Sidebar.vue:593 起）：<aside class="side-col"> 内放 .side.glass 与
+        .side-overview.glass。Sidebar.vue 的 style 是 scoped（权重带 [data-v-*]），
+        但它没写 position / transform / inset / width / z-index —— 这些属性没有竞争者，
+        全局写一次即可生效，不需要 !important。
+        另外本块已把 .app 的 grid-template-areas 去掉 "side"，scoped 里的
+        grid-area:side 指向不存在的区域时按 auto 处理；而元素已是 fixed（脱离网格），
+        轨道归属不再影响它，所以不会出现"抽屉浮在中间"的错位。 */
+  .app .side-col {
+    position: fixed;
+    z-index: 60;
+    top: calc(var(--topbar-h) + var(--gap-shell, 14px));
+    bottom: var(--gap-shell, 14px);
+    left: var(--gap-shell, 14px);
+    width: min(272px, calc(100vw - 2 * var(--gap-shell, 14px)));
+    max-height: calc(100dvh - var(--topbar-h) - 3 * var(--gap-shell, 14px));
+    /* -100% 是抽屉本体宽度，再减掉左侧偏移：一条缝都不许露在视口里 */
+    transform: translateX(calc(-100% - 2 * var(--gap-shell, 14px)));
+    visibility: hidden;
+    /* 关闭方向：visibility 用「0s 时长 + 等长延时」延后到滑出动画结束再切 hidden。
+       若只在 transition 里留 transform，抽屉会"瞬间消失 + 空滑一段"；
+       打开方向见下面 .sidebar-open 那条，它把延时覆盖成 0s，于是抽屉立刻可见再滑进来。 */
+    transition:
+      transform 0.28s var(--ease, cubic-bezier(0.4, 0, 0.2, 1)),
+      visibility 0s linear 0.28s;
+    /* 抽屉内滚到边界不带动后面的页面 */
+    overscroll-behavior: contain;
+    box-shadow: 14px 0 40px -16px rgba(0, 0, 0, 0.7);
+    /* 注意：这里刻意【不写】will-change: transform ——
+       它会把本元素变成 fixed/绝对后代的包含块，还会让卡内 .glass 的
+       backdrop-filter 改为采样这个合成层（抽屉里两张玻璃卡会当场"变平"）。
+       抽屉只有 280px 宽、28s 一次的一次性动画，浏览器自己就能合成，不需要提前升层 */
+  }
+  /* 抽屉浮起时两张卡靠滚动而不是无限高：.side 的自然高度在手机上是撑不满的，
+     让整列纵向滚（scoped 已有 overflow-y:auto，这里只补触摸惯性） */
+  .app .side-col {
+    -webkit-overflow-scrolling: touch;
+  }
+
+  /* 3. 遮罩层 .nav-scrim：半透明压住主舞台，点击关闭由主程序 JS 负责
+        position:fixed 让它即使在 .app 网格里也完全不占轨道 —— 这是"不会凭空多一行、
+        把主舞台挤矮"的关键；桌面读不到本块，所以桌面上这条护栏不存在也不需要。
+        默认不可见且不吃点击，只有下面第 4 条的打开态才接管。 */
+  .nav-scrim {
+    position: fixed;
+    inset: 0;
+    z-index: 55;
+    background: rgba(3, 6, 10, 0.55);
+    -webkit-backdrop-filter: blur(2px);
+    backdrop-filter: blur(2px);
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    /* 关闭方向同上：透明度先走完 0.24s，visibility 再切 hidden，
+       否则遮罩会"啪"地消失、淡出根本看不见 */
+    transition:
+      opacity 0.24s ease,
+      visibility 0s linear 0.24s;
+  }
+
+  /* 4. 打开态钩子：主程序把 .sidebar-open 挂在侧栏自己身上，或挂在
+        html / body / #app / .app 任一祖先上，这里都接得住（App.vue 我不能改，
+        所以两种挂法都兼容，避免"类加了但 CSS 对不上"）。
+        一条规则同时把抽屉 transform 归零 + 遮罩变为可见可点。 */
+  :is(html, body, #app, .app, .side-col).sidebar-open :is(.side-col, .nav-scrim),
+  .app .side-col.sidebar-open,
+  .side-col.sidebar-open,
+  .nav-scrim.sidebar-open,
+  /* 兜底：类只挂在侧栏自己身上、遮罩是它的兄弟节点（~ 覆盖"遮罩写在侧栏之后"这一种插入顺序） */
+  .side-col.sidebar-open ~ .nav-scrim {
+    transform: none;
+    visibility: visible;
+    opacity: 1;
+    pointer-events: auto;
+    /* 打开方向：把关闭态那条 visibility 延时覆盖成 0s —— 元素先可见，
+       transform / opacity 的入场动画才有人看得见（transition 取"目标状态"上的声明） */
+    transition:
+      transform 0.28s var(--ease, cubic-bezier(0.4, 0, 0.2, 1)),
+      opacity 0.24s ease,
+      visibility 0s;
+  }
+  /* 打开时遮罩必须盖住抽屉以外的主内容，但不能盖住抽屉本身（否则滑不动、点不中关闭）：
+     抽屉 z-index 60 > 遮罩 55，已经在上面分层解决，这里不再叠选择器。 */
+
+  /* 5. 汉堡按钮 .nav-burger：断点内才显示（本文件在断点外对它一个字都不写）
+        主程序负责插入 <button class="nav-burger"> 与开合逻辑；尺寸/留白/按压态/随主题变色在这里。
+        颜色全走既有 token（--line-strong / --bg-soft / --text / --accent-*），
+        亮暗主题切换自动跟随，没有新颜色变量。 */
+  .nav-burger {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    width: 34px;
+    height: 34px;
+    padding: 0;
+    gap: 0;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--r-sm, 8px);
+    background: var(--bg-soft);
+    color: var(--text);
+    cursor: pointer;
+    -webkit-app-region: no-drag;
+    transition:
+      background 0.15s,
+      border-color 0.15s,
+      color 0.15s,
+      transform 0.15s;
+  }
+  .nav-burger:hover {
+    border-color: var(--accent-line);
+    color: var(--accent-strong);
+    background: var(--accent-dim);
+  }
+  .nav-burger:active {
+    transform: scale(0.94);
+  }
+  .nav-burger:focus-visible {
+    outline: 2px solid var(--accent-line);
+    outline-offset: 2px;
+  }
+  /* 抽屉开着时的选中态：主程序给按钮写 aria-expanded="true" 即可点亮，不必再加类 */
+  .nav-burger[aria-expanded="true"] {
+    background: var(--accent-dim);
+    border-color: var(--accent-line);
+    color: var(--accent-strong);
+  }
+  /* 图标留白：主程序若塞的是 phosphor 图标（站内惯例 .ph）或裸 svg，统一收到 17px */
+  .nav-burger .ph,
+  .nav-burger svg {
+    font-size: 17px;
+    width: 17px;
+    height: 17px;
+    display: block;
+    line-height: 1;
+  }
+  /* 空按钮兜底：纯 CSS 三条杠（不引图标字体、不新增 svg）。
+     :empty 判据 = 按钮里连文本节点都没有；一旦主程序放了 svg/i，本条自动失效，
+     不会出现"两条杠图标叠一个图标"。 */
+  .nav-burger:empty::before {
+    content: "";
+    display: block;
+    width: 16px;
+    height: 2px;
+    border-radius: 2px;
+    background: currentColor;
+    box-shadow:
+      0 -5px 0 currentColor,
+      0 5px 0 currentColor;
+  }
+
+  /* 6. 页签横条：横向可滚 + 禁止换行 + 保留首尾渐隐提示
+        真实结构：nav.tabs.glass > div.tabs-scroll > button.tab…（右侧 button.tab.tab-config
+        不随滚）。PageTabs.vue 的 scoped 已经写了 overflow-x:auto、scrollbar-width:none
+        和 .fade-l/.fade-r（JS 按 scrollLeft 切类做 mask 渐隐），所以这里不重复发明：
+        ① 用 .app > .tabs > .tabs-scroll（三个类，权重 0,3,0）压过 scoped 的
+           .tabs-scroll[data-v-*]（0,2,0），只补 scoped 没有的触摸横滑与边界 contain；
+        ② 渐隐提示只给 -webkit- 前缀的同一套 mask —— 不新增"静态常驻渐隐"，
+           因为页签不超宽时常驻渐隐会假提示"还能滚"。 */
+  .app > .tabs > .tabs-scroll {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overflow-y: hidden;
+    -webkit-overflow-scrolling: touch;
+    touch-action: pan-x;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+  }
+  .app > .tabs > .tabs-scroll::-webkit-scrollbar {
+    display: none;
+  }
+  .app > .tabs > .tabs-scroll .tab {
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
+  .app > .tabs > .tabs-scroll.fade-l {
+    -webkit-mask-image: linear-gradient(to right, transparent, #000 20px);
+  }
+  .app > .tabs > .tabs-scroll.fade-r {
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 20px), transparent);
+  }
+  .app > .tabs > .tabs-scroll.fade-l.fade-r {
+    -webkit-mask-image: linear-gradient(
+      to right,
+      transparent,
+      #000 20px,
+      #000 calc(100% - 20px),
+      transparent
+    );
+  }
+
+  /* 7. KPI 网格 4 列 → 2 列；卡片内外边距收紧一档
+        :1340 的 1100 断点已经把 .kpis 收成 2 列，这里显式重写一遍（含 .kpis-6，
+        它在 1100 档是 3 列，窄屏一行 3 张卡每列只剩 ~110px，数字会挤成两行）；
+        写全是为了让这一档自洽，不依赖上游断点的顺序。 */
+  .kpis,
+  .kpis-3,
+  .kpis-6 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .kpi {
+    padding: 10px 12px 9px;
+  }
+  .kpi b {
+    font-size: 17px;
+  }
+  /* .card 在 global.css 内且本块在其后 → 同权重后者胜；
+     .mem-card 定义在 memory.css（在本文件之后加载），必须用 .memory-scope 抬一档权重才压得住 */
+  .card {
+    padding: 12px 12px;
+  }
+  .memory-scope .mem-card {
+    padding: 12px 12px;
+  }
+  /* 主内容区左右内边距收紧：--pad-page-x 已在第 1 条改成 12px，这里再压一次上下，
+     保证 768px 宽下列表/表格卡片的可视宽度不被内边距吃掉 */
+  .page-head {
+    padding: 12px var(--pad-page-x, 12px) 10px;
+  }
+  .page-body {
+    padding: 12px var(--pad-page-x, 12px) 16px;
+  }
+
+  /* ---------- 以下少量条目在 ≤640px 继续加严，见第二档 ---------- */
+}
+
+/* ---------- 第二档：≤640px（手机竖屏） ---------- */
+@media (max-width: 640px) {
+  /* 再收紧一档左右：抽屉宽度也跟着让，375px 下正文左右各只剩 10px，
+     其余留白交给卡片自己的内边距，避免出现"内容比屏幕窄得看不见" */
+  .app {
+    --pad-page-x: 10px;
+  }
+  .app .side-col {
+    width: min(260px, calc(100vw - 2 * var(--gap-shell, 14px)));
+  }
+  .nav-burger {
+    width: 36px;
+    height: 36px;
+  }
+
+  /* 1. 数据表格：滚动容器统一横向可滚
+        核对到的真实滚动容器：.tbl-wrap（配 .tbl/.expiry-tbl/.ob-tbl）、
+        .table-scroll（配 .table/.table-bare/.tbl-static）、
+        .mem-table-wrap / .mem-table-scroll（配 .mem-table）；
+        热力图容器 .heat-scroll(sync.css) / .mem-heat-scroll(memory.css) 同款处理。
+        memory.css / sync.css 在本文件之后加载，同名属性同权重会压过这里，
+        但两边写的值一致（都是 overflow-x:auto），不存在互相打架。 */
+  .tbl-wrap,
+  .table-scroll,
+  .mem-table-wrap,
+  .mem-table-scroll,
+  .heat-scroll,
+  .mem-heat-scroll {
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior-x: contain;
+  }
+
+  /* 2. 首列吸附（left:0）：横向拖表时"名字/序号"一直留在左边，不用来回拖
+        z-index 分层：表头首格 3 > 表头 2 > 首列 1，交叉处不会被表头压掉。
+        背景必须给实色：卡片是半透明玻璃（--glass-a），不写背景的话滚过去的列
+        会从首列底下透出来。--panel 暗色 #10141a / 亮色 #fff，两主题都不透。 */
+  .tbl-wrap .tbl > tbody td:first-child,
+  .table-scroll .table > tbody td:first-child,
+  .mem-table-wrap .mem-table > tbody td:first-child,
+  .mem-table-scroll .mem-table > tbody td:first-child,
+  .sk-table > tbody td:first-child,
+  .tbl-wrap .tbl > thead th:first-child,
+  .table-scroll .table > thead th:first-child,
+  .mem-table-wrap .mem-table > thead th:first-child,
+  .mem-table-scroll .mem-table > thead th:first-child,
+  .sk-table > thead th:first-child {
+    position: sticky;
+    left: 0;
+    z-index: 1;
+    background-color: var(--panel, #10141a);
+  }
+  /* 左上角那一格要同时吸顶+吸左（吸顶是既有规则给的 top:0，这里只补层级与左偏移） */
+  .tbl-wrap .tbl > thead th:first-child,
+  .table-scroll .table > thead th:first-child,
+  .mem-table-wrap .mem-table > thead th:first-child,
+  .mem-table-scroll .mem-table > thead th:first-child,
+  .sk-table > thead th:first-child {
+    z-index: 3;
+  }
+  /* border-collapse:collapse 下 Chromium 的已知坑：sticky 单元格的四边边框不跟着一起移动，
+     一横滚首列的下边框就"断了"。改 separate + border-spacing:0 后几何完全不变，
+     边框由单元格自己画，粘住时不再掉线。 */
+  .tbl-wrap .tbl,
+  .table-scroll .table,
+  .mem-table-wrap .mem-table,
+  .mem-table-scroll .mem-table,
+  .sk-table {
+    border-collapse: separate;
+    border-spacing: 0;
+  }
+  /* 悬停行的高亮要跟着落到吸住的首列上：首列已被上面写成实色底，
+     直接改 background-color 会丢掉主题色层次，所以用同色的渐变叠在实色底上 */
+  .table-scroll .table > tbody tr:hover > td:first-child {
+    background-image: linear-gradient(
+      var(--accent-dim, rgba(68, 224, 127, 0.14)),
+      var(--accent-dim, rgba(68, 224, 127, 0.14))
+    );
+  }
+  .tbl-wrap .tbl > tbody tr:hover > td:first-child,
+  .mem-table-wrap .mem-table > tbody tr:hover > td:first-child,
+  .mem-table-scroll .mem-table > tbody tr:hover > td:first-child,
+  .sk-table > tbody tr:hover > td:first-child {
+    background-image: linear-gradient(rgba(255, 255, 255, 0.03), rgba(255, 255, 255, 0.03));
+  }
+  /* .sk-table 在 skills 各页里是裸表（没有滚动容器），吸附的宿主是 .page（已 overflow:auto） */
+
+  /* 3. SVG 图表容器随宽度缩放
+        只做两件事：① 容器一律 100% 宽 + min-width:0（父级是 flex/grid 时不写就会被撑破）；
+        ② 只给"没写死 width/height 属性"的纯 SVG 图 height:auto —— 让宽高比由 viewBox 自己算，
+           坐标与文字不被拉扁。ECharts 的 .chart 是 canvas（站内未启用 svg renderer），
+           它的高度是 sync.css:1258 的 300px 定值，给它 auto 会塌成 0，所以用
+           :not([width]):not([height]) 把两类严格分开；viewBox 的逻辑一个字都不动（那是组件的事）。
+        .mem-chart-wrap / .chart-wrap 定义在 memory.css / sync.css（后加载），
+        这里加 .main 前缀抬权重，保证同一条宽度约束真正落地。 */
+  .main .linechart,
+  .main [class*="chart-wrap"],
+  .main .mem-chart-wrap,
+  .main .chart-wrap {
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+  }
+  .main :is([class*="chart"], [class*="trend"], .linechart, .heat) > svg:not([width]):not([height]) {
+    display: block;
+    width: 100%;
+    height: auto;
+    max-width: 100%;
+  }
+  /* .linechart 基础规则（:1153）写死 height:80px；窄屏按比例缩更可读，
+     同文件同权重、本块在后 → 这里胜出，不需要 !important */
+  .linechart {
+    width: 100%;
+    height: auto;
+    min-height: 64px;
+  }
+
+  /* 4. 交互控件最小命中区 ≥36px（手指）
+        覆盖按钮族 / 输入族 / 页签与 chips / 复选标签；height 定值的控件用 min-height 抬起
+        （CSS 里 min-height 优先于 height，视觉不会被"压扁"）。
+        .side-col .mc-up-btn（侧栏"上游启闭"）加前缀抬权重，压过 Sidebar.vue 的 scoped 规则。 */
+  .btn,
+  .btn-sm,
+  .btn-cta,
+  .btn-link,
+  .btn-ghost,
+  .btn-outline,
+  .btn-outline.sm,
+  .input,
+  .select,
+  .f-input,
+  .f-select,
+  .chip,
+  .cfg-subtab,
+  .st-pill,
+  .nav-burger,
+  .side-col .mc-up-btn,
+  .app > .tabs .tab {
+    min-height: 36px;
+  }
+  /* 页签抬高后不能再带 scoped 的 6px 上下内边距：42px 的横条装不下 36+12，
+     会被 .tabs（overflow:hidden）切掉上下沿；把条内边距压到 3px，正好 36+6=42 */
+  .app > .tabs > .tabs-scroll {
+    padding: 3px 8px;
+  }
+  /* 复选/单选标签：真 input 只有 13px 左右，点不准；给承载它的 label 抬到 36px 行高
+     （只挑明确包着 input 的 label，不写裸 label，避免把表格里的小标签一起撑高） */
+  .export-format-item,
+  label:has(> input[type="checkbox"]),
+  label:has(> input[type="radio"]) {
+    min-height: 36px;
+    align-items: center;
+    display: inline-flex;
+    gap: 8px;
+  }
+  .export-format-item input[type="radio"],
+  label input[type="checkbox"],
+  label input[type="radio"] {
+    width: 18px;
+    height: 18px;
+  }
+  /* 开关：轨道是 40×22 的视觉定值（global.css:1277），不能直接 min-height（胶囊会被拉长）。
+     用透明 ::before 向外扩出一圈不可见的命中垫：纵向 22+14=36，横向 40+4=44，
+     外观 0 变化、点得准。伪元素参与命中测试，事件仍落到 .switch 上。 */
+  .switch::before {
+    content: "";
+    position: absolute;
+    inset: -7px -2px;
+    border-radius: var(--r-pill, 999px);
+  }
+
+  /* 5. 页头筛选器 / 工具条允许折行并保持间距
+        .page-actions 与 .cfg-sec-actions 原样是 flex-shrink:0 的一排按钮，
+        手机上必然溢出；放开 wrap 并把 row-gap 显式给出来（gap 只写一个值时
+        折行后行间距会跟着变大，看着像散架）。
+        .toolbar / .filters 是各视图 scoped 的类，加 .main 前缀抬权重才压得住。 */
+  .page-head,
+  .page-actions,
+  .cfg-sec-head,
+  .cfg-sec-actions,
+  .chips,
+  .main .toolbar,
+  .main .filters,
+  .main .head-tools,
+  .main .donut-row {
+    flex-wrap: wrap;
+    row-gap: 8px;
+  }
+  .page-actions,
+  .cfg-sec-actions {
+    flex-shrink: 1;
+    min-width: 0;
+  }
+  /* 折行后 margin-left:auto 会把操作区顶到下一行的右端（不是想要的位置），
+     窄屏让它自然靠左，视觉上与标题成上下两块 */
+  .page-actions,
+  .cfg-sec-actions {
+    margin-left: 0;
+  }
+
+  /* 6. KPI 2 列 → 1~2 列自适应
+        auto-fit + minmax(140px,1fr)：375px 正文约 355px，正好容 2 列；
+        更窄（如 280px 的折叠屏外屏）自动掉到 1 列，不出现半截卡。 */
+  .kpis,
+  .kpis-3,
+  .kpis-6 {
+    grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  }
+}
+
 /* ===== 动效（克制） =====
    壳级进场错峰上浮（通栏顶栏 → tab 横条 → 左栏两卡 → 主舞台）；页面切换淡入 */
 @media (prefers-reduced-motion: no-preference) {

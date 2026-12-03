@@ -1441,13 +1441,18 @@ export const localgwOutboundPreview = (channel: string, text: string) =>
 // range 取 today/7d/30d/custom，custom 时必须同时给 from/to（毫秒时间戳）。
 export type LocalgwStatsRange = "today" | "7d" | "30d" | "custom";
 
-/** 一层聚合的一个分桶：byChannel / byModel / byStatus / trend 共用这个形状（少的字段为 undefined） */
+/** 一层聚合的一个分桶：byChannel / byModel / byStatus / byKey / trend 共用这个形状（少的字段为 undefined） */
 export type LocalgwStatsBucket = {
-  /** 维度键：趋势里是桶起点时间戳，其余是渠道 id / 模型名 / success|error|cancelled */
+  /** 维度键：趋势里是桶起点时间戳，其余是渠道 id / 模型名 / success|error|cancelled / API Key 前缀 */
   key: string | number;
   req: number;
   tokens: number;
   err: number;
+  /** 输入/输出 token 分开回显（按模型算成本要用它，不能只看合计） */
+  promptTokens?: number;
+  completionTokens?: number;
+  /** 维度回显字段：与 byChannel.channel 同一设计——表格不必反查字典 */
+  apiKeyPrefix?: string;
 };
 
 export type LocalgwStatsOverview = {
@@ -1465,12 +1470,18 @@ export type LocalgwStatsOverview = {
     avgMs: number;
     p50Ms: number;
     p95Ms: number;
+    /** 区间内出现过的 API Key 数（容器看板第一屏要回答"有几个下游在用"） */
+    activeKeys?: number;
   };
   /** 趋势桶（按区间自动选粒度：today→小时，7d/30d→天） */
   trend: LocalgwStatsBucket[];
   byChannel: LocalgwStatsBucket[];
   byModel: LocalgwStatsBucket[];
   byStatus: LocalgwStatsBucket[];
+  /** 按 API Key 排行（容器「用量中心」主维度；桌面今天不渲染，纯新增字段） */
+  byKey?: LocalgwStatsBucket[];
+  /** TOP 10 截断（后端由同一份聚合结果切出，前端不必再排一次） */
+  top?: { models: { name: string; req: number; tokens: number; err: number }[]; channels: { name: string; req: number; tokens: number; err: number }[]; keys?: { name: string; req: number; tokens: number; err: number }[] };
 };
 
 export const localgwStatsOverview = (args: { range: LocalgwStatsRange; from?: number; to?: number }) =>

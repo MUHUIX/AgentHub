@@ -52,6 +52,12 @@ const DEFAULT_TARGETS = [
   "deploy/upgrade.md",
   "deploy/nas-群晖.md",
   "deploy/caddy/Caddyfile",
+  // 2026-12-03（P0-0.9）补两条：CI 与 compose 的注释里也写行号，原先不在扫描范围内，
+  // 于是 docker.yml 那句"deploy/compose.yml:50"漂到了没人看见的地方（真实是 :62）。
+  // **注释里的行号也是文档**——它误导的是维护者，往往比误导用户更贵。
+  ".github/workflows/docker.yml",
+  "gateway/docker-compose.yml",
+  "gateway/Dockerfile",
 ];
 
 /** 更强的一层：这些行的**内容**必须还含指定标识符（蓝本原能力，防止行号还在但语义已挪走）。
@@ -122,6 +128,13 @@ const linesOf = (file) => {
   return lineCache.get(file);
 };
 
+/** 引用点的内容标识符表：`文档|原文引用` → 该行必须还含的关键字。
+ *  只收录"漂了会误导人"的少数关键点（和 NAMED 同一取舍），新增前先确认文档真的依赖它。 */
+const KEYWORD = {
+  "gateway/src/index.cjs:226": "BODY_LIMIT",
+  "gateway/src/index.cjs:1128": "MAX_PLUGIN_ZIP_BYTES",
+};
+
 /** 从一段文本里抠锚点：`a/b.cjs:12`、`a/b.cjs:12-30`、`a/b.vue:8`，
  *  路径允许出现在反引号或裸文里；只认"像源码/配置"的后缀，避免把 deploy/data:1 之类误判。 */
 const ANCHOR_RE = /([A-Za-z0-9_.\-/]+\.(?:cjs|js|mjs|ts|vue|json|md|yml|yaml|Dockerfile|Caddyfile|example))[:\s]*(\d{1,5})(?:\s*[-–~]\s*(\d{1,5}))?/g;
@@ -161,6 +174,10 @@ function selfTest() {
     { name: "指向空行", text: `见 ${probeFile}:${blankAt}`, wantBad: true },
     { name: "区间起止颠倒", text: `见 ${probeFile}:50-20`, wantBad: true },
     { name: "正常锚点不误报", text: `见 ${probeFile}:23`, wantBad: false },
+    // 新判据自己也要被证明会红：裸文件名（有多个同名候选）必须判红，
+    // 否则这次加固等于没做 —— 假绿灯正是从这条路径来的。
+    { name: "裸文件名引用（多候选）", text: "见 index.cjs:170", wantBad: true },
+    { name: "全路径正常引用不误报", text: "见 gateway/src/index.cjs:226", wantBad: false },
   ];
   let wrong = 0;
   for (const c of cases) {
@@ -170,9 +187,12 @@ function selfTest() {
       const cand = candidatesFor(a.file);
       if (!cand.list.length) { bad++; continue; }
       if (a.to < a.from) { bad++; continue; }
-      const fitted = cand.list.map((p) => ({ p, lines: linesOf(p) }))
-        .find(({ lines }) => lines && a.to <= lines.length && String(lines[a.from - 1] || "").trim() !== "");
-      if (!fitted) bad++;
+      // 与 main() 同判据：非精确路径直接红（这条分支必须和真检查一致，否则自检是假的）
+      if (!cand.exact) { bad++; continue; }
+      const lines = linesOf(cand.list[0]);
+      if (!lines || a.to > lines.length || String(lines[a.from - 1] || "").trim() === "") { bad++; continue; }
+      const kw = KEYWORD[a.raw];
+      if (kw && !String(lines[a.from - 1] || "").includes(kw)) { bad++; continue; }
     }
     if (found.length === 0) { console.error(`  ❌ 自检 ${c.name}：抽取器根本没抽出锚点，用例无效`); wrong++; continue; }
     const ok = c.wantBad ? bad > 0 : bad === 0;
@@ -227,17 +247,38 @@ function main() {
     if (a.to < a.from) { console.error(`  ❌ ${a.doc} 引用了 ${a.raw} —— 行区间起止颠倒`); bad++; continue; }
     const cand = candidatesFor(a.file);
     if (!cand.list.length) { console.error(`  ❌ ${a.doc} 引用了 ${a.raw} —— 仓库里找不到这个文件名`); bad++; continue; }
-    if (!cand.exact) loosen.add(`${a.file} → ${cand.list.join(" / ")}`);
-    // 多个同名候选时，用"行号是否落在该文件内且该行非空"来选定；全都不满足才算失效
-    const fitted = cand.list.map((p) => ({ p, lines: linesOf(p) })).find(({ lines }) =>
-      lines && a.to <= lines.length && String(lines[a.from - 1] || "").trim() !== "");
-    if (!fitted) {
+    // **裸文件名 / 半路径引用一律判红**（Docker 方案 P0-0.9，取代原来"只提示"的软处理）。
+    // 为什么不放行：原先多个同名候选时靠"谁的行号非空就用谁"来选，实测这就是假绿灯的来源 ——
+    //   · remote-access.md 指 `index.cjs:664`（想指 200MB 上限），真实位置在 :1128，
+    //     而 electron/backend/proxy/index.cjs:664 恰好是个非空行 ⇒ 判绿；
+    //   · docker.yml 指 `index.cjs:170`（想指守卫行），那行是 `if (!h) return false;` ⇒ 同样判绿。
+    // 一个"从没被证明会红的检查器，绿了也不可信"（专项 R9 的同族教训）。
+    // 代价如实说明：新增引用必须写仓库根相对路径，这是本仓库文档已经统一的口径。
+    if (!cand.exact) {
+      console.error(`  ❌ ${a.doc} 引用了 ${a.raw} —— 必须写**仓库根相对路径**（如 gateway/src/index.cjs:128）；`
+        + `裸文件名的"多候选试一个非空行"兜底会把已漂移的行号判成绿，这是假绿灯的源头。候选：${cand.list.join(" / ")}`);
+      bad++;
+      continue;
+    }
+    // 具名关键字层：行号在，内容还必须含被引用那条语义的标识符（防止"行号没漂但语义搬走"）
+    const kw = KEYWORD[a.doc + "|" + a.raw] || KEYWORD[a.raw];
+    if (kw) {
+      const actual = String((linesOf(cand.list[0]) || [])[a.from - 1] || "");
+      if (!actual.includes(kw)) {
+        console.error(`  ❌ ${a.doc} 引用了 ${a.raw} —— 该行不含预期标识符「${kw}」，实际是「${actual.trim().slice(0, 80)}」`);
+        bad++;
+        continue;
+      }
+    }
+    // 单候选也要验行号真的落得进去（原逻辑靠 fitted 查找顺带做了这件事，拆掉兜底后必须自己补上）
+    const onlyLines = linesOf(cand.list[0]);
+    if (!onlyLines || a.to > onlyLines.length || String(onlyLines[a.from - 1] || "").trim() === "") {
       const detail = cand.list.map((p) => `${p}(${(linesOf(p) || []).length} 行)`).join(", ");
-      console.error(`  ❌ ${a.doc} 引用了 ${a.raw} —— 所有候选文件都容不下这个行号：${detail}`);
-      bad++; continue;
+      console.error(`  ❌ ${a.doc} 引用了 ${a.raw} —— 行号越界或指向空行：${detail}`);
+      bad++;
+      continue;
     }
   }
-  for (const w of loosen) say(`  ⚠️ 引用不是仓库根相对路径，建议补全：${w}`);
 
 
 

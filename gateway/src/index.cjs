@@ -55,8 +55,34 @@ if (!process.env.AGENTHUB_SECRET_KEY && process.env.AGENTHUB_ALLOW_PLAINTEXT !==
 }
 
 const express = require("express");
+
+// ── 容器出站代理统一（Docker 方案 P1.4 / 问题清单 A6）─────────────────────────
+// 磁盘事实：号池同步那条链走的是裸 global fetch —— webdav.cjs:153 与 s3.cjs:134 都**不看**
+// HTTP(S)_PROXY，也不经 netproxy.fetchThrough（那才是查出口池的地方）。而插件更新与价格拉取
+// 走 proxy/platform/node.cjs，只认代理环境变量。两套口径叠加的后果：需要代理出网的机器上
+// 「插件能连、号池同步死活连不上」，而且报错长得像"你口令填错了"——最难归因的一类。
+//
+// 修法刻意选了一条不动共用核心的：在容器入口挂一次 undici 全局 dispatcher，让那些裸 fetch
+// 自动按 HTTP_PROXY / HTTPS_PROXY / NO_PROXY 出网。桌面进程不经过这一行，行为逐字不变。
+// 比去改 webdav.cjs / s3.cjs 安全一个数量级 —— 那两处是两端共用的，改完要重跑整套桌面回归，
+// 还要自己处理 NO_PROXY 与鉴权头透传。
+//
+// 只在真的配了代理时才接管：没配就走默认 dispatcher，避免给"直连本就正常"的部署引入任何变量。
+// EnvHttpProxyAgent 自带 NO_PROXY 语义（含 *.domain 与逗号列表），不重复造一遍。
+if (process.env.HTTP_PROXY || process.env.HTTPS_PROXY || process.env.http_proxy || process.env.https_proxy) {
+  try {
+    const { EnvHttpProxyAgent, setGlobalDispatcher } = require("undici");
+    setGlobalDispatcher(new EnvHttpProxyAgent());
+    console.log("[AgentHub Gateway] 出站代理已启用（HTTP_PROXY/HTTPS_PROXY；NO_PROXY 按环境变量）——号池同步、插件更新、价格拉取同源出网");
+  } catch (e) {
+    console.warn("[AgentHub Gateway] 出站代理设置失败，本轮按直连继续：", String((e && e.message) || e));
+  }
+}
+
 const config = require(path.join(BACKEND_DIR, "config.cjs"));
 const { collectCommands, modeOf, DENY } = require("./commands.cjs");
+// 容器自持的用量单价表（成本估算）：落 /data/pricing.json，与 stats.db 同卷同备份口径
+const pricing = require("./pricing.cjs");
 const platform = require(path.join(PROXY_DIR, "platform", "index.cjs"));
 const store = require(path.join(PROXY_DIR, "store.cjs"));
 const pool = require(path.join(PROXY_DIR, "pool.cjs"));
@@ -382,6 +408,43 @@ function handle(fn) {
   };
 }
 
+/** 认证失败限速（P5）：管理面一旦 `AGENTHUB_ADMIN_PUBLIC=0.0.0.0` 就是公网上的一个
+ *  口令门禁，而令牌是用户自定义的"好记的密码"（README 的口径）——不限速等于允许无限爆破。
+ *  同 IP 连续失败 5 次后按 2^(n-5) 秒退避，上限 15 分钟；成功即清零。
+ *  只做内存计数：容器重启清零是可接受的（重启本身就要时间），不为此再开一张表。 */
+const AUTH_FAIL = new Map(); // ip -> { count, until }
+const AUTH_FAIL_FREE = 5;
+const AUTH_BACKOFF_CAP_MS = 15 * 60 * 1000;
+
+function authThrottleKey(req) {
+  // 只有直连对端可信：X-Forwarded-For 是客户端自报的，反代场景下取最左值会让攻击者随便伪造
+  // 一串 IP 绕过限速。因此仅当显式声明"前面有可信反代"（AGENTHUB_TRUST_PROXY=1）时才采信。
+  if (process.env.AGENTHUB_TRUST_PROXY === "1") {
+    const xff = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim();
+    if (xff) return xff;
+  }
+  return String(req.socket && req.socket.remoteAddress) || "unknown";
+}
+
+function authThrottleWait(ip) {
+  const rec = AUTH_FAIL.get(ip);
+  if (!rec) return 0;
+  if (rec.until && rec.until > Date.now()) return rec.until - Date.now();
+  return 0;
+}
+
+function authFailRecord(ip) {
+  const rec = AUTH_FAIL.get(ip) || { count: 0, until: 0 };
+  rec.count += 1;
+  if (rec.count > AUTH_FAIL_FREE) {
+    const over = rec.count - AUTH_FAIL_FREE;
+    rec.until = Date.now() + Math.min(AUTH_BACKOFF_CAP_MS, 1000 * 2 ** Math.min(over, 10));
+  }
+  if (AUTH_FAIL.size > 4096) AUTH_FAIL.clear(); // 防止有人用海量源 IP 把这张表撑成内存泄漏
+  AUTH_FAIL.set(ip, rec);
+  return rec;
+}
+
 function adminAuth(req, res, next) {
   // 非 /api 前缀 = UI 静态资源与 SPA 入口（前端代码无敏感），免凭据。
   // 注意不能用 app.use("/api", adminAuth) 表达：express 会剥掉挂载前缀，PUBLIC_PATHS
@@ -392,17 +455,27 @@ function adminAuth(req, res, next) {
     req.adminScope = "full"; // 无令牌 = 仅回环可达，等同全权（保持既有语义）
     return next();
   }
+  const ip = authThrottleKey(req);
+  const wait = authThrottleWait(ip);
+  if (wait > 0) {
+    res.setHeader("retry-after", String(Math.ceil(wait / 1000)));
+    res.status(429).json({ ok: false, message: `尝试过于频繁，请 ${Math.ceil(wait / 1000)} 秒后再试` });
+    return;
+  }
   const hdr = String(req.headers.authorization || "");
   const bearer = hdr.startsWith("Bearer ") ? hdr.slice(7) : "";
   const token = bearer || String(req.headers["x-admin-token"] || "");
   if (token && ADMIN_TOKEN && adminTokenOk(token, ADMIN_TOKEN)) {
     req.adminScope = "full";
+    AUTH_FAIL.delete(ip);
     return next();
   }
   if (token && ADMIN_READONLY_TOKEN && adminTokenOk(token, ADMIN_READONLY_TOKEN)) {
     req.adminScope = "read";
+    AUTH_FAIL.delete(ip);
     return next();
   }
+  authFailRecord(ip);
   res.status(401).json({ ok: false, message: "管理 token 缺失或错误（Authorization: Bearer <AGENTHUB_ADMIN_TOKEN>）" });
 }
 
@@ -862,8 +935,20 @@ function registerRpcRoutes(app) {
       ok: true,
       platform: platform.form(),
       version: platform.version(),
-      modules: ["proxy", "localgw", "prompts", "memory"],
+      // 前三项是**容器专属板块**（服务总览 / 用量中心 / 插件）：它们在 src/types/index.ts 的
+      // MODULES 里标了 webOnly，桌面形态没有 caps 因而永不渲染 —— 下发这张表本身就是"桌面不变"
+      // 的技术保障，而不是靠前端自觉。
+      modules: ["container", "insights", "plugins", "proxy", "localgw", "prompts", "memory"],
       features: { serviceControl: false, sse: true, fileDialog: false },
+      // 被裁板块的可见原因：左栏把 sync/skills 显示成"仅桌面版 + 这句"，而不是凭空消失
+      // （旧总纲 §2.2 的 moduleReasons，本轮落地）。
+      moduleReasons: {
+        sync: "仅桌面版：这块要扫本机 20 来个 AI 客户端的本地目录，容器里没有对应物。服务侧的用量请看「用量中心」。",
+        skills: "仅桌面版：技能仓库的数据在本机中央库与各客户端挂载目录，容器内没有对应物。",
+      },
+      // localgw 的「用量统计」页在容器里并入「用量中心」板块：同一个 localgw_logs 数据源
+      // 出现两个入口会让用户以为是两份不同的数（而两处口径将来一旦漂移就真的成了两份）。
+      hiddenPages: ["localgw/stats"],
       // 这个实例到底有没有启用令牌（§5.3.2）。**免鉴权下发**是刻意的：登录页要在拿到令牌
       // 之前就知道该不该演"验证密码"。今天两个令牌都没设时，adminAuth 会把请求当作 full
       // 放行（靠 bind 降级兜底，是 D2 的既定语义），于是 `/api/status` 对**任何非空字符串**
@@ -881,9 +966,13 @@ function registerRpcRoutes(app) {
         prompts: false,
       },
 
-      // deny 的文案随清单下发（前端不重复维护提示语）
+      // deny 的文案随清单下发（前端不重复维护提示语）。
+      // **键集 = 已注册命令 ∪ DENY 表全部键**（P1.3）：原先只遍历 commandTable.keys()，
+      // 于是 49 条"未注册但显式拒绝"的命令（skills_* / webdav_* / load_config / save_config …）
+      // 不进清单 → 前端无从预禁用，只能等点下去拿 403。合并之后前端可以在渲染阶段就把
+      // 入口藏掉或置灰，"点了才报错"这个交互类别在这里被消掉。
       commands: Object.fromEntries(
-        [...commandTable.keys()].map((cmd) => {
+        [...new Set([...commandTable.keys(), ...Object.keys(DENY)])].map((cmd) => {
           const mode = modeOf(cmd);
           return [cmd, mode === "deny" ? { mode, reason: DENY[cmd] } : { mode }];
         })
@@ -994,9 +1083,27 @@ function registerUiRoutes(app) {
     console.log(`[AgentHub Gateway] 未内置 Web UI（${UI_DIR}/index.html 不存在），仅提供管理 API`);
     return;
   }
-  app.use(express.static(UI_DIR, { index: false }));
+  // 缓存策略（P0-0.5）：vite 产物文件名带内容 hash（index-c3586332.js），改一个字节就换名，
+  // 所以 assets/ 可以放心一年不变 + immutable；而 index.html 本身没有 hash，必须每次回源校验，
+  // 否则前端发版后用户会一直拿到旧入口去引用旧 chunk（表现是"界面没更新"，最难归因）。
+  // 之前这里没传任何 maxAge，express 默认只给 max-age=0 + ETag，等于每次访问都回源校验一遍全部资源。
+  app.use(express.static(UI_DIR, {
+    index: false,
+    setHeaders: (res, filePath) => {
+      if (/[\\/]assets[\\/]/.test(filePath) || /\.[0-9a-f]{8,}\.(js|css|woff2?|png|jpe?g|svg|gif)$/.test(filePath)) {
+        res.setHeader("cache-control", "public, max-age=31536000, immutable");
+      } else if (/index\.html$/i.test(filePath)) {
+        res.setHeader("cache-control", "no-cache");
+      } else {
+        res.setHeader("cache-control", "public, max-age=300");
+      }
+    },
+  }));
   // SPA 入口兜底：非 /api 前缀一律回 index.html（前端无路由库，保住未来加路由不被 404）
-  app.get(/^\/(?!api\/).*/, (req, res) => res.sendFile(indexFile));
+  app.get(/^\/(?!api\/).*/, (req, res) => {
+    res.setHeader("cache-control", "no-cache");
+    res.sendFile(indexFile);
+  });
   console.log(`[AgentHub Gateway] Web UI 已挂载：${UI_DIR}`);
 }
 
@@ -1198,6 +1305,33 @@ function pluginUpdaterDefaultFeed() {
   return (pluginUpdater && pluginUpdater.DEFAULT_FEED) || "";
 }
 
+/**
+ * 把插件校验的英文原文翻成"可读 + 可行动"的中文（Docker 方案 P0-0.4 / 问题 A3 的可观测面）。
+ *
+ * 为什么在 gateway 出口翻、不改 extensions/manifest.cjs：那份文案是桌面与容器共用的、
+ * 并且是**校验器的直接产物**（改它等于改共享核心的报错契约，桌面那边有测试盯着原文）。
+ * 这里只加一层"翻译"，翻不动就原样透传 —— 绝不编一条看起来更顺但失真的文案。
+ *
+ * 最要命的一条是平台不符：容器是 linux/glibc，而内置默认 feed 指的是 win32 的包，
+ * 用户看到 "Unsupported platform" 是完全无从下手的，必须告诉他"下哪个文件名"。
+ */
+const REASON_PLAIN = [
+  { test: /unsupported platform|platform/i, text: "这个插件包的平台与当前容器不匹配（容器是 linux/glibc）。请下载文件名带 `-linux-x64-glibc` 的包；ARM 机器用 `-linux-arm64-glibc`；alpine/musl 基础镜像用 `-musl` 那份。" },
+  { test: /libc/i, text: "Linux 插件包必须声明 C 运行库（glibc 或 musl）。本容器是 glibc（Debian slim）；拿到的包若声明 musl 会在这里被拒。" },
+  { test: /signature|sign|ed25519|verify/i, text: "签名校验未通过：包不是用受信任的官方私钥签的，或内容在签名后被改动过。" },
+  { test: /sha256|integrity|mismatch/i, text: "文件哈希与清单不一致：下载不完整或包内容被改。请重新下载后再安装。" },
+  { test: /schema/i, text: "插件清单版本不受支持：容器形态只跑 provider 型（schema 2）插件，界面型（v1）在容器里默认不启用。" },
+  { test: /host\.api|api range|version range/i, text: "插件要求的宿主 API 版本与本机 AgentHub 不兼容，需要换插件版本或升级容器镜像。" },
+  { test: /directory|dir name|folder/i, text: "手工安装时目录名必须等于插件 id（解压到 <数据卷>/plugins/<manifest.id>/），scan 只认目录、不认 zip。" },
+];
+
+function plainReason(raw) {
+  const s = String(raw || "");
+  if (!s) return "";
+  for (const r of REASON_PLAIN) if (r.test.test(s)) return `${r.text}（原文：${s}）`;
+  return s;
+}
+
 function registerPluginRoutes(app) {
   app.get("/api/plugins", handle((_req, res) => {
     try {
@@ -1206,6 +1340,10 @@ function registerPluginRoutes(app) {
       const plugins = pluginHost.list().map((p) => ({
         ...p,
         poolSync: pluginBridge ? pluginBridge.status(p.id) : null,
+        // 平台/签名/清单类失败给用户看的版本（原文仍在 compatReason / reason 里，供排障与对账）
+        compatReasonPlain: plainReason(p.compatReason),
+        reasonPlain: plainReason(p.reason),
+        lastErrorPlain: plainReason(p.lastError),
       }));
       const feed = feedInfo();
       res.json({
@@ -1405,6 +1543,183 @@ function registerPluginRoutes(app) {
 }
 
 
+/**
+ * 用量中心（Docker 方案 P1.2）：把 localgw_logs 这本账做成"服务侧用量"的完整视图。
+ *
+ * ── 为什么单独一组路由，而不是放开桌面那几条命令 ──────────────────
+ * · 桌面的 `localgw_logs_export` 语义是"写到你电脑某个文件夹"，容器里压根没这个概念，
+ *   放开它等于破坏形态边界；导出的正确形态是 **HTTP 流式下载**（P0 决策 K4）。
+ * · 成本要乘单价，而单价表是**容器自持**的（见 ./pricing.cjs 顶部的 dataDir 事实说明），
+ *   塞进 stats.cjs 会把这张容器专属表带进两端共用的核心，桌面因此多一个它永远用不到的概念。
+ * · 只读令牌必须能用（看板刚需）：insights/export 走 read 档，pricing 的写走 full 档。
+ *
+ * 铁律：这里的数字全部由 SQL 聚合现算，与 `localgw_stats_overview` 同一个 stats.db、
+ * 同一张 localgw_logs 表，不允许出现"第二份统计"（两本账迟早对不上）。
+ */
+function registerInsightsRoutes(app) {
+  const stats = require(path.join(LOCALGW_DIR, "stats.cjs"));
+
+  const CSV_HEADER = ["ts", "apiKeyPrefix", "channel", "model", "status", "ms", "promptTokens", "completionTokens", "errCode", "cost"];
+  const EXPORT_MAX_ROWS = 50000;
+
+  /** CSV 字段转义：模型名/错误码里出现逗号或引号就会串列，这是导出功能最经典的静默数据损坏 */
+  function csvCell(v) {
+    const s = v === null || v === undefined ? "" : String(v);
+    return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  }
+
+  app.get("/api/insights/usage", handle(async (req, res) => {
+    const { from, to, range, granularity } = stats.resolveRange({
+      range: String(req.query.range || "today"),
+      from: req.query.from ? Number(req.query.from) : undefined,
+      to: req.query.to ? Number(req.query.to) : undefined,
+    });
+    const db = store.open();
+    const pricingCfg = pricing.get();
+    const rates = pricingCfg.rates;
+    const charging = pricingCfg.enabled;
+
+    const perModel = db.prepare(
+      `SELECT model AS k, COUNT(*) AS req,
+              SUM(CASE WHEN status <> 'success' THEN 1 ELSE 0 END) AS err,
+              COALESCE(SUM(prompt_tokens),0) AS pt, COALESCE(SUM(completion_tokens),0) AS ct
+       FROM localgw_logs WHERE ts >= ? AND ts <= ? GROUP BY model ORDER BY req DESC`
+    ).all(from, to).map((r) => ({ model: String(r.k || "—"), req: Number(r.req) || 0, err: Number(r.err) || 0, promptTokens: Number(r.pt) || 0, completionTokens: Number(r.ct) || 0 }));
+
+    const byModelAgg = pricing.costOfRows(charging ? rates : {}, perModel, "model");
+
+    const dim = (column, field) => db.prepare(
+      `SELECT ${column} AS k, COUNT(*) AS req,
+              SUM(CASE WHEN status <> 'success' THEN 1 ELSE 0 END) AS err,
+              SUM(prompt_tokens + completion_tokens) AS tokens,
+              COALESCE(SUM(prompt_tokens),0) AS pt, COALESCE(SUM(completion_tokens),0) AS ct
+       FROM localgw_logs WHERE ts >= ? AND ts <= ? GROUP BY ${column} ORDER BY req DESC LIMIT 200`
+    ).all(from, to).map((r) => ({
+      [field]: String(r.k || "—"), req: Number(r.req) || 0, err: Number(r.err) || 0,
+      tokens: Number(r.tokens) || 0, promptTokens: Number(r.pt) || 0, completionTokens: Number(r.ct) || 0,
+    }));
+
+    const byKey = dim("api_key_prefix", "apiKeyPrefix");
+    const byChannel = dim("channel", "channel");
+
+    // 成本趋势：按小时分桶 × 模型（一次扫描），再按前端区间把小时折成天。
+    // 为什么不在 SQL 里算钱：单价表在 JS 侧且要支持"剥日期后缀"的宽松命中，
+    // 把定价语义下推进 SQLite 会让口径变成两处。
+    const hourMs = 3600000;
+    const step = granularity === "day" ? 24 : 1;
+    const hourCost = new Map();
+    for (const r of db.prepare(
+      `SELECT CAST(ts / ${hourMs} AS INTEGER) AS h, model, COUNT(*) AS req,
+              COALESCE(SUM(prompt_tokens),0) AS pt, COALESCE(SUM(completion_tokens),0) AS ct
+       FROM localgw_logs WHERE ts >= ? AND ts <= ? GROUP BY h, model`
+    ).all(from, to)) {
+      const cost = charging && pricing.findRate(rates, r.model)
+        ? (Number(r.pt) / pricing.UNIT) * pricing.findRate(rates, r.model).in + (Number(r.ct) / pricing.UNIT) * pricing.findRate(rates, r.model).out
+        : 0;
+      const bucket = Math.floor(Number(r.h) / step) * step * hourMs;
+      const cur = hourCost.get(bucket) || { ts: bucket, req: 0, tokens: 0, cost: 0 };
+      cur.req += Number(r.req) || 0;
+      cur.tokens += (Number(r.pt) || 0) + (Number(r.ct) || 0);
+      cur.cost += cost;
+      hourCost.set(bucket, cur);
+    }
+    const trend = Array.from(hourCost.values()).sort((a, b) => a.ts - b.ts)
+      .map((b) => ({ ts: b.ts, req: b.req, tokens: b.tokens, cost: Math.round(b.cost * 1e4) / 1e4 }));
+
+    res.json({
+      ok: true,
+      range,
+      from,
+      to,
+      granularity,
+      pricing: { enabled: charging, currency: pricingCfg.currency, unit: pricingCfg.unit || pricing.UNIT, source: pricingCfg.source },
+      totals: Object.assign(
+        {
+          req: perModel.reduce((a, b) => a + b.req, 0),
+          tokens: perModel.reduce((a, b) => a + b.promptTokens + b.completionTokens, 0),
+          promptTokens: perModel.reduce((a, b) => a + b.promptTokens, 0),
+          completionTokens: perModel.reduce((a, b) => a + b.completionTokens, 0),
+        },
+        {
+          cost: byModelAgg.cost,
+          costCoveredReq: byModelAgg.coveredReq,
+          costCoveredTokens: byModelAgg.coveredTokens,
+          costUncoveredReq: byModelAgg.uncoveredReq,
+          costUncoveredTokens: byModelAgg.uncoveredTokens,
+          uncovered: byModelAgg.uncovered,
+        }
+      ),
+      byModel: byModelAgg.perModel,
+      // byKey / byChannel 的成本按"该维度里各模型的占比"分摊不成立（不知道模型分布），
+      // 所以只回 token 与请求数，界面就不给这两列编一个成本数字出来。
+      byKey,
+      byChannel,
+      trend,
+    });
+  }));
+
+  app.get("/api/stats/export", handle(async (req, res) => {
+    const { from, to } = stats.resolveRange({
+      range: String(req.query.range || "today"),
+      from: req.query.from ? Number(req.query.from) : undefined,
+      to: req.query.to ? Number(req.query.to) : undefined,
+    });
+    const where = ["ts >= ?", "ts <= ?"];
+    const vals = [from, to];
+    if (req.query.channel) { where.push("channel = ?"); vals.push(String(req.query.channel)); }
+    if (req.query.model) { where.push("model = ?"); vals.push(String(req.query.model)); }
+    if (req.query.status) { where.push("status = ?"); vals.push(String(req.query.status)); }
+    if (req.query.apiKeyPrefix) { where.push("api_key_prefix LIKE ? ESCAPE '\\'"); vals.push(`${String(req.query.apiKeyPrefix).replace(/[\\%_]/g, (m) => `\\${m}`)}%`); }
+    const maxRows = Math.min(EXPORT_MAX_ROWS, Math.max(1, Number(req.query.limit) || 10000));
+    const rows = store.open().prepare(
+      `SELECT ts, api_key_prefix, channel, model, status, ms, prompt_tokens, completion_tokens, err_code
+       FROM localgw_logs WHERE ${where.join(" AND ")} ORDER BY ts DESC LIMIT ?`
+    ).all(...vals, maxRows + 1);
+    const truncated = rows.length > maxRows;
+    const body = rows.slice(0, maxRows);
+    const rates = pricing.get();
+    const charging = rates.enabled;
+
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    // RFC 5987 编码文件名：中文/空格在 Content-Disposition 里裸写会让部分浏览器截断
+    const filename = `agenthub-usage-${stamp}.csv`;
+    res.setHeader("content-type", "text/csv; charset=utf-8");
+    res.setHeader("content-disposition", `attachment; filename="${filename}"; filename*=UTF-8''${encodeURIComponent(filename)}`);
+    res.setHeader("x-row-count", String(body.length));
+    res.setHeader("x-truncated", truncated ? "1" : "0");
+    // BOM：没有它，Excel 打开 UTF-8 CSV 会把中文模型名与渠道名显示成乱码
+    res.write("\uFEFF");
+    res.write(`${CSV_HEADER.join(",")}\r\n`);
+    for (const r of body) {
+      const pt = Number(r.prompt_tokens) || 0;
+      const ct = Number(r.completion_tokens) || 0;
+      const rate = charging ? pricing.findRate(rates.rates, r.model) : undefined;
+      const cost = rate ? (pt / pricing.UNIT) * rate.in + (ct / pricing.UNIT) * rate.out : "";
+      res.write([new Date(Number(r.ts)).toISOString(), r.api_key_prefix, r.channel, r.model, r.status, r.ms, pt, ct, r.err_code, cost === "" ? "" : Math.round(cost * 1e6) / 1e6].map(csvCell).join(",") + "\r\n");
+    }
+    if (truncated) res.write(`\r\n# 已达单次导出上限 ${maxRows} 行（上限 ${EXPORT_MAX_ROWS}），请用筛选条件分段导出\r\n`);
+    res.end();
+  }));
+
+  app.get("/api/config/pricing", handle((_req, res) => {
+    const cfg = pricing.get();
+    res.json({ ok: true, ...cfg, unit: pricing.UNIT, baselineCount: Object.keys(pricing.BASELINE_RATES).length });
+  }));
+  app.put("/api/config/pricing", handle((req, res) => {
+    if (!requireFull(req, res)) return;
+    const body = req.body || {};
+    const next = pricing.save({ enabled: body.enabled, currency: body.currency, rates: body.rates });
+    oplog.log("info", "pricing-set", `修改用量单价表（${Object.keys(next.rates || {}).length} 条，计费${next.enabled ? "开启" : "关闭"}）`, { target: "pricing.json" });
+    res.json({ ok: true, ...next, unit: pricing.UNIT });
+  }));
+  app.post("/api/config/pricing/reset", handle((req, res) => {
+    if (!requireFull(req, res)) return;
+    const next = pricing.reset();
+    oplog.log("info", "pricing-reset", "单价表已恢复内置基线（计费关闭）", { target: "pricing.json" });
+    res.json({ ok: true, ...next, unit: pricing.UNIT });
+  }));
+}
+
 function startAdmin() {
   const app = express();
   app.use(express.json({ limit: BODY_LIMIT }));
@@ -1414,6 +1729,7 @@ function startAdmin() {
   registerPluginRoutes(app);
   registerConfigRoutes(app);
   registerFrameworkConfigRoutes(app);
+  registerInsightsRoutes(app);
 
   registerRpcRoutes(app);
   registerEventRoutes(app);

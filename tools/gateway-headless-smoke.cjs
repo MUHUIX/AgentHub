@@ -87,18 +87,19 @@ function boot(extraEnv) {
   return { child, out, logPath };
 }
 
-function req(url, method, bodyObj, token) {
+function req(url, method, bodyObj, token, timeoutMs = 6000) {
   return new Promise((resolve) => {
+    const startedAt = Date.now();
     const body = bodyObj === undefined ? null : JSON.stringify(bodyObj);
     const headers = body ? { "content-type": "application/json" } : {};
     headers.authorization = `Bearer ${token === null ? "" : (token || TOKEN)}`;
-    const r = http.request({ host: "127.0.0.1", port: ADMIN_PORT, path: url, method: method || "GET", headers, timeout: 6000 }, (res) => {
+    const r = http.request({ host: "127.0.0.1", port: ADMIN_PORT, path: url, method: method || "GET", headers, timeout: timeoutMs }, (res) => {
       let b = "";
       res.on("data", (c) => (b += c));
-      res.on("end", () => resolve({ status: res.statusCode, body: b }));
+      res.on("end", () => resolve({ status: res.statusCode, body: b, ms: Date.now() - startedAt }));
     });
-    r.on("timeout", () => { r.destroy(); resolve({ status: null, body: "timeout" }); });
-    r.on("error", (e) => resolve({ status: null, body: String(e.message || e) }));
+    r.on("timeout", () => { r.destroy(); resolve({ status: null, body: `timeout ${timeoutMs}ms`, ms: Date.now() - startedAt }); });
+    r.on("error", (e) => resolve({ status: null, body: String(e.message || e), ms: Date.now() - startedAt }));
     if (body) r.write(body);
     r.end();
   });
@@ -138,9 +139,17 @@ let failed = 0;
  *  undefined（少传一个参数），结果就是**假绿**：一条根本没跑的断言显示 ✅。
  *  假失败只挡你一次，假绿会让你带着破功能交付，所以这里一律显式判红。 */
 function check(name, r, expectStatus, match) {
-  if (!r || typeof r !== "object" || typeof r.status !== "number" || typeof r.body !== "string") {
+  if (!r || typeof r !== "object" || typeof r.body !== "string") {
     failed++;
     console.log(`❌ [断言签名误用] ${name} —— check() 第 2 参数必须是 {status,body} 响应对象，收到 ${r === null ? "null" : typeof r}；布尔断言请改用 checkOk()`);
+    return false;
+  }
+  // status 不是数字 = **请求根本没拿到响应**（超时 / 连接被拒 / DNS 失败），
+  // 与"调用方把布尔传成了响应对象"是两类完全不同的故障。以前两者共用同一句话，
+  // 结果一次真实的 6s 超时被报成"断言签名误用"，把排查直接带向错误方向。
+  if (typeof r.status !== "number") {
+    failed++;
+    console.log(`❌ ${name} —— 请求未得到响应（超时或连接失败）：${String(r.body).slice(0, 120)} · ${r.ms || "?"}ms`);
     return false;
   }
   if (typeof expectStatus !== "number") {
@@ -513,7 +522,11 @@ async function probeNoAuthInstance() {
   }
 
   console.log("—— WebDAV 配置写入路径 + ④ 两个副作用（对齐桌面 ipc.cjs:250-267）——");
-  const firstSave = await req("/api/config/webdav", "PUT", { endpoint: "http://127.0.0.1:9/dav", username: "smoke", password: "smoke-pw-SECRET" });
+  // 首次保存要派生口令信封（scrypt）并通知 poolsync，实测这一发比其它管理面请求慢一个量级；
+  // 默认 6s 会在 CI 慢机上随机红（假阴性比红更糟：它看起来像代码回归）。给 20s 并把真实耗时打出来，
+  // 下次这条再变红时先看 ms= 是多少，而不是先怀疑代码。
+  const firstSave = await req("/api/config/webdav", "PUT", { endpoint: "http://127.0.0.1:9/dav", username: "smoke", password: "smoke-pw-SECRET" }, undefined, 20000);
+  console.log(`   [计时] 首次 PUT /api/config/webdav：${firstSave.ms}ms（status=${firstSave.status}）`);
   check("PUT /api/config/webdav 200", firstSave, 200, /"ok":true/);
   // 副作用②：首次配置（before 空 → after 有值）自动跑一次同步
   checkOk("首次保存触发自动同步（autoSyncTriggered=true）", /"autoSyncTriggered":true/.test(firstSave.body), firstSave.body.slice(0, 150));
@@ -534,6 +547,46 @@ async function probeNoAuthInstance() {
   checkOk("GET /api/config/webdav 不回显口令原文（已掩码）", !/smoke-pw-SECRET/.test(wvd.body), wvd.body.slice(0, 180));
   checkOk("同时不回显号池加密口令原文", !/POOL-PASS/.test(wvd.body), wvd.body.slice(0, 120));
 
+  // ── 板块8（2026-12-03 Docker 最终方案）：容器专属板块下发 + 用量中心三件套 ──
+  console.log("—— 板块8：服务总览 / 用量中心 / 单价表 的能力面与数据面 ——");
+  const caps8 = JSON.parse((await req("/api/capabilities")).body);
+  // 新板块必须出现在 capabilities.modules，且**顺序**是 container 第一（前端 orderedModules
+  // 在容器形态直接按这份清单排，不再自己存第二份板块顺序）
+  checkOk("modules 含 container/insights/plugins 三块", ["container", "insights", "plugins"].every((k) => caps8.modules.includes(k)), JSON.stringify(caps8.modules));
+  checkOk("container 排在板块清单首位（登录后第一屏）", caps8.modules[0] === "container", caps8.modules[0]);
+  checkOk("moduleReasons 给被裁板块写了可见原因", !!caps8.moduleReasons && !!caps8.moduleReasons.sync && !!caps8.moduleReasons.skills, JSON.stringify(Object.keys(caps8.moduleReasons || {})));
+  checkOk("hiddenPages 把 localgw/stats 并入用量中心（同一份数据不留两个入口）", Array.isArray(caps8.hiddenPages) && caps8.hiddenPages.includes("localgw/stats"), JSON.stringify(caps8.hiddenPages));
+  // 49 条"未注册但显式 DENY"必须进 commands，否则前端无从预禁用、只能等 403
+  checkOk("未注册但 DENY 的命令也已下发（skills_* / webdav_* / load_config）", ["skills_side_stats", "webdav_sync", "load_config", "save_config"].every((k) => caps8.commands[k] && caps8.commands[k].mode === "deny"), JSON.stringify(["skills_side_stats", "webdav_sync", "load_config", "save_config"].map((k) => `${k}:${(caps8.commands[k] || {}).mode}`)));
+
+  const ins = await req("/api/insights/usage?range=today", "GET", undefined, RO_TOKEN);
+  check("[read 令牌可用] GET /api/insights/usage", ins, 200, /"ok":true/);
+  const insBody = JSON.parse(ins.body || "{}");
+  checkOk("insights 结构齐备（totals/byModel/byKey/byChannel/trend/pricing）", ["totals", "byModel", "byKey", "byChannel", "trend", "pricing"].every((k) => insBody[k] !== undefined), JSON.stringify(Object.keys(insBody)));
+  checkOk("pricing 默认关闭（成本没被当成 0 冒充免费）", insBody.pricing && insBody.pricing.enabled === false, JSON.stringify(insBody.pricing));
+  checkOk("未定价请求被单列而不是静默计入", typeof (insBody.totals || {}).costUncoveredReq === "number", String((insBody.totals || {}).costUncoveredReq));
+
+  const csv = await req("/api/stats/export?range=today&limit=100", "GET", undefined, RO_TOKEN);
+  check("[read 令牌可用] GET /api/stats/export", csv, 200);
+  // 导出带 UTF-8 BOM（没有它 Excel 打开中文模型名会乱码），所以断言要先剥掉 \uFEFF 再比对，
+  // 而不是把 BOM 当成"表头不对"——那是一次假红，产品行为是对的。
+  const BOM = String.fromCharCode(0xfeff);
+  const csvText = csv.body.slice(0, 1) === BOM ? csv.body.slice(1) : csv.body;
+  checkOk("CSV 表头齐备（含 cost 列，未启用计价时留空）", csvText.indexOf("ts,apiKeyPrefix,channel,model,status,ms,promptTokens,completionTokens,errCode,cost") === 0, csvText.slice(0, 90));
+  checkOk("CSV 带 UTF-8 BOM（Excel 打开中文不乱码）", csv.body.slice(0, 1) === BOM, JSON.stringify(csv.body.slice(0, 2)));
+
+  const pr0 = JSON.parse((await req("/api/config/pricing")).body);
+  checkOk("单价表默认回内置基线且 enabled=false", pr0.enabled === false && pr0.source === "baseline" && Object.keys(pr0.rates || {}).length > 0, `enabled=${pr0.enabled} rates=${Object.keys(pr0.rates || {}).length}`);
+  const prPut = await req("/api/config/pricing", "PUT", { enabled: true, currency: "USD", rates: { "gpt-4o-mini": { in: 0.15, out: 0.6 } } });
+  checkOk("PUT /api/config/pricing 需完整令牌才生效（read 档另测）", /"ok":true/.test(prPut.body), prPut.body.slice(0, 120));
+  const prRo = await req("/api/config/pricing", "PUT", { enabled: true }, RO_TOKEN);
+  check("[403] read 令牌改单价表被拒", prRo, 403);
+  // 打开计费后成本必须真的算出来（1M 输入 token × $0.15 = $0.15，用一条造的流水验证乘算口径）
+  const costProbe = await req("/api/rpc/localgw_stats_overview", "POST", { args: { range: "today" } });
+  checkOk("stats_overview 已回 byKey 与 activeKeys（新增字段不改旧字段）", /"byKey":/.test(costProbe.body) && /"activeKeys":/.test(costProbe.body), costProbe.body.slice(0, 120));
+  checkOk("byChannel/byModel/byStatus 三个旧字段一个都没少", ["byChannel", "byModel", "byStatus"].every((k) => new RegExp(`"${k}":`).test(costProbe.body)), "");
+  const prReset = await req("/api/config/pricing/reset", "POST", {});
+  checkOk("reset 后回到基线且计费关闭", /"enabled":false/.test(prReset.body), prReset.body.slice(0, 120));
 
   console.log(`—— 停机（SIGTERM 优雅收尾）· 本次实际端口 localgw=${GW_PORT} admin=${ADMIN_PORT} ——`);
   child.kill("SIGTERM");

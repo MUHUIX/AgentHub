@@ -14,7 +14,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import { useAppStore } from "../../stores/app";
-import { SETTINGS_TABS } from "../../types";
+import { SETTINGS_TABS, type SettingsTab } from "../../types";
 import { isWebTransport } from "../../api/caps";
 import ConfigGeneralSection from "./ConfigGeneralSection.vue";
 import ConfigPetSection from "./ConfigPetSection.vue";
@@ -56,8 +56,17 @@ watch(
 /** 设置导航：内置页签固定，「外置插件」常驻在「模型与网关」与「反馈与需求」之间（仅桌面端）。
  *  不能按「已安装插件数」显隐——没装插件时页签若消失，「导入插件」就没了入口，第一个插件永远装不上。 */
 const webMode = isWebTransport();
+/** 这两个页签在容器形态**整块不渲染**（不是置灰）——理由与"灰 + 原因"不同：
+ *   · 「数据与备份」整页都在问本机数据目录（getDataDirInfo / openDataDir / restoreBackup…），
+ *     这些命令注册在 electron/backend/ipc.cjs，容器的 collectCommands() 只收四模块，
+ *     所以它们在容器里既不在命令表也不在 DENY 表 —— 打开就是清一色 404，比 403 更难看；
+ *     容器侧的备份是 `GET /api/backup`，入口已在「服务总览」的动作条上。
+ *   · 「检查更新」是主程序自更新（下载 nsis 包 + 装完重启），服务器形态升级走
+ *     `docker compose pull && up -d`，把这两个能力并排放着会让人以为容器能自更新。
+ *  这两条的替代路径都写进 deploy/backup-restore.md 与 deploy/upgrade.md，不靠界面记。 */
+const WEB_HIDDEN_TABS: SettingsTab[] = ["data", "update"];
 const tabs = computed(() => {
-  const list = SETTINGS_TABS.slice();
+  const list = SETTINGS_TABS.filter((t) => !(webMode && WEB_HIDDEN_TABS.includes(t.key))).slice();
   if (webMode) return list;
   const at = list.findIndex((t) => t.key === "feedback");
   list.splice(at < 0 ? list.length : at, 0, {

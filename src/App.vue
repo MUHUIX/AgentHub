@@ -87,11 +87,23 @@ import LocalgwProvidersView from "./views/localgw/LocalgwProvidersView.vue";
 import LocalgwCcSwitchView from "./views/localgw/LocalgwCcSwitchView.vue";
 import LocalgwNetProxyView from "./views/localgw/LocalgwNetProxyView.vue";
 import ConfigLocalgwSection from "./components/config/ConfigLocalgwSection.vue";
+// 容器（Docker 网关托管）专属板块：这三个视图只在 capabilities 下发对应 module key 时才会被
+// seen()/on() 命中，桌面形态左栏根本没有入口 ⇒ 分支常驻模板里也不会被挂载、不会发请求
+import ContainerOverviewView from "./views/container/ContainerOverview.vue";
+import InsightsUsageView from "./views/insights/InsightsUsageView.vue";
+import InsightsPricingView from "./views/insights/InsightsPricingView.vue";
+import PluginsView from "./views/plugins/PluginsView.vue";
 import { useMemoryStore } from "./stores/memory";
 import * as api from "./api/ipc";
+import { isWebTransport } from "./api/caps";
 import type { AppConfig, UpdateEvent } from "./types";
 
 const app = useAppStore();
+// 窄屏抽屉开合（仅容器形态渲染钩子，见模板处说明）。切板块后自动收起：
+// 手机上一边看抽屉一边点页面，抽屉会一直压着正文，收起才是用户预期的"选完就走"。
+const webMode = isWebTransport();
+const navOpen = ref(false);
+watch(() => `${app.activeModule}/${app.activePage}`, () => { navOpen.value = false; });
 const usage = useSyncStore();
 const memory = useMemoryStore();
 
@@ -704,7 +716,21 @@ const pageValid = computed(
   <div class="pool" aria-hidden="true"></div>
   <div class="orb" aria-hidden="true"><i></i></div>
   <div class="grain" aria-hidden="true"></div>
-  <div class="app">
+  <div class="app" :class="{ 'sidebar-open': navOpen }">
+    <!-- 窄屏抽屉的两个钩子只在容器（Web 托管）形态渲染：
+         · .nav-burger 在 ≤900px 才是可见按钮（global.css 断点外对它一个字都不写，
+           所以桌面上必须靠 v-if 不渲染，否则会冒出一个没样式的裸按钮）；
+         · .nav-scrim 是抽屉的遮罩，点它收起。
+         桌面 caps 为 null ⇒ webMode=false ⇒ 这两个节点根本不存在，DOM 与今天一致。 -->
+    <button
+      v-if="webMode"
+      class="nav-burger"
+      type="button"
+      :aria-expanded="navOpen ? 'true' : 'false'"
+      aria-label="切换板块列表"
+      @click="navOpen = !navOpen"
+    ></button>
+    <div v-if="webMode" class="nav-scrim" :class="{ 'sidebar-open': navOpen }" @click="navOpen = false"></div>
     <AppTopBar />
     <Sidebar />
     <PageTabs />
@@ -767,6 +793,12 @@ const pageValid = computed(
         <LocalgwNetProxyView v-if="seen('localgw', 'netproxy')" v-show="on('localgw', 'netproxy')" :class="{ 'page-anim': on('localgw', 'netproxy') }" />
         <LocalgwLogView v-if="seen('localgw', 'log')" v-show="on('localgw', 'log')" :class="{ 'page-anim': on('localgw', 'log') }" />
         <LocalgwAccessView v-if="seen('localgw', 'access')" v-show="on('localgw', 'access')" :class="{ 'page-anim': on('localgw', 'access') }" />
+        <!-- 容器专属三板块（服务总览 / 用量中心 / 外置插件）：数据全部来自容器管理面 REST 与 localgw_* RPC，
+             桌面形态拿不到 capabilities ⇒ 这些分支永远 false ⇒ 一行都不挂载 -->
+        <ContainerOverviewView v-if="seen('container', 'overview')" v-show="on('container', 'overview')" class="page" :class="{ 'page-anim': on('container', 'overview') }" />
+        <InsightsUsageView v-if="seen('insights', 'usage')" v-show="on('insights', 'usage')" class="page" :class="{ 'page-anim': on('insights', 'usage') }" />
+        <InsightsPricingView v-if="seen('insights', 'pricing')" v-show="on('insights', 'pricing')" class="page" :class="{ 'page-anim': on('insights', 'pricing') }" />
+        <PluginsView v-if="seen('plugins', 'list')" v-show="on('plugins', 'list')" class="page" :class="{ 'page-anim': on('plugins', 'list') }" />
         <!-- 各模块的配置页：右上「配置」按钮切换到这里的页面（page + cfg-body 组合出页壳与留白）；
              配置页内部的二级子板块 tab 由各 section 自己渲染 -->
         <div v-if="seen('skills', 'config')" v-show="on('skills', 'config')" class="page cfg-body" :class="{ 'page-anim': on('skills', 'config') }">

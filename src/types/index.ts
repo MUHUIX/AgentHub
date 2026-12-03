@@ -10,7 +10,16 @@
  */
 // 全局类型与常量：六大模块 / 子页面 / 应用配置 / 技能仓库数据结构
 // MODULES 是左栏导航的唯一事实源，App.vue 据此装配各模块视图组件
-export type ModuleKey = "skills" | "sync" | "proxy" | "memory" | "prompts" | "localgw";
+//
+// 板块分成两拨，这一点必须写在类型上而不是靠注释自觉：
+//  · DesktopModuleKey —— 桌面与容器都有的六个，用户可关（config.modules 的那份开关）；
+//  · WebModuleKey    —— **只有容器（Docker 网关托管）才有**的板块：服务总览 / 用量中心 / 插件。
+//    它们同样声明在 MODULES 里（这样 App.vue 能按同一套 seen/on 分支挂载它们），但 stores/app.ts
+//    的 orderedModules 在探不到 capabilities 时**一律不渲染**它们，于是桌面左栏一个字都不变。
+//    而它们不进 config.modules：容器里板块显隐的唯一依据是 capabilities，写进配置会变成两份说法。
+export type WebModuleKey = "container" | "insights" | "plugins";
+export type DesktopModuleKey = "skills" | "sync" | "proxy" | "memory" | "prompts" | "localgw";
+export type ModuleKey = DesktopModuleKey | WebModuleKey;
 export type Theme = "dark" | "light";
 
 export interface PageDef {
@@ -24,12 +33,21 @@ export interface PageDef {
   disabled?: boolean;
   /** 禁用原因文案（禁用页签点击时的提示语）；未填时组件回落到「待版本更新」 */
   disabledTip?: string;
+  /** 隐藏页：在 MODULES 里声明（因此 pageValid 认它、从旧配置恢复位置时不会误报"页面不存在"），
+   *  但**不进横条页签**。用于两种详情/跳转页 —— 它们今天只存在于 App.vue 的模板分支里，
+   *  清单里没有 ⇒ `pageValid` 判假 ⇒ 真视图与"页面不存在"兜底卡同屏渲染（旧方案 D5 的真 bug）。 */
+  hidden?: boolean;
 }
 
 export interface ModuleDef {
   key: ModuleKey;
   name: string;
   pages: PageDef[];
+  /** 容器（Docker 网关托管）专属板块：桌面形态**永不渲染**，即使它出现在本数组里。
+   *  判定在 stores/app.ts 的 orderedModules 一处完成，依据是"有没有探到 capabilities"——
+   *  这是"桌面行为与外观零变化"这条硬约束的技术保障：新增板块不需要、也不允许去改
+   *  桌面分支，桌面拿不到 caps 就永远看不到这些 key。 */
+  webOnly?: boolean;
 }
 
 // ===== 技能仓库：数据结构（跟 electron/backend 返回一一对应） =====
@@ -292,8 +310,10 @@ export interface AppConfig {
   fxCursor: boolean;
   moduleOrder: ModuleKey[];
   /** 四大板块启用开关（issue #91）：关闭后左上角置灰不可点、后台完全不运行；
-      唯一写入口是 module_toggle IPC，这里的值只作展示同步 */
-  modules: Record<ModuleKey, { enabled: boolean }>;
+      唯一写入口是 module_toggle IPC，这里的值只作展示同步。
+      ⚠️ 只覆盖桌面板块：Web 专属板块的显隐唯一依据是 capabilities.modules，
+      再给它存一份 enabled 等于造出第二个真相来源（改一边不改另一边就是 bug）。 */
+  modules: Record<DesktopModuleKey, { enabled: boolean }>;
   tools: Record<string, { enabled: boolean; paths: string[]; name?: string; icon?: string }>;
   customDirs: string[];
   mountMode: "junction" | "copy";
@@ -1772,6 +1792,8 @@ export const MODULES: ModuleDef[] = [
       // 不做账号/云端收藏/投稿——没有服务端，任何要「用户身份」的能力都得先建后端。
       { id: "online", name: "线上提示词库" },
       { id: "sync", name: "WebDAV 同步" },
+      // 详情编辑器：从个人库/优化结果点卡片进入，不进横条菜单，但必须声明（同 skill-detail 的理由）
+      { id: "prompt-detail", name: "提示词详情", hidden: true },
     ],
   },
   {
@@ -1825,7 +1847,40 @@ export const MODULES: ModuleDef[] = [
       { id: "dedup", name: "去重与冲突" },
       { id: "sync", name: "同步中心" },
       { id: "webdav", name: "WebDAV 同步" },
+      // 详情跳转页：从技能库点卡片进入，不在横条菜单里，但必须在清单里声明一次，
+      // 否则 App.vue 的 pageValid 会判它"不存在"、把兜底卡与真视图同时渲染出来
+      { id: "skill-detail", name: "技能详情", hidden: true },
     ],
+  },
+  {
+    // ── 以下三个板块只在容器（Docker 网关托管）形态渲染：webOnly + 后端 capabilities 下发 ──
+    // 桌面形态探不到 capabilities ⇒ orderedModules 直接滤掉 ⇒ 桌面左栏与今天逐字相同。
+    // 顺序也有讲究：capabilities.modules 里 container 在最前，容器登录后第一屏就是它。
+    key: "container",
+    name: "服务总览",
+    webOnly: true,
+    pages: [{ id: "overview", name: "总览" }],
+  },
+  {
+    // 容器版的「用量」= 网关自己的调用账本（localgw_logs）。与桌面 sync 板块同名不同物：
+    // 那块要扫本机客户端目录、容器里没有对应物，所以容器里它被 moduleReasons 标成"仅桌面版"，
+    // 而这里给的是真实存在的数（旧方案 §8.2 记的"两处用量同名不同物"这笔设计债，靠板块名分开）。
+    key: "insights",
+    name: "用量中心",
+    webOnly: true,
+    pages: [
+      { id: "usage", name: "用量与成本" },
+      { id: "pricing", name: "单价表" },
+    ],
+  },
+  {
+    // 容器里插件的唯一入口：后端 /api/plugins* 十条路由早就齐了（install/toggle/authorize/
+    // update check·apply·status/feed get·put），此前前端一处都没接（桌面那个面板在 Web 形态
+    // 是 v-if="!webMode" 整块不渲染），于是"能装"这件事对用户完全不可见。
+    key: "plugins",
+    name: "外置插件",
+    webOnly: true,
+    pages: [{ id: "list", name: "插件管理" }],
   },
 ];
 

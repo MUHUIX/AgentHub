@@ -155,17 +155,33 @@ function series(from, to, granularity) {
 }
 
 /**
- * 单维排行（渠道 / 模型 / 状态）。
+ * 单维排行（渠道 / 模型 / 状态 / API Key）。
  * 返回的桶同时带 `key` 与维度名字段：前端契约用 `key`（LocalgwStatsBucket），
  * 而页面表格更愿意直接读 channel/model/status。两个都给 = 前端不必为了显示而反查字典，
  * 也不给后续「把 byChannel 换成 byProvider」之类的重构留字段名歧义。
+ *
+ * ⚠️ `column` 是直接拼进 SQL 的（不是占位符——SQLite 不支持列名占位），所以**必须**先过
+ * RANK_COLUMNS 白名单。新增维度时只改这张表，任何越界入参一律抛错而不是"降级成字符串拼接"：
+ * 这条断言的成本是一次 throw，收益是"列名注入"这个类别在这里永远不可能出现。
  */
+const RANK_COLUMNS = {
+  channel: "channel",
+  model: "model",
+  status: "status",
+  // 容器形态「用量中心」的主维度：谁在用这个网关。表里早有这列（oplog.cjs:39），只是没做成聚合。
+  api_key_prefix: "apiKeyPrefix",
+};
+
 function rankBy(column, from, to) {
+  const alias = RANK_COLUMNS[column];
+  if (!alias) throw new Error(`stats.rankBy: 不支持的聚合维度 ${String(column)}`);
   const rows = proxyStore.open().prepare(
     `SELECT ${column} AS k,
             COUNT(*) AS req,
             SUM(prompt_tokens + completion_tokens) AS tokens,
-            SUM(CASE WHEN status <> 'success' THEN 1 ELSE 0 END) AS err
+            SUM(CASE WHEN status <> 'success' THEN 1 ELSE 0 END) AS err,
+            COALESCE(SUM(prompt_tokens), 0) AS pt,
+            COALESCE(SUM(completion_tokens), 0) AS ct
      FROM localgw_logs WHERE ts >= ? AND ts <= ? GROUP BY ${column} ORDER BY req DESC`
   ).all(from, to);
   return rows.map((r) => {
@@ -173,10 +189,11 @@ function rankBy(column, from, to) {
     const req = Number(r.req) || 0;
     const err = Number(r.err) || 0;
     const tokens = Number(r.tokens) || 0;
-    const bucket = { key: k || "—", req, tokens, err, count: req };
+    const bucket = { key: k || "—", req, tokens, err, count: req, promptTokens: Number(r.pt) || 0, completionTokens: Number(r.ct) || 0 };
     if (column === "channel") bucket.channel = k || "—";
     if (column === "model") bucket.model = k || "—";
     if (column === "status") bucket.status = k || "—";
+    if (column === "api_key_prefix") bucket.apiKeyPrefix = k || "—";
     return bucket;
   });
 }
@@ -215,6 +232,10 @@ function overview(input) {
   const byChannel = rankBy("channel", from, to);
   const byModel = rankBy("model", from, to);
   const byStatus = rankBy("status", from, to);
+  // byKey 是**新增字段**，不改任何既有字段名与语义（旧总纲 §3.1 的向后兼容铁律：
+  // 前端 LocalgwStatsView 靠相邻桶间隔反推粒度，对字段稳定性敏感）。
+  // 桌面版今天不渲染它，容器版「用量中心」拿它做「谁在用」的第一维度。
+  const byKey = rankBy("api_key_prefix", from, to);
   return {
     // 区间回显：前端筛选栏拿它对显示（custom 缺参回落 today 时也如实回 today）
     range,
@@ -230,12 +251,15 @@ function overview(input) {
       avgMs: ms.length ? Math.round(ms.reduce((a, b) => a + b, 0) / ms.length) : 0,
       p50Ms: at(0.5),
       p95Ms: at(0.95),
+      // 活跃 Key 数：容器看板的"有几个下游在用"
+      activeKeys: byKey.length,
     },
     trend: series(from, to, granularity),
     byChannel,
     byModel,
     byStatus,
-    top: { models: topOf(byModel, 10), channels: topOf(byChannel, 10) },
+    byKey,
+    top: { models: topOf(byModel, 10), channels: topOf(byChannel, 10), keys: topOf(byKey, 10) },
   };
 }
 

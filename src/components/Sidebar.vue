@@ -436,6 +436,35 @@ const MODULE_META = computed<Record<ModuleKey, { state: string; level: "ok" | "w
         { v: lgwSnapshot.value ? String(lgwSnapshot.value.validKeys) : "-", label: "有效密钥", unit: "个" },
       ],
     },
+    // ── 容器专属三板块（服务总览 / 用量中心 / 插件）。口径纪律：只复用本组件已经拿到的真实
+    // 数据（lgwSnapshot / 号池计数），拿不到的一律 "-"，**绝不为卡片新发一轮探测、也绝不填样例数**。
+    // 详细数字在「服务总览」页自己会拉，侧栏卡只回答"大概活着吗"。
+    container: {
+      state: lgwSnapshot.value && lgwSnapshot.value.running ? "服务运行中" : "等待就绪",
+      level: lgwSnapshot.value && lgwSnapshot.value.running ? "ok" : "warn",
+      stats: [
+        { v: poolOnlineCount.value ? String(poolOnlineCount.value) : "-", label: "在线账号", unit: "个" },
+        { v: lgwSnapshot.value ? String(lgwSnapshot.value.todayReq) : "-", label: "今日请求", unit: "次" },
+      ],
+    },
+    insights: {
+      state: lgwSnapshot.value && lgwSnapshot.value.running ? "账本在记" : "暂无流水",
+      level: lgwSnapshot.value && lgwSnapshot.value.running ? "ok" : "warn",
+      stats: [
+        { v: lgwSnapshot.value ? formatToken(lgwSnapshot.value.todayTokens) : "-", label: "今日 tokens" },
+        { v: "-", label: "成本 · 见页内" },
+      ],
+    },
+    plugins: {
+      // 容器里插件状态由「插件」页经 /api/plugins 拉取；侧栏不为它单开一条请求通道，
+      // 因此这里只报"有没有需要人工处理的事"能拿到的部分，其余显 "-"
+      state: app.plugins.some((p) => p.invalid) ? "有插件异常" : "provider 型",
+      level: app.plugins.some((p) => p.invalid) ? "warn" : "ok",
+      stats: [
+        { v: app.plugins.length ? String(app.plugins.length) : "-", label: "已装", unit: "个" },
+        { v: app.plugins.filter((p) => p.running).length ? String(app.plugins.filter((p) => p.running).length) : "-", label: "运行中", unit: "个" },
+      ],
+    },
   };
 });
 
@@ -476,6 +505,13 @@ const MODULE_ICONS: Record<ModuleKey, string> = {
   prompts: '<path d="M20 12a7 7 0 0 1-7 7H8l-4 3v-5.5A7 7 0 0 1 11 5h2a7 7 0 0 1 7 7z"/><path d="M9 11h6M9 14.5h3.5"/>',
   // 本地网关：网关/路由节点（外圆 + 内部十字线 + 右下小端口）
   localgw: '<circle cx="12" cy="12" r="8.5"/><path d="M12 6.5v11M6.5 12h11"/><circle cx="18" cy="18" r="2.5"/>',
+  // ── 以下三枚只在容器形态出现（线稿风格与上面六个一致：同一 stroke-width、同一 24 视口）──
+  // 服务总览：仪表盘弧 + 指针
+  container: '<path d="M4 15a8 8 0 1 1 16 0"/><path d="M12 15l4-4"/><circle cx="12" cy="15" r="1.4"/><path d="M4 19h16"/>',
+  // 用量中心：柱状图 + 上升折线
+  insights: '<path d="M4 20V10M9.5 20V5M15 20v-7M20.5 20V8"/><path d="M3 20h18"/>',
+  // 外置插件：拼图块
+  plugins: '<path d="M10 4a2 2 0 1 1 4 0v1.5h2.5A1.5 1.5 0 0 1 18 7v2.5h1.5a2 2 0 1 1 0 4H18V16a1.5 1.5 0 0 1-1.5 1.5H14V19a2 2 0 1 1-4 0v-1.5H7.5A1.5 1.5 0 0 1 6 16v-2.5H4.5a2 2 0 1 1 0-4H6V7a1.5 1.5 0 0 1 1.5-1.5H10V4z"/>',
 };
 
 // ===== 下卡片：模块总览概况（标题 / 提示全部接真实统计） =====
@@ -503,6 +539,10 @@ const OVERVIEW = computed<Record<ModuleKey, { title: string; hint: string }>>(()
         : "未启动"
       : "本地网关",
   },
+  // ── 容器专属三板块的概况：数据源是管理面 REST（/api/status 与 /api/plugins），不发本机探测 ──
+  container: { title: "服务概况", hint: "就绪状态与实时流量" },
+  insights: { title: "用量概况", hint: "按 Key / 模型 / 渠道" },
+  plugins: { title: "插件概况", hint: "provider 型执行接管" },
 }));
 
 // 用量统计 · 设备用量（真实数据：usage store 的设备列表，原「用量记录同步」侧栏同款）
@@ -641,6 +681,20 @@ const TOOLS = computed<{ name: string; meta: string; label: string; ok: boolean 
           </div>
 
         </template>
+
+        <!-- 本形态没有的板块（容器里的「用量统计 / 技能仓库」）：置灰 + hover 给原因，而不是凭空消失。
+             为什么值得单独一栏：左栏突然少两块，用户的判断是"装坏了"；把原因写出来，他才知道
+             这是形态边界、并且知道服务侧的数在「用量中心」。桌面 offPlatformModules 恒空 ⇒ 整段不渲染。 -->
+        <div v-for="off in app.offPlatformModules" :key="off.key" class="module-card mc-offline" aria-disabled="true">
+          <el-tooltip placement="top" :show-after="80" popper-class="glass-popper" :content="off.reason">
+            <div class="mc-top">
+              <div class="mc-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" v-html="MODULE_ICONS[off.key]"></svg>
+              </div>
+              <div class="mc-name">{{ off.name }}<span class="mc-off-tag">仅桌面版</span></div>
+            </div>
+          </el-tooltip>
+        </div>
 
         <!-- 外置插件入口：统一排在所有内置大板块之后（往下排），新装插件只往下加，不插进大板块中间 -->
         <div
@@ -1021,6 +1075,30 @@ const TOOLS = computed<{ name: string; meta: string; label: string; ok: boolean 
   border-color: var(--line-strong);
 }
 .plugin-card:hover { border-color: var(--accent); }
+/* 本形态没有的板块（容器里的「用量统计 / 技能仓库」）：静态不可点、比禁用卡更轻一档。
+   和 .module-card.disabled 的区别要说清：disabled 是"用户自己关了"（可点开设置去开），
+   mc-offline 是"这个形态压根没有"（点 nowhere，只有 hover 原因），所以不给 cursor:pointer。 */
+.module-card.mc-offline {
+  opacity: 0.4;
+  cursor: default;
+  filter: grayscale(0.8);
+  border-style: dotted;
+  border-color: var(--line-strong);
+  padding: 7px 10px;
+}
+.module-card.mc-offline:hover { background: rgba(255, 255, 255, 0.025); transform: none; }
+.module-card.mc-offline::after { display: none; }
+.mc-off-tag {
+  margin-left: 6px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.5;
+  color: var(--text-3);
+  border: 1px solid var(--line-strong);
+  vertical-align: 1px;
+}
 .plugin-card .mc-name {
   overflow: hidden;
   text-overflow: ellipsis;

@@ -48,7 +48,7 @@ ls -ld /volume1/docker/agenthub/data
    - `AGENTHUB_SECRET_KEY=<你自己定的长随机串>`（丢了它，容器内已存的凭据解不开）
    - `AGENTHUB_ADMIN_TOKEN=<你的控制台密码>`
      **不设它也能启动**，但管理面会被强制降回容器回环 → 你在浏览器里打不开控制台
-     （这是刻意的安全默认，不是配坏了；详见 `upgrade.md` 最后一节）。
+     （这是刻意的安全默认，不是配坏了；四态语义见 `remote-access.md` 开头的绑定表）。
    再把数据目录指到你刚建的路径：`AGENTHUB_DATA_DIR_HOST=/volume1/docker/agenthub/data`
 3. **建项目**：Container Manager → **项目** → **新增**
    - 项目名称：`agenthub`
@@ -66,8 +66,10 @@ ls -ld /volume1/docker/agenthub/data
 
 ## B：手动建容器（不推荐，仅作应急）
 
-Container Manager → **容器** → **新增** → 搜索/选择 `huidadada1/agenthub-gateway`（
-需在「注册表」里先添加 `ghcr.io` 并登录可不登录，公共镜像匿名可拉）→ 向导：
+Container Manager → **容器** → **新增** → 搜索/选择 `muhuix/agenthub-gateway`（
+完整路径是 `ghcr.io/muhuix/agenthub-gateway`，**GHCR 的命名空间一律小写**：仓库主是 `MUHUIX`，
+但镜像名在 `docker.yml` 里显式 `tr '[:upper:]' '[:lower:]'` 过一遍，搜大写搜不到东西。
+公共镜像匿名可拉，「注册表」里加 `ghcr.io` 时不必填账号）→ 向导：
 
 - **高级设置 → 卷**：`/volume1/docker/agenthub/data` → 挂载路径 `/data`（可读写）
 - **高级设置 → 端口**：本地 `19527` → 容器 `19527`；本地 `19528` → 容器 `19528`
@@ -83,7 +85,14 @@ Container Manager → **容器** → **新增** → 搜索/选择 `huidadada1/ag
 ## 升级到新版本
 
 - A 模式：Container Manager → 项目 → `agenthub` → **停止**，再 **启动** 时勾选
-  「重新拉取镜像」；或 SSH 里 `docker compose -f deploy/compose.yml pull && up -d`。
+  「重新拉取镜像」；或 SSH 里两条分开写全（`up -d` 前面也必须带 `docker compose -f <文件>`，
+  只写 `&& up -d` 会被当成系统自带的旧 `up` 而报"未知命令"）：
+
+  ```bash
+  cd /volume1/docker/agenthub/deploy
+  docker compose pull
+  docker compose up -d
+  ```
 - 升级前的备份清单见 [`backup-restore.md`](backup-restore.md)（`/api/backup` 只含数据库，
   配置与插件授权要另外抄）。
 - 详细版本策略与回退说明在 [`upgrade.md`](upgrade.md)。

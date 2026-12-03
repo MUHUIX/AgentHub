@@ -2,15 +2,15 @@
 
 面向已经跑着容器、要换版本或改端口的使用者。
 
-> ⚠️ **先确认你处在哪一档**：本文的 `pull` 类命令前提是 **GHCR 上有一个你能填出来的真实标签**。
-> 截至 2026-11-12 取证：镜像**已经产出**，但只有 main 手工触发产生的 `dev-<sha>`，
-> **没有 `latest`、也没有 `2.x.y`**（这两个标签只在 `--ref v<tag>` 的运行里打，那样一次成功的运行
-> 尚未发生 —— 第一次尝试失败了，原因待查 Actions 日志）。`compose.yml` 因此把
-> `AGENTHUB_IMAGE_TAG` 设为**必填无默认**，缺了会立刻报错，不会静默去拉一个不存在的 `latest`。
-> 查现在能填什么：
+> `pull` 类命令的前提是 **GHCR 上有对应的标签**。现状（2026-12-03 更新）：
+> `:latest` / `:2.x.y` 这类正式标签**在打**（自 `v2.4.0` 那次 tag 触发的构建成功起），
+> `compose.yml` 也已把 `AGENTHUB_IMAGE_TAG` 恢复成**默认 `latest`**。
+> ⚠️ 但**发版不会自动出镜像** —— `docker.yml` 要人手跑一次
+> `gh workflow run "Docker image" --ref v<版本>`，所以 latest 有可能落后于桌面版若干天。
+> 查 latest 现在指到哪个版本：
 > `curl -s https://api.github.com/repos/MUHUIX/AgentHub/actions/workflows/docker.yml/runs?per_page=5`
-> → 取最近一条 `conclusion=success`，`head_branch` 是 `v*` 就能填 `latest`/版本号，是 `main` 就填 `dev-<head_sha 前 7 位>`。
-> 分档说明与"怎么让 latest 真的存在"见 [`README.md`](README.md) 开头。
+> → 取最近一条 `conclusion=success` 且 `head_branch` 是 `v*` 的运行。
+> 分档说明与"怎么让 latest 前进到新版本"见 [`README.md`](README.md) 开头。
 
 
 ## 日常升级：两条命令（前提是镜像已发布）
@@ -23,9 +23,10 @@ docker compose -f deploy/compose.yml up -d
 `compose.yml` 的镜像是 `ghcr.io/muhuix/agenthub-gateway:${AGENTHUB_IMAGE_TAG:-latest}`。
 
 - 默认跟着 `latest` 走：**只有你显式 `pull` 才会换镜像**（容器不会自己更新）。
-- 想锁住版本：在 `deploy/.env` 写 `AGENTHUB_IMAGE_TAG=2.0.5`（不带 `v`），
-  此后 `pull` 只会在该版本滚动时变化。镜像同时打了 `latest` / `完整版本` / `主版本` 三种标签，
-  所以也可以只锁大版本（如 `2`）拿补丁更新。
+- 想锁住版本：在 `deploy/.env` 写 `AGENTHUB_IMAGE_TAG=2.8.0`（不带 `v`，且必须是**已发布并且镜像已出**
+  的版本 —— 用上面那条 curl 自查一遍，锁一个不存在的标签同样会 manifest unknown）。
+  此后 `pull` 只会在该版本滚动时变化。镜像同时打了 `latest` / `完整版本` / `主.次` / `主版本` 四种标签，
+  所以也可以只锁大版本（如 `2`）拿补丁与小版本更新。
 - 主程序升级走镜像、**插件升级走 feed**，两者互不阻塞；已装插件在数据卷里
   （`/data/plugins`、`/data/plugin-data`），换镜像不会丢。
 

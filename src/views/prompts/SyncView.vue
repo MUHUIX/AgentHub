@@ -19,8 +19,12 @@ import { usePromptsStore } from "../../stores/prompts";
 import { pipc, type PromptConflict, type PromptConflictDiff } from "./promptTypes";
 import { formatDateTime } from "../../composables/useFormat";
 import QMark from "../../components/QMark.vue";
+import { realtimeOf } from "../../api/caps";
 
 const store = usePromptsStore();
+/** 提示词事件流在当前形态是否接得通（容器 false → 同步进度不会自己走，界面要标出来）。
+ *  桌面 caps 为 null，realtimeOf 恒 true ⇒ 该标注永不出现，桌面零变化。 */
+const promptsLive = realtimeOf("prompts");
 
 /** 阶段顺序固定，进度条按它点亮（顺序来自契约 §4.3 的 stage 枚举） */
 const STAGES: { key: string; label: string }[] = [
@@ -240,7 +244,14 @@ watch(() => st.value?.running, async (now, before) => {
     <template v-else>
       <!-- 阶段进度 -->
       <div class="pr-card">
-        <div class="pr-card-title"><i class="ph ph-list-checks"></i>同步进度</div>
+        <div class="pr-card-title">
+          <i class="ph ph-list-checks"></i>同步进度
+          <!-- 容器形态这条广播链路接不通（prompts 的 emit 在模块内直写 BrowserWindow，
+               没有可注入的 broadcast 出口），后端 capabilities.realtime.prompts 已如实标 false。
+               进度条在容器里不会自己动 —— 不标出来就等于摆一个假实时控件。
+               桌面形态 realtimeOf 返回 true，这一行不渲染，界面与今天逐字相同。 -->
+          <span v-if="!promptsLive" class="pr-live-note" title="本实例的提示词事件流未接入，进度按轮询刷新，不会自己走">非实时（轮询）</span>
+        </div>
         <div class="pr-stages">
           <span
             v-for="(s, i) in STAGES"

@@ -24,6 +24,7 @@ import { coalesceAsync } from "../../utils/timing";
 // 格式化口径与号池管家同源：大数缩写 / 毫秒 / 时间都复用同一份实现，本地网关再抄一份必然走形。
 // （渠道余额的 fmtBalance / balanceUnit 原先给「渠道余量卡」用，卡片撤掉后本页不再需要）
 import { fmtInt, fmtK, fmtMs, fmtTime } from "../proxy/format";
+import { gate } from "../../composables/useCaps";
 
 const app = useAppStore();
 const lgw = useLocalgwStore();
@@ -57,6 +58,10 @@ const bindAddr = computed(() => {
 });
 /** 根地址（Anthropic 系客户端要填这个，它们自己拼 /v1/messages） */
 const rootUrl = computed(() => `http://${bindAddr.value}:${lgw.snapshot?.port || 9527}`);
+
+/** 服务启停在当前形态能不能做（桌面恒 hidden=false；容器读 capabilities 的 deny 声明）。
+ *  用一条命令代表整组：proxy_start / proxy_stop / proxy_restart 在 DENY 表里同进同退。 */
+const svcGate = gate("proxy_start");
 /** OpenAI 兼容地址（客户端填到 /v1 为止） */
 const base = computed(() => `${rootUrl.value}/v1`);
 
@@ -325,7 +330,14 @@ onUnmounted(() => {
             <span class="lgw-svc-dot" aria-hidden="true"></span>
             <span class="lgw-svc-text">{{ running ? "RUNNING" : "STOPPED" }}</span>
           </span>
-          <button class="btn" :class="running ? 'btn-stop' : 'btn-primary'" :disabled="busy" @click="toggleService">
+          <!-- 容器形态把"启动/停止服务"换成只读徽标：网关在容器里由编排管（docker restart /
+               compose），proxy_start|stop|restart 在 commands.cjs 里是 DENY —— 之前按钮照样亮着，
+               点下去才吃一个 403。"点了才报错"是这个方案要消灭的交互类别（§4.1）。
+               桌面形态 gate.hidden===false ⇒ 渲染的还是原来那颗按钮，一个像素都没变。 -->
+          <el-tooltip v-if="svcGate.hidden" :content="svcGate.reason" placement="top" :show-after="80">
+            <span class="lgw-svc-badge">由容器编排管理 · <code>docker restart</code></span>
+          </el-tooltip>
+          <button v-else class="btn" :class="running ? 'btn-stop' : 'btn-primary'" :disabled="busy" @click="toggleService">
             {{ busy ? "处理中…" : running ? "停止服务" : "启动服务" }}
           </button>
         </span>
@@ -477,6 +489,27 @@ onUnmounted(() => {
 <style scoped>
 /* 页头标题化已去除：地址条 / 端点 / 安全徽章与状态、开关固定一行，不换行
    （.toolbar / .copy-chip / .steps / .qmark 等旧版各页自带的原子类照搬自 ProxyHomeView 的 <style scoped>） */
+/* 容器形态的"启停不可控"只读徽标：替代那颗点了只会吃 403 的按钮。
+   网关在容器里由编排管（docker restart / compose up -d），界面能看不能拧。 */
+.lgw-svc-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 8px;
+  font-size: 11.5px;
+  color: var(--text-3, #8a94a8);
+  border: 1px dashed var(--line-strong, rgba(255, 255, 255, 0.16));
+  white-space: nowrap;
+}
+.lgw-svc-badge code {
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 11px;
+  margin-left: 4px;
+  padding: 0 3px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.06);
+}
 .toolbar {
   display: flex;
   align-items: center;

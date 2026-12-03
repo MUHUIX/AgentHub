@@ -33,11 +33,16 @@ import MemMorePanel from "../../components/memory/MemMorePanel.vue";
 import { agentLabel, projectLabel } from "../../components/memory/labels";
 import { coalesceAsync } from "../../utils/timing";
 import { sortAgentCards, isInjectedCalled } from "../../utils/agent-card-sort";
+import { realtimeOf } from "../../api/caps";
 
 const app = useAppStore();
 const mem = useMemoryStore();
 
 const active = computed(() => app.activeModule === "memory" && app.activePage === "dashboard");
+/** 「实时记忆流」在当前形态到底实不实时：容器里 memory 的广播出口直写 BrowserWindow、
+ *  没有可注入的 setRuntime 通道，事件会丢（后端 capabilities.realtime.memory 已如实标 false）。
+ *  不标出来，这一栏就是一条看起来在动、实际靠进页才刷的假实时流。桌面恒 true ⇒ 不渲染。 */
+const memoryLive = realtimeOf("memory");
 
 const trendRaw = ref<{ day: string; count: number }[]>([]);
 const trendRange = ref(30);
@@ -291,6 +296,7 @@ watch(active, (v) => {
       <div class="mem-card mem-card-fill">
         <div class="mem-card-title">
           实时记忆流
+          <span v-if="!memoryLive" class="mem-live-note" title="本实例未接入记忆事件广播，此栏按进页与手动刷新更新，不会自己滚动">非实时（轮询）</span>
           <span class="mem-hint">近 7 天</span>
         </div>
         <!-- 定高 5 条：高度由 CSS 的 --mem-stream-rows 决定（见 styles/memory.css），

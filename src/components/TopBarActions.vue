@@ -16,9 +16,15 @@
 import { onMounted, onUnmounted, ref } from "vue";
 import { useAppStore } from "../stores/app";
 import * as api from "../api/ipc";
+import { useFeatureHidden } from "../composables/useCaps";
+import { capsMeta } from "../api/caps";
 
 const app = useAppStore();
-const version = ref("");
+// 容器（浏览器）形态没有窗口概念：serviceControl=false → 三键整组不渲染。
+// 之前它们照旧渲染，点了什么也不发生（自绘的窗口按钮走的是 IPC，Web 里根本没有主进程）。
+// 桌面形态 feature() 返回 undefined，=== false 为假 ⇒ 照旧渲染，逐字不变。
+const noWindow = useFeatureHidden("serviceControl");
+const version = ref(capsMeta().version ? "v" + capsMeta().version : "");
 // 全屏态：决定中间那颗按钮画「全屏」还是「还原」
 const maximized = ref(false);
 let offEvent: (() => void) | undefined;
@@ -36,12 +42,17 @@ function toggleMaximize() {
 }
 
 onMounted(() => {
-  api
-    .getAppVersion()
-    .then((v) => {
-      version.value = "v" + v;
-    })
-    .catch(() => {});
+  // 容器形态版本号已在 capabilities 里给到（capsMeta），不必再问一次主进程；
+  // 桌面 caps 为 null → 走原来的 getAppVersion()
+  if (!version.value) {
+    api
+      .getAppVersion()
+      .then((v) => {
+        version.value = "v" + v;
+      })
+      .catch(() => {});
+  }
+  if (noWindow) return; // 浏览器里没有窗口可查
   api
     .windowIsMaximized()
     .then((r) => {
@@ -83,10 +94,11 @@ onUnmounted(() => offEvent?.());
       <span v-if="app.updateAvailable" class="dot-ping"></span>
     </span>
 
-    <span class="ta-sep"></span>
+    <span v-if="!noWindow" class="ta-sep"></span>
 
-    <!-- 窗口三键：细线图标（10×10 描边），比字体图标更贴 Windows 标题栏观感 -->
-    <div class="ta-win">
+    <!-- 窗口三键：细线图标（10×10 描边），比字体图标更贴 Windows 标题栏观感。
+         容器形态整组不渲染（没有窗口，也没有能接这些 IPC 的主进程）。 -->
+    <div v-if="!noWindow" class="ta-win">
       <button class="win-btn" title="最小化" @click="api.windowMinimize()">
         <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M1 5h8" /></svg>
       </button>
