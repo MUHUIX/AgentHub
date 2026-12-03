@@ -143,6 +143,14 @@ function toggleCursor(v: string | number | boolean | undefined) {
 // 因此不能再用 computed 过滤 localgw —— 一过滤它就不出现在顺序里，列表只剩五个板块
 const orderList = computed(() => app.orderedModules);
 
+/** 这一块在当前形态能不能排序。
+ *  容器里的 Web 专属板块（服务总览 / 用量中心 / 插件）**不在 moduleOrder 白名单内** ——
+ *  后端 FRAMEWORK_MODULE_KEYS 只认那六块，硬排会被整次写入拒绝；而它们的先后由 capabilities
+ *  固定（服务总览在首屏是产品决定）。所以这里如实告诉用户"这块位置固定"，
+ *  而不是让按钮看着能点、点下去 move() 因 indexOf()<0 直接 return —— 那是静默失效。
+ *  桌面形态六块全在 moduleOrder 里 ⇒ 恒 true ⇒ 与今天完全一致。 */
+const movable = (key: string) => app.config.moduleOrder.includes(key as never);
+const FIXED_TIP = "容器专属板块的位置由服务端能力清单固定（服务总览在首屏），不参与排序";
 /** 模块顺序上移 / 下移一位（顺序落盘由 store 负责）。
  *  下标口径：按 key 在 moduleOrder 里定位槽位再交换（顺序列表与 moduleOrder
  *  在 Web 托管形态下可能出现缺失补尾的不一致，按 key 翻译对两种形态都成立），
@@ -471,18 +479,24 @@ onMounted(() => {
           v-for="(mod, i) in orderList"
           :key="mod.key"
           class="row"
-          :class="{ dragging: dragIndex === i }"
-          draggable="true"
+          :class="{ dragging: dragIndex === i, 'row-locked': !movable(mod.key) }"
+          :draggable="movable(mod.key) ? 'true' : 'false'"
           @dragstart="onDragStart(i, $event)"
           @dragenter="onDragEnter(i)"
           @dragover="onDragOver(i, $event)"
           @dragend="onDragEnd"
         >
-          <i class="ph ph-dots-six-vertical grip"></i>
+          <i class="ph ph-dots-six-vertical grip" :class="{ 'grip-locked': !movable(mod.key) }"></i>
           <span class="num">{{ i + 1 }}</span>
           <div class="grow"><div class="name">{{ mod.name }}</div></div>
-          <button class="btn btn-ghost" :disabled="i === 0" @click="move(i, -1)">上移</button>
-          <button class="btn btn-ghost" :disabled="i === orderList.length - 1" @click="move(i, 1)">下移</button>
+          <!-- 不能排序时按钮是"禁用 + 说明原因"，而不是能点但什么都不发生 -->
+          <el-tooltip v-if="!movable(mod.key)" :content="FIXED_TIP" placement="top">
+            <span class="locked-tag">位置固定</span>
+          </el-tooltip>
+          <template v-else>
+            <button class="btn btn-ghost" :disabled="i === 0" @click="move(i, -1)">上移</button>
+            <button class="btn btn-ghost" :disabled="i === orderList.length - 1" @click="move(i, 1)">下移</button>
+          </template>
           <el-tooltip
             :content="toggleHint(mod)"
             placement="top"
@@ -708,4 +722,21 @@ onMounted(() => {
   opacity: 0.5;
   pointer-events: none;
 }
-</style>
+
+/* 容器专属板块的行：不可拖、并给出可见标记（而不是"能点但什么都不发生"）。
+   桌面形态没有这种行 —— movable() 恒真 ⇒ 这两条规则一行都不生效。 */
+.row-locked .grip {
+  cursor: not-allowed;
+}
+.grip-locked {
+  opacity: 0.35;
+}
+.locked-tag {
+  font-size: 11px;
+  color: var(--text-3, #8a94a8);
+  border: 1px dashed var(--line-strong, rgba(255, 255, 255, 0.16));
+  border-radius: 7px;
+  padding: 2px 8px;
+  cursor: help;
+  white-space: nowrap;
+}</style>

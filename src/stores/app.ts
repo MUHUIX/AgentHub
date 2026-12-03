@@ -226,17 +226,23 @@ export const useAppStore = defineStore("app", {
     orderedModules(s): (ModuleDef & { enabled: boolean })[] {
       const byKey = new Map(MODULES.map((m) => [m.key, m]));
       const web = isWebTransport();
-      // 容器（探到 capabilities）：板块的**存在与先后**一律以服务端下发清单为准。
-      // 为什么不在前端排：新板块「服务总览」要排第一，而桌面那条用户自定义 moduleOrder
-      // 里压根没有它（它不属于桌面语义）。让后端一处说了算，前端不再存第二份板块顺序。
+      // 容器（探到 capabilities）：板块的**存在**以服务端下发清单为准；但**用户顺序仍然有效** ——
+      // 早先这里直接用 serverModules() 的原始顺序，等于让设置里的拖动/上移下移在容器里静默失效
+      // （那六块的 key 在 moduleOrder 里换好了位置，渲染时却被服务端顺序覆盖掉，界面还显示"已保存"）。
+      // 规则：桌面板块按用户顺序（缺失补尾，与后端 normalizeModuleOrder 对称）；
+      // Web 专属板块不参与排序（它不在 moduleOrder 的白名单里，硬排会写出被后端拒绝的配置），
+      // 固定按 capabilities 的先后排在最前 —— 服务总览在第一屏是刻意的产品决定，不是排序结果。
       //
       // 桌面（caps===null）：保持原来的"先按用户顺序取，再把 MODULES 里没被覆盖的 key
       // 按内置顺序补到末尾"——只按 moduleOrder 映射取是不够的：一旦它缺某个 key（老配置没写过
       // 新板块、后端 normalizeModuleOrder 归一化、将来新增板块），该板块就从左栏凭空消失且
       // 没有任何提示，这与 electron/backend/config.cjs 的 normalizeModuleOrder() 保持对称。
+      const svr = (serverModules() || []) as ModuleKey[];
+      const webOnlyKeys = new Set(MODULES.filter((m) => m.webOnly).map((m) => m.key));
+      const deskOrder = [...s.config.moduleOrder, ...MODULES.map((m) => m.key).filter((k) => !webOnlyKeys.has(k) && !s.config.moduleOrder.includes(k))];
       const order: ModuleKey[] = web
-        ? (serverModules() || []) as ModuleKey[]
-        : [...s.config.moduleOrder, ...MODULES.map((m) => m.key).filter((k) => !s.config.moduleOrder.includes(k))];
+        ? [...svr.filter((k) => webOnlyKeys.has(k)), ...deskOrder.filter((k) => svr.includes(k) && !webOnlyKeys.has(k))]
+        : deskOrder;
       return order
         .map((k) => byKey.get(k))
         .filter((m): m is ModuleDef => !!m)
@@ -311,6 +317,22 @@ export const useAppStore = defineStore("app", {
     /** 板块开关切换（issue #91）：走主进程唯一写入口，成功后同步内存态供 UI 即时置灰。
      *  必须是 action 不能是 getter——Pinia getter 会被立即求值，函数值会被提前调用炸掉 */
     async toggleModule(key: string, enabled: boolean) {
+      // 容器形态走 framework 白名单（modules.<key>.enabled 是可写路径之一），
+      // 而不是 RPC module_toggle —— 后者在 DENY 表里，桌面语义是"唯一写入口"，但容器里
+      // 它会给出一句「板块启停由容器编排管理」的误导文案：事实上容器**允许**在界面关板块
+      // （白名单收了 proxy/memory/prompts/skills，只锁 self-disable 网关），两者不是一回事。
+      // 少了这个分支，界面开关会 403 或静默不变 —— 正是本轮要消灭的"显示成功却不生效"。
+      if (isWebTransport()) {
+        const mods = this.config.modules as Record<string, { enabled: boolean }>;
+        if (mods && mods[key]) mods[key].enabled = enabled;
+        const r = await this.save();
+        if (r && r.ok === false) {
+          // 回滚内存态：写盘被拒（比如模块不在白名单）时不能留下一个"看着已关"的开关
+          if (mods && mods[key]) mods[key].enabled = !enabled;
+          return r;
+        }
+        return { ok: true, message: "" };
+      }
       const r = await api.moduleToggle(key, enabled);
       if (r && r.ok) {
         const mods = this.config.modules as Record<string, { enabled: boolean }> | undefined;
