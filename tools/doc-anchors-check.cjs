@@ -132,7 +132,7 @@ const linesOf = (file) => {
  *  只收录"漂了会误导人"的少数关键点（和 NAMED 同一取舍），新增前先确认文档真的依赖它。 */
 const KEYWORD = {
   "gateway/src/index.cjs:226": "BODY_LIMIT",
-  "gateway/src/index.cjs:1128": "MAX_PLUGIN_ZIP_BYTES",
+  "gateway/src/index.cjs:1143": "MAX_PLUGIN_ZIP_BYTES",
 };
 
 /** 从一段文本里抠锚点：`a/b.cjs:12`、`a/b.cjs:12-30`、`a/b.vue:8`，

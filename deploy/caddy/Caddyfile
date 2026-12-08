@@ -33,7 +33,7 @@ bigkun.lol {
 		}
 	}
 
-	# 插件包上传是流式落盘、上限 200MB（gateway/src/index.cjs:1128）。
+	# 插件包上传是流式落盘、上限 200MB（gateway/src/index.cjs:1143）。
 	# Caddy 默认不限制请求体，这里显式写出来是为了：① 比 Caddy 更早给出人话错误；
 	# ② 提醒后来人"别在别的层再夹一个更小的上限"（Nginx 的 client_max_body_size 默认 1m 就是这种坑）。
 	request_body {

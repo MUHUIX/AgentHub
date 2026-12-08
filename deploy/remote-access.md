@@ -50,7 +50,7 @@ http://127.0.0.1:19528/
    用量页不刷新。Caddy 用 `flush_interval -1`；Nginx 用 `proxy_buffering off;` +
    `proxy_read_timeout 3600s;`。
 2. **请求体上限要对齐**。网关侧全局 JSON body 限 `4mb`（`gateway/src/index.cjs:226`），插件包上传**不走**
-   这条限制 —— 它是流式落盘、上限 200MB（`gateway/src/index.cjs:1128`，与 `electron/backend/plugin-host.cjs:35` 同口径，
+   这条限制 —— 它是流式落盘、上限 200MB（`gateway/src/index.cjs:1143`，与 `electron/backend/plugin-host.cjs:38` 同口径，
    边写边计数、超限立刻断，避免 512M/1G 的 cgroup 被一次上传挤爆）。
    但反代层通常自带 body 上限（Nginx 默认 `client_max_body_size 1m`），
    不放开的话上传会在反代处 413，而网关日志里一个字都不会留。
