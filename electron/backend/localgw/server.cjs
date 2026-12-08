@@ -22,6 +22,9 @@ const creditPicker = require("./credit-picker.cjs");
 const routeState = require("./route-state.cjs");
 const routeAssist = require("./route-assist.cjs");
 const retryPolicy = require("./retry-policy.cjs");
+// 模型名写错时给相近提示（判据与理由见 model-hint.cjs）
+const { modelHintText: modelHint } = require("./model-hint.cjs");
+const { concurrencyBlockedMessage } = require("./concurrency-hint.cjs");
 const pool = require("../proxy/pool.cjs");
 const services = require("./services.cjs");
 const { waitForDrain } = require("./output-drain.cjs");
@@ -111,7 +114,12 @@ function acquireKeySlot(key) {
   const noop = { ok: true, limit: 0, release() {} };
   if (!key || !key.id) return noop;
   const raw = Number(key.concurrency);
-  const limit = Number.isFinite(raw) && raw > 0 ? Math.max(1, Math.floor(raw)) : 8;
+  // 0 是显式语义「不限制本密钥并发」，不是脏值：此前这里用 `raw > 0` 判合法，
+  // 于是填 0 会回落到默认 8 —— 用户想解除限流反而拿到一个更低的隐性上限，
+  // 且界面上看不出差别（同仓 retrySameAccountCount 已用 `raw == null` 正确处理 0，口径应一致）。
+  // 脏值（负数 / 非数字）仍回落默认，不视为不限。
+  if (raw === 0) return noop;
+  const limit = Number.isFinite(raw) && raw > 0 ? Math.max(1, Math.floor(raw)) : KEY_CONCURRENCY_DEFAULT;
   const cur = keyInFlight.get(key.id) || 0;
   if (cur >= limit) return { ok: false, limit, release() {} };
   keyInFlight.set(key.id, cur + 1);
@@ -328,6 +336,61 @@ function explicitChannelFor(model) {
   try { return String(models.channelLockOf(model) || ""); } catch { return ""; }
 }
 
+/** 非对话端点的统一准入：速率闸（+ 可选的每密钥并发闸）。
+ *
+ * 为什么必须有：这三个端点原先**完全不走限流**——`checkRateLimit` 此前只在对话主链路里被调用一次。
+ * 于是持一把合法密钥就能用 `count_tokens`（POST + 最大数 MB 请求体 + JSON.parse + token 估算，
+ * 是纯 CPU 活）绕开设置页里那个"每分钟请求数"，也绕开每密钥并发上限把主进程打满
+ * （网关与 UI 同进程，没有第二个进程挡着）。目录类 GET 端点虽不打上游，同样需要速率闸，
+ * 否则枚举与探测流量不受任何约束。
+ *
+ * 顺序要求：必须在读请求体**之前**调用。先收完整个 body 再判断，带宽与内存已经被消耗掉了，
+ * 攻击成本仍落在网关身上，限流就失去一半意义。
+ *
+ * @param {object} opts
+ * @param {boolean} [opts.needSlot] 是否额外占用每密钥并发槽（POST 计算类要占，GET 目录类不占）
+ * @returns {boolean} true = 放行；false = 已就地回复拒绝，调用方必须直接 return
+ */
+function admitLightEndpoint(res, ctx, opts = {}) {
+  const rl = checkRateLimit(ctx.key);
+  if (!rl.ok) { noteLightReject(ctx, "rate"); sendJson(res, rl.status, { error: { message: rl.message } }); return false; }
+  if (!opts.needSlot) return true;
+  const slot = acquireKeySlot(ctx.key);
+  if (!slot.ok) { noteLightReject(ctx, "concurrency"); sendJson(res, 429, { error: { message: `超过该密钥的并发上限（${slot.limit}）` } }); return false; }
+  // 槽位必须在响应结束时归还；release 幂等，重复调用不会把计数减穿
+  res.once("finish", () => { try { slot.release(); } catch { /* 已释放 */ } });
+  res.once("close", () => { try { slot.release(); } catch { /* 已释放 */ } });
+  return true;
+}
+
+/** 轻端点被拒的计数与限次告警。
+ *  为什么不写进请求流水表：那张表的语义是"一次模型调用"（按渠道、模型、token 组织），
+ *  把 token 估算与目录查询混进去会让统计与筛选全部失真。被拒时刻才是最有信息量的
+ *  观测点，所以计数留在这里并在首/每 50 次各提示一次——既不静默，也不在持续滥用时刷屏。 */
+const lightRejects = new Map();
+function noteLightReject(ctx, reason) {
+  const id = `${(ctx.key && ctx.key.id) || ctx.apiKeyPrefix || "anon"}|${reason}`;
+  const hit = lightRejects.get(id) || { n: 0, warned: false };
+  hit.n += 1;
+  lightRejects.set(id, hit);
+  if (!hit.warned || hit.n % 50 === 0) {
+    hit.warned = true;
+    try { console.warn(`[localgw] 非对话端点限流生效：密钥 ${id.split("|")[0]} 触发 ${reason}，累计拒绝 ${hit.n} 次`); } catch { /* 告警不影响响应 */ }
+  }
+}
+
+/** 密钥未显式设置并发时的默认上限，也是脏值（负数/非数字）的安全回落值。
+ *  注意与 `0` 的区别：0 是用户显式表达的「不限制」，脏值才是"没设对"。
+ *  取 0 时本密钥不受**每密钥**限制，但仍受全局 concurrencyGuard 与排队闸门约束
+ *  ——两级限流的意义就在于此：放开单键不等于放开整个网关。 */
+const KEY_CONCURRENCY_DEFAULT = 8;
+
+/** 暂时性阻塞原因：这些情况下"等一会儿或让一下就有号"，不该把整条渠道本轮排除。
+ *  与 proxy/account-plan.cjs 的 BLOCK_CODES 取值一一对应（那边改名这里必须同步）。
+ *  刻意不含 `mixed`（原因不一致，无法断定等一下就有）与 `status`/`no_credential`/
+ *  `no_balance`/`balance_expired`/`no_account_at_all`（这些都是"等了也没用"）。 */
+const TEMPORARY_BLOCK_CODES = new Set(["concurrency", "tried_this_round", "model_cooled"]);
+
 async function handleCompletion(req, res, ctx, protocol) {
   const t0 = Date.now();
   const c = lgwConfig.get();
@@ -383,7 +446,15 @@ async function handleCompletion(req, res, ctx, protocol) {
         sendJson(res, 503, { error: { message: `模型组「${model}」当前没有可用成员（渠道被关闭或执行来源未打开）`, code: "MODEL_GROUP_EMPTY" } });
         return;
       }
-      sendJson(res, allowed ? 403 : 404, { error: { message: allowed ? "模型没有已授权的渠道绑定" : "模型未配置或已关闭" } });
+      // 相近名提示只加在 404 分支：403 是受限密钥（scopes 不含 *），此时若按全目录给提示，
+      // 等于把这个 key 本不该知道"存在哪些模型"泄露出去。
+      let hintText = "";
+      if (!allowed) {
+        try {
+          hintText = modelHint(model, models.list(snapshot).map(m => ({ id: m.display })));
+        } catch { /* 提示是附加价值，取不到目录也照常返回原错误，绝不因它把 404 变成 500 */ }
+      }
+      sendJson(res, allowed ? 403 : 404, { error: { message: (allowed ? "模型没有已授权的渠道绑定" : "模型未配置或已关闭") + (hintText ? "。" + hintText : ""), code: "MODEL_NOT_CONFIGURED" } });
       return;
     }
     const bindings = [];
@@ -633,12 +704,22 @@ async function handleCompletion(req, res, ctx, protocol) {
             pinAccountId, pinForced, penaltySink }, Number.isFinite(until) ? Math.max(1, until - Date.now()) : 0, emit, combinedSignal);
       } catch (err) {
         if (!committed && (err.code === "STREAM_STALL" || err.code === "REFUSAL_BLOCKED")) {
+          // 断流与内容拒答必须分档，二者语义完全不同：
+          //   · 断流（STREAM_STALL）——可能与这个号此刻的链路状态有关，换号有意义，
+          //     且该留一次退避观察，故作用域记 upstream（沿用既有行为，本次不动）；
+          //   · 内容拒答（REFUSAL_BLOCKED）——是**本次提问**触发了安全策略，与"这个号
+          //     能不能用这个模型"没有因果关系。原先它复用 model_blocked，后果是三重误伤：
+          //     ①forwarder 给该账号×该模型记 5 分钟负缓存；②被判 hopeless 而放弃换号
+          //     （而恰恰是"换一家"最可能问出来）；③日志把它显示成模型级故障，误导排查。
+          // 作用域取 invocation：与账号无关的判定由 NON_ACCOUNT_SCOPES 单点负责，
+          // 这里不再另写一份豁免条件。
+          const refused = err.code === "REFUSAL_BLOCKED";
           forwardResult = {
             ok: false,
-            status: err.code === "STREAM_STALL" ? 504 : 502,
-            errCode: err.code === "STREAM_STALL" ? "timeout" : "model_blocked",
+            status: refused ? 502 : 504,
+            errCode: refused ? "content_refused" : "timeout",
             switchable: true,
-            failureScope: "upstream",
+            failureScope: refused ? "invocation" : "upstream",
             error: err.message,
             accountId: pinAccountId,
           };
@@ -651,7 +732,13 @@ async function handleCompletion(req, res, ctx, protocol) {
       requestState.attempts = attemptLedger.used;
       // committed 取两者之或：本地 sink 已写响应头，或转发层已向客户端吐出可消费内容。
       // 只看局部变量时，非流式 / 降级重发路径会把「已输出」记成 false，日志漏标。
-      attempts.push({ channel, model: binding.realModel, code: forwardResult.errCode || "ok", ms: forwardResult.ms || 0, committed: committed || forwardResult.committed === true,
+      attempts.push({ channel, model: binding.realModel,
+        // 派号失败时把"为什么没号"记进 code（而不是笼统的 no_account）：
+        // 这条审计链是"全部候选都因并发满被跳过"这一聚合结论的唯一数据来源，
+        // 缺了它上层就只能猜，而猜错的文案会直接把人引向无效的处置。
+        code: forwardResult.errCode === "no_account" && forwardResult.noAccountCode ? forwardResult.noAccountCode : (forwardResult.errCode || "ok"),
+        ...(forwardResult.errCode === "no_account" && forwardResult.error ? { note: forwardResult.error } : {}),
+        ms: forwardResult.ms || 0, committed: committed || forwardResult.committed === true,
         ...(forwardResult.accountId ? { accountId: forwardResult.accountId } : {}),
         ...(forwardResult.executionFacts?.length ? { executionFacts: forwardResult.executionFacts } : {}) });
       if (forwardResult.accountId) {
@@ -733,17 +820,28 @@ async function handleCompletion(req, res, ctx, protocol) {
       if (groupMode) {
         // 组内成员级故障转移：模型不存在 / 账号都不可用时只判死这个成员，
         // 同渠道的其它成员（另一个模型）仍然保留在候选里。
-        const hopeless = !forwardResult.accountId || ["not_found", "model_blocked", "model_config"].includes(forwardResult.errCode);
+        // hopeless 的判定同样要排除暂时性无号：都忙不代表这个组内成员不行，
+        // 判死会让它在后续候选轮次里直接消失，与单渠道分支犯的是同一个错。
+        const hopeless = (!forwardResult.accountId && !TEMPORARY_BLOCK_CODES.has(forwardResult.noAccountCode)) || ["not_found", "model_blocked", "model_config"].includes(forwardResult.errCode);
         if (!accountsLeft || hopeless) blockedMembers.add(routing.groupMemberKey(binding));
-        if (!accountsLeft && forwardResult.failureScope !== "egress" && ["server", "timeout"].includes(forwardResult.errCode)) routing.markFailed(channel);
+        if (!accountsLeft && !retryPolicy.isNonAccountScope(forwardResult.failureScope) && ["server", "timeout"].includes(forwardResult.errCode)) routing.markFailed(channel);
       } else {
         if (forwardResult.accountId && !accountsLeft) {
           excluded.add(channel);
-          if (forwardResult.failureScope !== "egress" && ["server", "timeout"].includes(forwardResult.errCode)) routing.markFailed(channel);
+          if (!retryPolicy.isNonAccountScope(forwardResult.failureScope) && ["server", "timeout"].includes(forwardResult.errCode)) routing.markFailed(channel);
         }
-        if (!forwardResult.accountId) {
+        // 无号时先看原因：暂时性阻塞（都忙 / 本轮已试 / 模型冷却）不该把整条渠道本轮排除，
+        // 否则越繁忙的健康渠道越先被摘掉，流量被挤给冷闲渠道——这是一种反向负载分配。
+        if (!forwardResult.accountId && !TEMPORARY_BLOCK_CODES.has(forwardResult.noAccountCode)) {
           excluded.add(channel);
         }
+      }
+      // 一次上游都没发出、且试过的候选全部因并发满被跳过 → 给出聚合结论。
+      // 判据要求"原因唯一"，混着别的原因时宁可不说法（见 concurrency-hint.cjs）。
+      if (!forwardResult?.ok && !forwardResult?.accountId && attempts.length) {
+        // 上游尝试次数取台账实际用量：只有"一个上游请求都没发出去"时才有资格说"都没开始"。
+        const agg = concurrencyBlockedMessage(attempts, attemptLedger?.used || 0);
+        if (agg) forwardResult = { ...forwardResult, error: agg, errCode: "concurrency", status: 503 };
       }
       if (c.routing.failover === false) break;
     }
@@ -942,6 +1040,8 @@ async function dispatch(req, res) {
   }
   if (path === "/v1/responses" && method === "POST") return handleCompletion(req, res, ctx, "responses");
   if (path === "/v1/messages/count_tokens" && method === "POST") {
+    // 先过闸再读体：本端点是纯 CPU 活（解析 + token 估算），不限流等于给绕过速率配置留了后门
+    if (!admitLightEndpoint(res, ctx, { needSlot: true })) return;
     try {
       const raw = await readBody(req, lgwConfig.get().bodyLimitMb);
       sendJson(res, 200, anthropicIn.countTokens(JSON.parse(raw.toString("utf8"))));
@@ -949,12 +1049,14 @@ async function dispatch(req, res) {
     return;
   }
   if (path === "/v1/models" && method === "GET") {
+    if (!admitLightEndpoint(res, ctx)) return;
     return handleModels(req, res, ctx);
   }
   if (path === "/v1/messages" && method === "POST") {
     return handleMessages(req, res, ctx);
   }
   if (path === "/v1/anthropic/models" && method === "GET") {
+    if (!admitLightEndpoint(res, ctx)) return;
     return handleAnthropicModels(req, res, ctx);
   }
   // 方法不匹配 vs 路径不存在分开报：前者 405 更贴近 HTTP 语义，也方便调用方排查
@@ -1090,4 +1192,7 @@ function status() {
   };
 }
 
-module.exports = { start, stop, status, state, isPortFree };
+// 限流与并发准入对外可见：这三个端点的准入顺序是安全判据（必须先过闸再读体），
+// 只有能被直接断言，才不至于在某次重构里静默退化回"不限流的免检通道"。
+module.exports = { start, stop, status, state, isPortFree,
+  admitLightEndpoint, noteLightReject, checkRateLimit, acquireKeySlot, lightRejects };

@@ -18,6 +18,7 @@
 //   B3 请求结束后计数必须归零（在途起算移入 try 后无泄漏；旧写法起算点在 try 外 109 行处）
 //   B4 计数归零后同渠道立即可用（行为级证明 per-channel 计数有借有还）
 "use strict";
+require("./lib/offline-legacy-guard.cjs");
 const os = require("node:os");
 const path = require("node:path");
 const fs = require("node:fs");

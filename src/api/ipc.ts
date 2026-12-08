@@ -531,18 +531,18 @@ export const memoryList = (opts: {
   page?: number; pageSize?: number; includeSuperseded?: boolean; starred?: boolean; pinned?: boolean;
   after?: number; before?: number;
 }) => call<{ rows: MemoryRow[]; total: number; page: number; pageSize: number }>("memory_list", opts as Record<string, unknown>);
-export const memoryGet = (id: string) =>
-  call<{ memory: MemoryDetail; related: { id: string; title: string; summary: string }[]; timeline: MemoryTimelineNode[] }>("memory_get", { id });
+export const memoryGet = (id: string, path?: string) =>
+  call<{ memory: MemoryDetail; related: { id: string; title: string; summary: string }[]; timeline: MemoryTimelineNode[] }>("memory_get", { id, path });
 export const memoryWrite = (input: {
   title?: string; body: string; type?: string; layer?: string; project?: string; agent?: string;
   tags?: string[]; importance?: number; supersedes?: string[]; cwd?: string; session?: string;
 }) => call<{ ok: boolean; id: string; path: string; anchor?: string | null; project?: string | null; noop?: boolean; superseded?: string[] }>("memory_write", input as unknown as Record<string, unknown>);
 export const memoryUpdate = (id: string, patch: {
   title?: string; body?: string; tags?: string[]; importance?: number; summary?: string; pinned?: boolean; starred?: boolean;
-}) => call<{ ok: boolean; id: string }>("memory_update", { id, ...patch });
-export const memoryDelete = (id: string, purge = false) => call<{ ok: boolean; id: string }>("memory_delete", { id, purge });
-export const memoryPin = (id: string, value: boolean) => call<{ ok: boolean }>("memory_pin", { id, value });
-export const memoryStar = (id: string, value: boolean) => call<{ ok: boolean }>("memory_star", { id, value });
+}, path?: string) => call<{ ok: boolean; id: string }>("memory_update", { id, path, ...patch });
+export const memoryDelete = (id: string, purge = false, path?: string) => call<{ ok: boolean; id: string }>("memory_delete", { id, purge, path });
+export const memoryPin = (id: string, value: boolean, path?: string) => call<{ ok: boolean }>("memory_pin", { id, value, path });
+export const memoryStar = (id: string, value: boolean, path?: string) => call<{ ok: boolean }>("memory_star", { id, value, path });
 export const memoryRecent = (opts?: { project?: string; agent?: string; days?: number; limit?: number }) =>
   call<{ rows: MemoryRow[] }>("memory_recent", opts as Record<string, unknown>);
 export const memoryHeatmap = (days = 365) => call<{ days: { day: string; count: number }[] }>("memory_heatmap", { days });
@@ -724,6 +724,32 @@ export const memoryProfileGet = () =>
 export const memoryProfileGenerate = (dim?: "persona" | "preferences" | "tech" | "habits") =>
   call<{ processed: number; updated: number; tokens: number; detail: string; report?: string }>("memory_profile_generate", dim ? { dim } : {}, 0);
 export const memoryProfileSave = (name: string, text: string) => call<{ ok: boolean }>("memory_profile_save", { name, text });
+
+// ===== 记忆中枢：存量治理（体检 / 计划 / 手动执行 / 回滚） =====
+export type MemoryGovernanceStage = {
+  id: string; title: string; count: number; default: boolean; note: string;
+};
+export type MemoryGovernanceScan = {
+  generatedAt: string; ratio: number;
+  layers: { l1: number; l2: number; meta?: number; total: number };
+  active: { l1: number; l2: number; total: number };
+  pending: { l1: number; l2: number; total: number };
+  noise: { count: number; sample: { id: string; title: string; path: string }[] };
+  exact: { groups: number; rows: number; sample: { title: string; count: number }[] };
+  near: { clusters: number; rows: number; threshold: number; sample: { title: string; count: number }[] };
+  cold: { count: number; sample: { id: string; title: string; size: number }[] };
+  cap: { maxPer: number; projectsOver: number; wouldArchive: number; samples: { project: string; total: number; eligible: number; archive: number }[] };
+  profile: { count: number };
+  glossary: { groups: number; rows: number };
+  evidence: { withEvidence: number; sets: number; maxReuse: number; suspicious: number };
+};
+export const memoryGovernanceStatus = () => call<Record<string, any>>("memory_governance_status");
+export const memoryGovernanceScan = () => call<MemoryGovernanceScan>("memory_governance_scan", {}, 0);
+export const memoryGovernancePlan = () => call<{ id: string; stages: MemoryGovernanceStage[]; defaultStages: string[]; expiresAt: number }>("memory_governance_plan", {}, 0);
+export const memoryGovernanceApply = (planId: string, stages: string[]) =>
+  call<{ ok: boolean; runId?: string; counts?: Record<string, number>; errors?: string[]; message?: string; fresh?: Record<string, any> }>("memory_governance_apply", { planId, stages }, 0);
+export const memoryGovernanceRollback = (runId: string) =>
+  call<{ ok: boolean; restored?: number; skipped?: string[]; message?: string }>("memory_governance_rollback", { runId }, 0);
 export const memoryReviewList = (kind: "supersede" | "classify" | "dedup" | "supersede-done") =>
   call<{ items: { id: string; kind: string; payload: Record<string, any>; created: number }[] }>("memory_review_list", { kind });
 export const memoryReviewResolve = (id: string, action: "confirm" | "dismiss" | "merge" | "assign" | "newProject" | "general", payload?: Record<string, unknown>) =>
@@ -818,6 +844,9 @@ export type PluginInfo = {
   authorized?: boolean;
   capabilities?: string[];
   requiredPermissions?: string[];
+  optionalPermissions?: string[];
+  /** 因清单逐条申报请求头而随自动授权一并发放的权限（授权面板据此说明系统替用户放了什么、为什么） */
+  impliedPermissions?: string[];
   channels?: string[];
   /** 签名清单已声明、自动授权快照还没覆盖的渠道（授权滞后）。
    *  自动更新会在版本相同时重下同版本包补齐；auto===false 的手选子集永远是空数组 */

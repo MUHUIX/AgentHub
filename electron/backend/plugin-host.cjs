@@ -26,10 +26,16 @@ const { StdioTransport } = require("./extensions/stdio-transport.cjs");
 const { loadTrustStore } = require("./extensions/trust.cjs");
 const { officialTrustStore, keyFingerprint } = require("./extensions/official-keys.cjs");
 const { ActivationTransaction, recoverActivation } = require("./extensions/activation.cjs");
+const pluginEnv = require("./plugin-env.cjs");
 
 const MANIFEST = "manifest.json";
 const ID_RE = /^[a-z][a-z0-9_-]{1,31}$/;
-const RESERVED_ENV = new Set([
+// 这 6 项由宿主统一设定，插件清单里**不得自行覆盖**（覆盖会改变子进程运行时语义，例如
+// NODE_OPTIONS 能往插件注入代码、PATH 能换掉可执行文件解析结果）。
+// 命名刻意写清作用范围：它只约束"插件自报的 env"，**不构成对继承源的裁剪**——
+// 后者由 plugin-env.cjs 的最小权限白名单负责。早先它叫 RESERVED_ENV，容易被读成
+// "保留变量已经管住了插件能看到什么"，而实际管的是插件能不能覆盖这 6 个键，两者无关。
+const PLUGIN_ENV_FORBIDDEN_OVERRIDES = new Set([
   "ELECTRON_RUN_AS_NODE", "NODE_OPTIONS", "PATH", "PATHEXT", "SYSTEMROOT", "COMSPEC",
 ]);
 const MAX_ZIP_BYTES = 200 * 1024 * 1024;
@@ -91,6 +97,26 @@ function declaredChannelsOf(m) {
   return new Set((m.contributes?.providers || []).flatMap(provider => Array.isArray(provider.channels) ? provider.channels : []));
 }
 
+/** 因清单里的精确申报而**隐含需要**的 optional 权限。
+ *
+ * 自动授权默认只给 required，不替用户扩展 optional（见下方 auto-grant 处注释）。
+ * 但有一条例外需要显式承认：插件在 `contributes.providers[].requestHeaders` 里
+ * **逐个列出了要读哪些请求头**（如 `x-session-id`、`x-autoclaw-agent-id`）。
+ * 该申报比 `request.headers.read` 这个粗粒度开关信息量更大、且随清单一起签名可审计——
+ * 若仍要求用户再单独勾一次开关，实际后果是"签名清单里明写了要的头永远投不到"，
+ * 且失败形态是静默返回空头（用户与运维都看不见）。这不是安全收紧，只是判据没接上。
+ *
+ * 只对本条精确申报生效：`storage.private` 等其它 optional 权限仍不自动授予。
+ * @returns {string[]} 需要并入自动授权的权限名（可能为空）
+ */
+function impliedPermissions(m) {
+  const out = [];
+  const providers = (m && m.contributes && m.contributes.providers) || [];
+  const wantsHeaders = providers.some(p => Array.isArray(p && p.requestHeaders) && p.requestHeaders.length > 0);
+  if (wantsHeaders && (m.permissions.optional || []).includes("request.headers.read")) out.push("request.headers.read");
+  return out;
+}
+
 function extensionAuthorized(m, st) {
   const a = st.authorization;
   if (!a || a.publisherId !== m.publisher || !Array.isArray(a.permissions) || !Array.isArray(a.channels)
@@ -101,6 +127,20 @@ function extensionAuthorized(m, st) {
   // 声明内的授权渠道即可，其余由 pruneAuthorization 在启动/安装时清掉。
   const declared = declaredChannelsOf(m);
   return a.channels.some(channel => declared.has(channel));
+}
+
+/** 把"因精确申报而隐含需要的权限"补进既有自动授权。
+ *  只动 auto:true 的授权对象，且只补 implied 集合内的项——用户手工勾选过的子集
+ *  代表他的显式选择，系统不得代为扩权。返回是否发生变更（由调用方决定是否落盘）。
+ *  这一路径的意义是让**已经装好的插件**也能受益：否则修复只对新装生效，
+ *  存量插件会继续以"清单申报了却收不到头"的形态静默失效。 */
+function mergeImpliedPermissions(m, st) {
+  const a = st.authorization;
+  if (!a || a.auto !== true || a.publisherId !== m.publisher) return false;
+  const missing = impliedPermissions(m).filter(p => !Array.isArray(a.permissions) || !a.permissions.includes(p));
+  if (!missing.length) return false;
+  st.authorization = { ...a, permissions: [...new Set([...(a.permissions || []), ...missing])] };
+  return true;
 }
 
 function pruneAuthorization(m, st) {
@@ -291,7 +331,7 @@ function validateManifest(m, dir) {
   const env = m.env && typeof m.env === "object" ? m.env : {};
   for (const [k, v] of Object.entries(env)) {
     if (!/^[A-Z_][A-Z0-9_]*$/.test(k)) return { ok: false, reason: `环境变量名不合法：${k}` };
-    if (RESERVED_ENV.has(k)) return { ok: false, reason: `环境变量被保留：${k}` };
+    if (PLUGIN_ENV_FORBIDDEN_OVERRIDES.has(k)) return { ok: false, reason: `该环境变量由宿主统一管控，插件不得覆盖：${k}` };
     if (typeof v !== "string") return { ok: false, reason: `环境变量值必须是字符串：${k}` };
   }
 
@@ -391,10 +431,16 @@ function list() {
       authorized: m.schema === 2 ? extensionAuthorized(m, st) : true,
       capabilities: m.schema === 2 ? m.capabilities : [],
       requiredPermissions: m.schema === 2 ? m.permissions.required : [],
+      // 可选权限与"因精确申报而隐含给出"的那部分一并下发：授权面板要能如实说明
+      // 系统替用户放了什么、为什么放，否则自动授权就成了不可解释的黑箱。
+      optionalPermissions: m.schema === 2 ? (m.permissions.optional || []) : [],
+      impliedPermissions: m.schema === 2 ? impliedPermissions(m) : [],
       channels: m.schema === 2 ? [...new Set(m.contributes.providers.flatMap(provider => provider.channels))] : [],
       // 授权滞后（签名清单已声明、自动授权快照没覆盖）：自动更新据此在「版本已最新」时
       // 重下同版本包补授权，前端据此显示「修复」。判据与含义见 pendingChannelsOf。
       pendingChannels: pendingChannelsOf(m, st),
+      // 插件内加载失败的渠道（空数组 = 全部正常）。渲染层据此显示"N 个渠道未就绪"并可展开原因。
+      loadFailures: m.schema === 2 ? loadFailuresOf(m.id) : [],
       publisherId: m.schema === 2 ? m.publisher : "",
     };
   });
@@ -435,6 +481,26 @@ function embedUrl(id) {
 }
 
 // ===== 运行 =====
+/** 插件启动期未能加载的渠道清单（插件把结果落在自己的数据目录里）。
+ *  为什么必须让宿主知道：插件侧已改成"单家故障只摘那一家"，若这些被摘掉的渠道无人可见，
+ *  就等于把原来"整个插件起不来"的明显故障，换成了"某几个渠道静默缺席"的隐蔽故障——
+ *  那是退步而不是修复。宿主拿到清单后在插件状态里显示，用户才可能知道该去修配置。
+ *  读不到文件 = 全部加载成功；文件坏 / 结构不合预期一律按"无清单"处理，
+ *  绝不因为一份诊断数据就把插件判成异常或阻断启动。 */
+function loadFailuresOf(id) {
+  try {
+    const file = path.join(dataDir(id), "provider-load-errors.json");
+    if (!fs.existsSync(file)) return [];
+    const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (!raw || !Array.isArray(raw.failures)) return [];
+    // 条数与长度都设上限：这是插件自己写的文件，不可信任其体积
+    return raw.failures.slice(0, 64).map(f => ({
+      id: String((f && f.id) || "").slice(0, 80),
+      reason: String((f && f.reason) || "").slice(0, 300),
+    })).filter(f => f.id);
+  } catch { return []; }
+}
+
 function buildEnv(m, id) {
   const st = pluginState(id);
   const vars = {
@@ -445,12 +511,32 @@ function buildEnv(m, id) {
     token: st.token,
     appVersion: ctx ? ctx.app.getVersion() : "",
   };
-  const out = Object.assign({}, process.env, { ELECTRON_RUN_AS_NODE: "1" });
-  const env = m.env || {};
-  for (const [k, tpl] of Object.entries(env)) {
-    out[k] = String(tpl).replace(/\$\{(\w+)\}/g, (all, key) => (key in vars ? vars[key] : all));
+  // 插件清单自己申报的 env：由宿主展开模板后**原样保留**——这些值是宿主为该插件生成的
+  // 专属凭据与路径，属于"该拿的"，不受继承白名单约束（判据见 plugin-env.cjs）。
+  const declared = {};
+  for (const [k, tpl] of Object.entries(m.env || {})) {
+    declared[k] = String(tpl).replace(/\$\{(\w+)\}/g, (all, key) => (key in vars ? vars[key] : all));
   }
-  return out;
+  // 诊断回退：AGENTHUB_PLUGIN_ENV_MODE=inherit 时恢复"全量继承"的旧行为，
+  // 仅用于现场定位"是不是漏列了某个必需键"；默认必须是收紧态。
+  const inheritAll = process.env.AGENTHUB_PLUGIN_ENV_MODE === "inherit";
+  const { env, stripped } = pluginEnv.buildPluginEnv(process.env, declared, { inheritAll });
+  if (stripped.length) reportStripped(id, stripped, inheritAll);
+  return env;
+}
+
+/** 被剥掉的键名按插件记一次日志（只记名、绝不记值）。
+ *  为什么必须记：白名单是"默认不给"，漏列一个必需键的表现是某渠道读不到本机路径，
+ *  现场极难归因；有这条清单，运维一眼能看出该往白名单里补什么。
+ *  只在首次或清单变化时输出，避免每次启动都刷屏。 */
+const strippedSeen = new Map(); // id -> 已报告过的键名集合指纹
+function reportStripped(id, stripped, inheritAll) {
+  const fingerprint = `${inheritAll ? "inherit" : "strict"}|${stripped.slice().sort().join(",")}`;
+  if (strippedSeen.get(id) === fingerprint) return;
+  strippedSeen.set(id, fingerprint);
+  try {
+    console.warn(`[plugin-host] 插件 ${id} 的环境变量按最小权限裁剪：${inheritAll ? "（诊断回退态，仅记录未生效）" : ""}已剥离 ${stripped.length} 个键 → ${stripped.join(", ")}`);
+  } catch { /* 诊断输出不影响启动 */ }
 }
 
 async function ping(url) {
@@ -550,6 +636,8 @@ async function start(id) {
 async function startExtension(item) {
   const m = item.manifest, st = pluginState(m.id);
   if (pruneAuthorization(m, st)) writeState();
+  // 启动即补隐含权限：否则清单里明写了要读的请求头，在下次重装之前都仍投不到（静默失效）
+  if (m.schema === 2 && mergeImpliedPermissions(m, st)) writeState();
   if (!extensionAuthorized(m, st)) return { ok: false, message: "插件所需号池渠道或权限尚未授权" };
   const previous = procs.get(m.id);
   if (previous?.transport?.ready) return { ok: true, already: true };
@@ -767,12 +855,16 @@ async function install(zipPath) {
     // 任意 schema2 安装（升级、重装、目录被手删但状态残留）：把清单新声明的渠道补进
     // 既有自动授权。无授权对象时它是 no-op，全新授权由下面的 auto-grant 整体覆盖。
     if (m.schema === 2 && mergeDeclaredChannels(m, st)) stChanged = true;
+    // 存量自动授权同样要补隐含权限（仅 auto:true，用户手选子集不动）
+    if (m.schema === 2 && mergeImpliedPermissions(m, st)) stChanged = true;
     if (stChanged) writeState();
     // 自动授权只给插件自己签名声明的 required 权限与全部声明渠道：
     // 不越出清单，也不替用户扩展 optional 权限（例如读取请求头）。
+    // 唯一例外是 impliedPermissions()——它只认清单里已逐个列明头名的精确申报，
+    // 那种情况下再要一次人工勾选只会造成静默失效，不带来任何安全收益。
     let autoGranted = false;
     if (!hadOld && m.schema === 2 && !extensionAuthorized(m, st)) {
-      st.authorization = { publisherId: m.publisher, permissions: [...new Set(m.permissions.required)], channels: [...declaredChannelsOf(m)], auto: true };
+      st.authorization = { publisherId: m.publisher, permissions: [...new Set([...m.permissions.required, ...impliedPermissions(m)])], channels: [...declaredChannelsOf(m)], auto: true };
       autoGranted = true;
     }
     st.enabled = wasEnabled && (m.schema !== 2 || extensionAuthorized(m, st));
@@ -989,6 +1081,9 @@ function init(o) {
 
 module.exports = {
   init, list, install,
+  // 权限判据（纯函数）对外可见，便于被稳定断言：申报与授予之间的对应关系一旦断裂，
+  // 表现是"清单里写了却收不到"，没有任何其它信号会提示，所以必须由断言守着。
+  impliedPermissions, mergeImpliedPermissions,
   suppressedAutoInstall: () => new Set(Object.keys(readState().suppressed || {})),
   uninstall: id => pluginOperation(id, () => uninstall(id)),
   toggle: (id, enabled) => pluginOperation(id, () => toggle(id, enabled)),

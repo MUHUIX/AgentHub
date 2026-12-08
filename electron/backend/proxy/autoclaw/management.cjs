@@ -185,6 +185,9 @@ function makeAutoClaw(channel, deps) {
             if (!token)
                 return { ok: false, authError: true, message: "该账号没有凭据" };
             const env = userapiEnv(c, token, account);
+            // 注入只读余额能力：签到前后各读一次做差值核对，避免只信签到响应的自述（见 checkin.cjs）。
+            // 核对失败不改变签到结论，读余额用的是同一份 env（同一 token 与签名头），不额外构造凭据。
+            if (typeof env.readBalance !== "function") env.readBalance = (e) => balanceMod.queryBalance(e);
             const r = await checkinMod.checkin(env);
             // 签到（含「今天已签到」的幂等结果）后触发一次「登录活跃」，让活动福利入账：
             // 这类活动没有领取接口，只有 user-info 能触发（见 checkin.cjs 的 triggerLoginActive）。

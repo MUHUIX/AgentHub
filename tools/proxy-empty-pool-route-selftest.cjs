@@ -19,6 +19,7 @@
 // 说明：A9/A10 是写完自检时补的——A2/A4 用的是「号池全空」的便宜渠道，覆盖不到「号还在但已知余额为 0 /
 //      余额已到期」这两条判据；A6/A7 的轨迹口径判定则漏了 fatal 不写轨迹那条路径。
 "use strict";
+require("./lib/offline-legacy-guard.cjs");
 const os = require("node:os");
 const path = require("node:path");
 const fs = require("node:fs");

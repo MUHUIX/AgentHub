@@ -769,18 +769,10 @@ class MemorySync {
       try { await flushApply(); } catch { /* 收尾失败不掩盖原始异常 */ }
       if (applySession) { try { applySession.close(); } catch { /* 已退出 */ } applySession = null; }
     }
-    // 冲突队列上限 200：超出部分不能静默丢弃（第 201+ 条会永久消失、用户永远看不到），
-    // 保留最近 200 条 + 溢出计数，前端展示「另有 N 条未显示」
-    const MAX_CONFLICTS = 200;
-    if (conflictList.length > MAX_CONFLICTS) {
-      const overflow = conflictList.length - MAX_CONFLICTS;
-      this._log("merge", `冲突达 ${conflictList.length} 条，仅保留最近 ${MAX_CONFLICTS} 条（另有 ${overflow} 条未入队）`);
-      this.state.conflicts = conflictList.slice(-MAX_CONFLICTS);
-      this.state.conflictOverflow = overflow;
-    } else {
-      this.state.conflicts = conflictList;
-      this.state.conflictOverflow = 0;
-    }
+    // 冲突队列不再按 200 条截断：旧版把第 201 条起静默丢掉，用户永远看不到、
+    // 也无法裁决，等于把可恢复的冲突变成永久分叉。全部入队，前端按需分页。
+    this.state.conflicts = conflictList;
+    this.state.conflictOverflow = 0;
     this._saveConflicts();
     if (conflicts) this.emit({ type: "conflict", count: conflicts });
     if (failedDetail.length) this.emit({ type: "sync", stage: this.state.stage || "merge", detail: `本轮有 ${failedDetail.length} 个文件落地/索引更新失败（${failedDetail.slice(0, 3).map((f) => f.rel).join("、")}${failedDetail.length > 3 ? " 等" : ""}），将随下次同步重试`, running: false, percent: this.state.percent });

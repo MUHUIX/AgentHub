@@ -146,8 +146,10 @@ async function submitCreate() {
     }
   }
   const concurrency = Number(form.value.concurrency);
-  if (!Number.isFinite(concurrency) || concurrency < 1) {
-    formErr.value = "并发上限必须 ≥ 1";
+  // 允许 0：语义是「不限制本密钥并发」（后端 keys-store 已 clampInt 到 0 起、acquireKeySlot 对 0 走 noop）。
+  // 只拒负数与非数字——填 0 是合法意图（解除限流），不能在这里拦掉，否则后端支持等于白做。
+  if (!Number.isFinite(concurrency) || concurrency < 0) {
+    formErr.value = "并发上限：0 表示不限制，或填 1–64";
     return;
   }
   const ratePerMin = Number(form.value.ratePerMin);
@@ -231,7 +233,8 @@ function openEdit(k: LocalgwKeyRow) {
     scopes: all ? [] : scopes.slice(),
     noExpire: !k.expiresAt,
     expiresAt: toDateInput(k.expiresAt),
-    concurrency: Number(k.concurrency) || 8,
+    // 0 是「不限制」的有效值，不能被 || 吞成 8（|| 会把合法的 0 判走，编辑回填后保存就等于偷偷改了用户设置）
+    concurrency: Number.isFinite(Number(k.concurrency)) ? Number(k.concurrency) : 8,
     ratePerMin: Number(k.ratePerMin) || 120,
   };
   editOpen.value = true;
@@ -261,8 +264,8 @@ async function doEdit() {
     }
   }
   const concurrency = Number(editForm.value.concurrency);
-  if (!Number.isFinite(concurrency) || concurrency < 1) {
-    formErr.value = "并发上限必须 ≥ 1";
+  if (!Number.isFinite(concurrency) || concurrency < 0) {
+    formErr.value = "并发上限：0 表示不限制，或填 1–64";
     return;
   }
   const ratePerMin = Number(editForm.value.ratePerMin);
@@ -527,9 +530,9 @@ onMounted(async () => {
           <div class="set-row">
             <div class="set-info">
               <div class="set-name">并发上限</div>
-              <div class="set-desc">建议 ≤ 16（与网关全局并发上限对齐）</div>
+              <div class="set-desc">0 表示不限制本密钥并发；建议 1–16（与网关全局上限对齐，填 0 仍受全局限流保护）</div>
             </div>
-            <input v-model.number="form.concurrency" class="input mono" style="width: 100px" type="number" min="1" max="64" />
+            <input v-model.number="form.concurrency" class="input mono" style="width: 100px" type="number" min="0" max="64" placeholder="0=不限" />
           </div>
           <div class="set-row">
             <div class="set-info">
@@ -618,15 +621,16 @@ onMounted(async () => {
           <div class="set-row">
             <div class="set-info">
               <div class="set-name">并发上限</div>
-              <div class="set-desc">建议 ≤ 16（与网关全局并发上限对齐）</div>
+              <div class="set-desc">0 表示不限制本密钥并发；建议 1–16（填 0 仍受全局限流保护）</div>
             </div>
             <input
               v-model.number="editForm.concurrency"
               class="input mono"
               style="width: 100px"
               type="number"
-              min="1"
+              min="0"
               max="64"
+              placeholder="0=不限"
             />
           </div>
           <div class="set-row">

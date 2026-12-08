@@ -81,9 +81,17 @@ function supportsBinding(binding, needs) {
  * 而它们又因为 category=account 被 `applyExtensionFailure` 冷了一次 ——
  * 结果就是 route-state 的退避/垫底/熔断三层对插件链完全空转。
  * 现在两处（记账 + 重发）共用一张表，新增码族只改 retry-policy 一处。
+ *
+ * ── 作用域也必须共用同一张表 ──────────────────────────────────
+ * 上面那条"只改一处"的约定原先只对**错误码**兑现了：**作用域**这一维当时是两侧各自硬写的
+ * （这里只挡 `egress`，重发侧挡 `egress` + `service`）。后果是插件未就绪、来源换代、
+ * 宿主↔插件通道断开这类 `service` 故障仍然通过 `server` 码族落到 `rest`，
+ * 给当时承载它的账号记一次退避 strike——链路自己的病，算在账号头上。
+ * 现在两侧都取 `retryPolicy.NON_ACCOUNT_SCOPES`，作用域口径不可能再分叉。
  */
 function failureAction(errCode, failureScope) {
-  if (failureScope === "egress") return "none";
+  // 非账号作用域一律不罚号（出口 / 宿主链路 / 本次调用自身），判据单点见 retry-policy
+  if (retryPolicy.isNonAccountScope(failureScope)) return "none";
   // 归一（剥 UPSTREAM_ 前缀 + 语义码别名）由 retry-policy 单点负责，本函数只写动作表
   const code = retryPolicy.normalizeCode(errCode);
   // 模型级限流罚「账号×模型」负缓存（applyExtensionFailure/applyFailure 已落），不再让账号垫底

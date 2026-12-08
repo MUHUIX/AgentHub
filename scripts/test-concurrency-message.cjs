@@ -1,94 +1,85 @@
-/**
- * ============================================================
- *  作者：沐晖
- *  日期：2026-10-22
- *  版权声明：本代码归沐晖所有。
- *    · 禁止滥用本人代码（含用于违法违规、恶意攻击、侵犯他人权益等用途）；
- *    · 禁止在未经本人授权的情况下直接搬运本代码（含复制、转载、用于商业项目）。
- *    此注释为版权与授权声明，禁止删除。
- * ============================================================
- */
-// 候选队列耗尽文案回归自测（issue #106）
-// 运行：node scripts/test-concurrency-message.cjs
-// 只 require 纯函数，不启服务、不碰网络/磁盘
-//
-// 背景：队列耗尽时的 msg 取 lastErr，而 lastErr 是「首错保留」写法的产物——
-// 谁先撞上并发墙谁就成了最终文案。用户看到「渠道 A 在途并发已满（8/8）」，
-// 但请求其实把 B、C 也试了、也满了，观感上像「B 明明刚开始用却也报这个」，
-// 第一反应是怀疑错误串号。concurrencyBlockedMessage() 就是为这条观感兜底的：
-// 全部候选都在途满时，改说「所有候选渠道均在途并发已满（逐渠道用量）」。
 "use strict";
-const { concurrencyBlockedMessage } = require("../electron/backend/proxy/server.cjs");
+// 「全部候选都因在途并发已满被跳过」的聚合判定自测（issue #106 的判据）。
+//
+// 这里要钉住的不是"能不能拼出一句话"，而是**这句话什么时候不该说**：
+// 只有"一个上游请求都没发出去"且"每一条候选都是同一个并发满原因"时才成立。
+// 任一条不满足就必须返回空串，交回通用文案——说一句覆盖不全的结论，
+// 比不说更容易让人误判（用户会以为降并发就能解决，而真因可能是渠道被降级）。
+//
+// 判据比对的是结构化原因码，不是中文文案：文案随时会措辞调整，
+// 拿它当判据会让这个提示在某次改文案后静默失效。
 
-let pass = 0;
-let failed = 0;
-function ok(cond, name) {
-  if (cond) {
-    pass++;
-    console.log(`  \u2713 ${name}`);
-  } else {
-    failed++;
-    console.log(`  \u2717 ${name}`);
-  }
+const { concurrencyBlockedMessage, CONCURRENT_LIMITED } =
+  require("../electron/backend/localgw/concurrency-hint.cjs");
+
+let pass = 0; let failed = 0;
+function ok(cond, name, detail) {
+  if (cond) { pass += 1; return; }
+  failed += 1;
+  console.log("  ✗ " + name + (detail === undefined ? "" : " — " + JSON.stringify(detail)));
 }
 
-const t = (chan, note) => ({ chan, accounts: [], note });
-const CONC = (n, m) => `在途并发已满（${n}/${m}）`;
+/** 造一条"并发已满"的候选记录 */
+const full = (channel, active, limit) => ({
+  channel, code: CONCURRENT_LIMITED, note: `在途并发已满（${active}/${limit}）`,
+});
+/** 造一条其它原因的候选记录 */
+const other = (channel, code, note) => ({ channel, code, note });
 
-function main() {
-  console.log("\n[1] 全部候选都在途满、且一次上游都没发出去 → 聚合口径");
-  {
-    const r = concurrencyBlockedMessage([t("qoder", CONC(8, 8)), t("zcode", CONC(8, 8))], 0);
-    ok(/^所有候选渠道均在途并发已满/.test(r), "以聚合口径开头（不再甩单个渠道的 429）");
-    ok(r.includes("qoder") && r.includes("zcode"), "逐渠道列出，用户能看到都试过谁");
-    ok(r.includes("8/8"), "带实际用量，能区分「满」和「差一点」");
-    ok(!r.includes("已尝试"), "不套「已尝试 N 个渠道」通用包装（避免语义重复）");
-  }
-
-  console.log("\n[2] 有渠道真发过上游请求 → 交回通用包装（空串）");
-  {
-    ok(concurrencyBlockedMessage([t("qoder", CONC(8, 8))], 1) === "", "upstreamTries>0 → 空串");
-    ok(concurrencyBlockedMessage([t("qoder", CONC(8, 8)), t("zcode", CONC(8, 8))], 2) === "", "多候选亦然");
-  }
-
-  console.log("\n[3] 失败原因不一致 → 不套聚合口径");
-  {
-    ok(concurrencyBlockedMessage([t("qoder", CONC(8, 8)), t("zcode", "渠道降级中")], 0) === "", "并发满 + 降级中 → 空串");
-    ok(concurrencyBlockedMessage([t("qoder", CONC(8, 8)), t("zcode", "未配置反向映射")], 0) === "", "并发满 + 未配映射 → 空串");
-    // 降级中与并发满都不带账号名，但原因完全不同——混在一起报会误导（代码注释已警告过这个歧义）
-    ok(concurrencyBlockedMessage([t("qoder", "渠道降级中"), t("zcode", "渠道降级中")], 0) === "", "全降级中也不套并发口径");
-  }
-
-  console.log("\n[4] 空轨迹 / 非法输入 → 空串（不抛）");
-  {
-    ok(concurrencyBlockedMessage([], 0) === "", "空数组 → 空串");
-    ok(concurrencyBlockedMessage(null, 0) === "", "null → 空串");
-    ok(concurrencyBlockedMessage(undefined, 0) === "", "undefined → 空串");
-  }
-
-  console.log("\n[5] 轨迹含 null 项 → 不误判为「全部满」");
-  {
-    ok(concurrencyBlockedMessage([t("qoder", CONC(8, 8)), null], 0) === "", "含 null → 空串（不能当成都满）");
-  }
-
-  console.log("\n[6] 单个候选也满 → 同样走聚合口径");
-  {
-    const one = concurrencyBlockedMessage([t("qoder", CONC(3, 8))], 0);
-    ok(/^所有候选渠道均在途并发已满/.test(one), "单候选也是「全部候选」");
-    ok(one.includes("3/8"), "带用量 3/8");
-  }
-
-  console.log("\n[7] 同一渠道多轮重复 → 明细去重");
-  {
-    const dup = concurrencyBlockedMessage([t("qoder", CONC(8, 8)), t("qoder", CONC(8, 8))], 0);
-    ok(dup.split("qoder").length - 1 === 1, "同渠道同用量只出现一次");
-    // 用量不同则保留两条：它反映的是队列里两轮撞到不同并发水位，不该合并
-    const two = concurrencyBlockedMessage([t("qoder", CONC(8, 8)), t("qoder", CONC(7, 8))], 0);
-    ok(two.split("qoder").length - 1 === 2, "同渠道不同用量保留两条");
-  }
-
-  console.log(`\n${failed ? "\u2717" : "OK"} 并发耗尽文案自测：${pass} 项通过，${failed} 项失败`);
-  process.exit(failed ? 1 : 0);
+// ── 1. 成立面：全部并发满且一次上游都没发出 ───────────────────
+{
+  const r = concurrencyBlockedMessage([full("qoder", 8, 8), full("zcode", 8, 8)], 0);
+  ok(typeof r === "string" && r.startsWith("所有候选渠道均在途并发已满"), "两个渠道都满 → 给聚合文案", r);
+  ok(r.includes("qoder") && r.includes("zcode"), "聚合文案点名了每一个满的渠道", r);
 }
 
-main();
+// ── 2. 只要真发出过上游，就不说"都没开始" ─────────────────────
+ok(concurrencyBlockedMessage([full("qoder", 8, 8)], 1) === "", "upstreamTries>0 → 空串");
+ok(concurrencyBlockedMessage([full("qoder", 8, 8), full("zcode", 8, 8)], 2) === "", "多候选且已跑过上游 → 空串");
+
+// ── 3. 混入任何其它原因，聚合结论就不成立 ─────────────────────
+ok(concurrencyBlockedMessage([full("qoder", 8, 8), other("zcode", "degraded", "渠道降级中")], 0) === "",
+  "并发满 + 渠道降级 → 空串（不能说'都是并发问题'）");
+ok(concurrencyBlockedMessage([full("qoder", 8, 8), other("zcode", "no_mapping", "未配置反向映射")], 0) === "",
+  "并发满 + 未配映射 → 空串");
+ok(concurrencyBlockedMessage([other("qoder", "degraded", "渠道降级中"), other("zcode", "degraded", "渠道降级中")], 0) === "",
+  "全降级中也不套并发口径");
+ok(concurrencyBlockedMessage([full("qoder", 8, 8), other("zcode", "no_account", "没有可用账号")], 0) === "",
+  "并发满 + 无账号 → 空串（两种原因处置建议不同）");
+
+// ── 4. 缺失与畸形入参一律返回空串，不外抛 ─────────────────────
+ok(concurrencyBlockedMessage([], 0) === "", "空数组 → 空串");
+ok(concurrencyBlockedMessage(null, 0) === "", "null → 空串");
+ok(concurrencyBlockedMessage(undefined, 0) === "", "undefined → 空串");
+ok(concurrencyBlockedMessage("not-an-array", 0) === "", "非数组 → 空串");
+ok(concurrencyBlockedMessage([full("qoder", 8, 8), null], 0) === "", "含 null 项 → 空串（不能当成都满）");
+ok(concurrencyBlockedMessage([full("qoder", 8, 8), {}], 0) === "", "含空对象项 → 空串");
+ok(concurrencyBlockedMessage([full("qoder", 8, 8)], "abc") === "", "上游次数非数字时不因脏值误判为已发出");
+
+// ── 5. 文案去重与内容边界 ─────────────────────────────────────
+{
+  const dup = concurrencyBlockedMessage([full("qoder", 8, 8), full("qoder", 8, 8)], 0);
+  ok((dup.match(/qoder/g) || []).length === 1, "同渠道重复项只出现一次（避免文案复读）", dup);
+}
+{
+  const two = concurrencyBlockedMessage([full("qoder", 8, 8), full("zcode", 7, 8)], 0);
+  ok(two.includes("8/8") && two.includes("7/8"), "不同满度各自保留（用于判断是否真该降并发）", two);
+}
+// note 由产出方给定，本函数不猜数值：这样"是否算满"的口径只有一处定义
+ok(concurrencyBlockedMessage([{ channel: "a", code: CONCURRENT_LIMITED }], 0).includes("在途并发已满"),
+  "note 缺失时仍能给出可读兜底文案");
+ok(concurrencyBlockedMessage([{ code: CONCURRENT_LIMITED, note: "x" }], 0).includes("未知渠道"),
+  "channel 缺失时不抛错，退化为占位名");
+// 判据不得依赖文案字面量（换措辞不能让提示失效）
+ok(concurrencyBlockedMessage([{ channel: "a", code: CONCURRENT_LIMITED, note: "换一种中文说法仍然算满" }], 0).length > 0,
+  "文案措辞变化不影响判定（只看原因码）");
+
+// ── 6. 与产出方的原因码必须同源（防止两侧各写一份字面量）────────
+const fs = require("node:fs");
+const path = require("node:path");
+const plan = fs.readFileSync(path.join(__dirname, "..", "electron", "backend", "localgw", "route-plan.cjs"), "utf8");
+ok(/blocked\.push\(entry\(account, "concurrency"/.test(plan),
+  "产出方仍在用 concurrency 这个原因码，与本模块常量同源");
+
+console.log(`\n${failed ? "✗" : "OK"} 并发满聚合提示自测：${pass} 项通过，${failed} 项失败`);
+process.exit(failed ? 1 : 0);

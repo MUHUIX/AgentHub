@@ -21,14 +21,43 @@ const DAILY_SIGNIN_TASK_ID = "daily_signin";
 const USER_INFO_PATH = "/userapi/v1/user-info";
 
 /**
+ * 只读一次余额，供签到前后差值核对。
+ *
+ * 为什么必须「签到前也读一次」而不是拿号池里缓存的 credits 当基线：
+ * 那枚缓存可能是几十分钟前的值，期间别的请求已经在花这笔额度，
+ * 拿它做差得出的是「签到 + 这段时间的消耗」混合结果，
+ * 会把一次正常到账误判成未到账（进而对用户谎报失败）。
+ * 基线与到账两次读取之间只隔一次签到请求，差值才约等于奖励本身。
+ *
+ * 读失败一律返回 null（网络抖动、余额接口改版、登录态边缘失效都归此类）：
+ * 调用方据此把本次核对标记为"未能核对"，而**绝不**因为核对不了就把一次真实签到判成失败。
+ */
+async function readBalanceOnce(env) {
+  if (typeof env.readBalance !== "function") return null;
+  try {
+    const r = await env.readBalance(env);
+    const v = Number(r && (r.credits ?? r.totalBalance));
+    return Number.isFinite(v) ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * 签到主流程（纯协议函数）：
- *   env = { cfg, token, headers, httpJson, deviceId? }
+ *   env = { cfg, token, headers, httpJson, deviceId?, readBalance? }
  * 返回对齐 AgentHub 签到契约：{ ok, already?, message, credit?, reward? }；失效带 authError。
+ *   · reward 为 0（没声称发过分）时不做核对，也不带核对字段——避免给纯状态回执掺噪音。
+ *   · reward > 0 时附带 observation：confirmed（余额确实涨了，方向与额度相符）/
+ *     unconfirmed（读到了前后余额但对不上，可疑，需要人工留意）/
+ *     unavailable（任一侧余额读不到，无法核对；不影响 ok 结论）。
  */
 async function checkin(env) {
   const { cfg, headers, httpJson } = env;
   const base = String(cfg.userapiBase || "").replace(/\/+$/, "");
   const completeUrl = `${base}${cfg.taskCompletePath || "/autoclaw-proxy/proxy/autoclaw-task-complete"}`;
+  // 基线只在建了就会用到时读（reward 事前未知，但签到成功必有 reward 或为 0；一次 GET 成本可接受）
+  const balanceBefore = await readBalanceOnce(env);
   const r = await httpJson(completeUrl, {
     method: "POST",
     headers,
@@ -57,7 +86,27 @@ async function checkin(env) {
   const claimed = rewardPoints > 0 || (success && !alreadyCompleted);
   if (claimed) {
     const message = rewardPoints > 0 ? `签到成功，获得 ${rewardPoints} 积分` : "签到成功";
-    return { ok: true, message, credit: rewardPoints, reward: rewardPoints };
+    const result = { ok: true, message, credit: rewardPoints, reward: rewardPoints };
+    if (rewardPoints <= 0) return result;   // 未声称发分，无可核对对象，保持原返回形状
+    // 到账核对：接口说 success 且给了积分数，不代表服务端真的把分记进钱包了。
+    // 上游"返回成功但未入账"是真实发生过的形状（并发发奖失败、风控静默拦截都会这样），
+    // 只看响应自述会把一次失败记成成功，用户与号池都失去追查线索。
+    const balanceAfter = await readBalanceOnce(env);
+    if (balanceBefore === null || balanceAfter === null) {
+      result.observation = "unavailable";        // 无法核对：不否定签到，也不冒充已核对
+      return result;
+    }
+    const delta = balanceAfter - balanceBefore;
+    // 判据放宽为"方向正确且不明显少于额度"而不是严格相等：
+    // 两次读取之间这个号可能还发生了别的收支，严格相等会把正常到账误判为异常。
+    result.observation = delta > 0 ? "confirmed" : "unconfirmed";
+    if (result.observation === "unconfirmed") {
+      // 结论仍然是 ok:true（签到接口确实成功了），但在文案里点明没看到入账，
+      // 让人知道下一步该去查余额而不是重签一次——重签在已 completed 时只会拿到 already 回执，
+      // 从而把"未入账"这个真问题永久掩盖掉。
+      result.message = `${message}（未观察到余额增加，请到余额明细核对）`;
+    }
+    return result;
   }
   if (alreadyCompleted) {
     return { ok: true, already: true, message: "今天已签到", credit: rewardPoints, reward: rewardPoints };

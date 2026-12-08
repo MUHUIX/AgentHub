@@ -18,6 +18,21 @@ function createPoolService({ host, getAccount, access, grantLifetimeMs = 300000,
   const network = new Map();
   const deriveStateScope = createStateScopeFactory();
   let closed = false;
+/** 申报了请求头却未获授权投递的一次性提示（按插件 id + 头集合去重，避免每请求刷屏）。
+ *  只报头名与插件，不报头的值——值可能含会话标识等敏感信息。 */
+const headersBlockedNoted = new Set();
+function noteHeadersBlocked(current) {
+  try {
+    const providers = (current?.manifest?.contributes?.providers) || [];
+    const names = [...new Set(providers.flatMap(p => Array.isArray(p?.requestHeaders) ? p.requestHeaders : []))];
+    if (!names.length) return;   // 没申报过头的插件走到这里属正常路径，不打扰
+    const key = `${current.id}|${names.slice().sort().join(",")}`;
+    if (headersBlockedNoted.has(key)) return;
+    headersBlockedNoted.add(key);
+    console.warn(`[pool-service] 插件 ${current.id} 在清单中申报了请求头 ${names.join(", ")}，但未获授 request.headers.read 权限，这些头不会投递（渠道侧可能表现为缺少稳定会话标识）`);
+  } catch { /* 诊断不得影响转发主路径 */ }
+}
+
   function resolve(ref) {
     if (closed || ref?.kind !== "extension" || ![ref.pluginId, ref.publisherId, ref.providerId, ref.channel].every(value => typeof value === "string" && value.length > 0)) throw unavailable();
     const current = host.providerSessions().find(item => item.id === ref.pluginId && item.identity.publisherId === ref.publisherId
@@ -51,7 +66,13 @@ function createPoolService({ host, getAccount, access, grantLifetimeMs = 300000,
         assertCurrent();
         const current = resolve(savedRef);
         const result = {};
-        if (!current.permissions.includes("request.headers.read")) return result;
+        if (!current.permissions.includes("request.headers.read")) {
+          // 清单里明明逐条申报了要读哪些头，却因权限未授予而一个都不投——
+          // 返回空头本身是对的行为，但必须留下一次可查记录：否则这个故障与
+          // "上游本来就不要求这些头"完全无法区分，排查只能靠猜。按插件去重，不刷日志。
+          noteHeadersBlocked(current);
+          return result;
+        }
         const declaration = current.manifest.contributes.providers.find(provider => provider.id === savedRef.providerId && provider.channels.includes(savedRef.channel));
         const names = declaration?.requestHeaders || [];
         if (!names.length) return result;

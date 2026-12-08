@@ -234,11 +234,14 @@ class DedupEngine {
     const cfg = this.flat();
     if (cfg["dedup.enabled"] === false) return { scanned: 0, merged: 0, queued: 0, acted: 0, tokens: 0 };
     const db = this.service.index.db;
+    // 旧版按 created DESC 只取最新 100 条：老的 pending（实测 3.3 万条里绝大多数）
+    // 永远轮不到。这里改成从旧到新，并允许配置扫描上限；存量欠账由治理任务一次性清标记。
+    const scanLimit = Math.min(Math.max(Number(cfg["dedup.scanLimit"] || 500), 10), 10000);
     const pending = db.prepare(`
-      SELECT id, title, summary, tags, project, layer, created, hash FROM mem
+      SELECT id, path, title, summary, tags, project, layer, created, hash FROM mem
       WHERE dedup_status = 'pending' AND (valid_to IS NULL OR valid_to > ?)
-      ORDER BY created DESC LIMIT ?
-    `).all(Date.now(), Number(cfg["dedup.l4.batchSize"] || 20) * 5);
+      ORDER BY created ASC LIMIT ?
+    `).all(Date.now(), scanLimit);
 
     let scanned = 0;
     let merged = 0;
@@ -258,7 +261,7 @@ class DedupEngine {
     // 放进循环会让每行都 JSON.parse 一次最长 500 条的数组，几万条巡检退化成 O(N×M)
     const learned = this._learnedPairs();
     // 每行至少执行一次的标记语句 + 同对判重语句：巡检热路径上原地 prepare 等于每行重新编译 SQL，循环外备好
-    const markDone = db.prepare("UPDATE mem SET dedup_status = 'done' WHERE id = ?");
+    const markDone = db.prepare("UPDATE mem SET dedup_status = 'done' WHERE id = ? AND path = ?");
     const dupPendingStmt = db.prepare(
       "SELECT id FROM review_queue WHERE kind = 'dedup' AND status = 'pending' AND json_extract(payload, '$.kind') = ? AND json_extract(payload, '$.newId') = ? AND json_extract(payload, '$.targetId') = ?",
     );
@@ -269,20 +272,22 @@ class DedupEngine {
       if (onProgress && (scanned % 5 === 0 || scanned === pending.length)) onProgress(scanned, pending.length);
       const cand = this.candidateByBm25(row.title, row.project, cfg["dedup.l3.topK"] || 8).filter((c) => c.id !== row.id && !isLocalOnly(c));
       if (!cand.length) {
-        markDone.run(row.id);
+        markDone.run(row.id, row.path);
         continue;
       }
       const usable = cand.filter((c) => !learned.includes([row.hash, c.hash].sort().join("|")));
       if (!usable.length) {
-        markDone.run(row.id);
+        markDone.run(row.id, row.path);
         continue;
       }
       // FTS5 rank 越负越相似（与 search.cjs 的 -rank 口径一致）：强匹配要进 L4，弱匹配跳过。
       // 原公式 1-|rank|/10 方向写反——越相似的候选得分越低，永远进不了 L4
       const topScore = Math.min(1, -(usable[0].rank || 0) / 10);
       const minScore = Number(cfg["dedup.l4.minCandidateScore"] ?? 0.62);
+      // 没有语义判定能力时不要把 pending 一律标 done：旧版 L4 关闭后这里只是
+      // 「100 条/周标 done」，既没合并也没检查，pending 数字好看但重复仍在。
+      // 现在保留 pending，交给治理任务做本地精确/近重复收口或人工确认。
       if (isLocalOnly(row) || !opts.useModel || cfg["dedup.l4.enabled"] === false || topScore < minScore) {
-        markDone.run(row.id);
         continue;
       }
       let judgements = [];
@@ -326,7 +331,7 @@ class DedupEngine {
           queued++;
         }
       }
-      markDone.run(row.id);
+      markDone.run(row.id, row.path);
     }
     const roundTokens = this.tokensUsed - tokensBefore;
     this.emit({ type: "dedup", scanned, merged, queued, tokens: roundTokens });

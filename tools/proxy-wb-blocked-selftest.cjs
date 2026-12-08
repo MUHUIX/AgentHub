@@ -19,6 +19,7 @@
 // ⑤ 只覆盖「被拦」这一条路径，这是刻意的：放行路径会真的去关/拉 WorkBuddyAI.exe，
 // 自测不许碰用户正在用的客户端（被拦路径在动任何进程与文件之前就返回了）。
 "use strict";
+require("./lib/offline-legacy-guard.cjs");
 const os = require("node:os");
 const path = require("node:path");
 const fs = require("node:fs");

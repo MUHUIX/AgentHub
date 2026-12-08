@@ -169,6 +169,9 @@ const CODE_ALIAS = Object.freeze({
   auth_required: "relogin",
   quota_exhausted: "credit",
   account_blocked: "account_blocked",
+  // 渠道报"账号被上游停用"（人工处理前永不自愈）→ 与账号风控同级处置：冷却该号并让其出池，
+  // 而不是落到 relogin 反复刷一个永久失效的凭据。
+  account_disabled: "account_blocked",
   model_not_found: "not_found",
   model_unavailable: "model_blocked",
   input_too_large: "prompt_too_long",
@@ -182,6 +185,17 @@ function normalizeCode(errCode) {
   if (code === "timeout_error") code = "timeout";
   return CODE_ALIAS[code] || code;
 }
+
+/** 与"这个账号本身有问题"无关的失败作用域。
+ *  记账侧（退避 / 垫底 / 渠道降级）与重发侧必须共用这一张表：一条只与出口、宿主链路
+ *  或本次调用有关的失败，去罚一个账号既无因果也无收益，反而会在高并发时把整池好号
+ *  逐个冻掉。缺省（未申报作用域）**不在**此列——保持既有语义，不因本表而反转默认行为。
+ *   · egress     —— 出口不通：换出口才有意义，同号同出口重发必然同错（由出口健康层处理）
+ *   · service    —— 宿主/插件链路自身：插件未就绪、来源换代、跨边界通道断开
+ *   · invocation —— 本次调用自身：请求体超限等，与账号无关，罚号纯属误伤
+ */
+const NON_ACCOUNT_SCOPES = Object.freeze(new Set(["egress", "service", "invocation"]));
+function isNonAccountScope(scope) { return NON_ACCOUNT_SCOPES.has(scope); }
 
 /**
  * 这次失败要不要在**同一账号**上原地重发。
@@ -210,7 +224,8 @@ function advice(o = {}) {
   if (o.cancelled || o.committed || o.switchable === false) return none;
   // 出口与服务层故障不在这里重发：出口由 netproxy 的健康顺延处理（换出口才有意义，
   // 同号同出口重发必然同错），服务层（插件未就绪 / 来源被换 generation）重发是白等。
-  if (o.failureScope === "egress" || o.failureScope === "service") return none;
+  // 判据取自 NON_ACCOUNT_SCOPES——与记账侧 failureAction 严格同源，不得在此另写一份。
+  if (isNonAccountScope(o.failureScope)) return none;
   // 必须给外层故障转移留下至少一次尝试
   if (!(Number(o.remaining) >= 1)) return none;
   const settings = o.settings || proxySettings();
@@ -249,6 +264,8 @@ module.exports = {
   SETTINGS_TTL_MS,
   TRANSIENT_CODES,
   CODE_ALIAS,
+  NON_ACCOUNT_SCOPES,
+  isNonAccountScope,
   proxySettings,
   resetSettingsCache,
   retrySameAccountCount,

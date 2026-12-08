@@ -188,7 +188,7 @@ function create({ name, scopes, expiresAt, concurrency, ratePerMin } = {}) {
   const prefix = raw.slice(0, 12); // 展示用前缀（sk-lgw-xxxxx）
   const scopesJson = JSON.stringify(normalizeScopes(scopes));
   const expAt = normalizeExpiry(expiresAt);
-  const conc = clampInt(concurrency, 8, 1, 64);
+  const conc = clampInt(concurrency, 8, 0, 64); // 0=不限制本密钥并发（脏值仍回 8），1..64=显式上限
   const rpm = clampInt(ratePerMin, 120, 1, 100000);
   db().prepare(
     `INSERT INTO localgw_keys (id, name, key_hash, key_enc, key_prefix, scopes, expires_at, concurrency, rate_per_min, status, created_at)
@@ -234,7 +234,7 @@ function update(id, patch = {}) {
   const name = p.name !== undefined ? String(p.name || "").trim().slice(0, 64) || "未命名" : row.name;
   const scopesJson = p.scopes !== undefined ? JSON.stringify(normalizeScopes(p.scopes)) : row.scopes;
   const expAt = p.expiresAt !== undefined ? normalizeExpiry(p.expiresAt) : row.expires_at;
-  const conc = p.concurrency !== undefined ? clampInt(p.concurrency, row.concurrency, 1, 64) : row.concurrency;
+  const conc = p.concurrency !== undefined ? clampInt(p.concurrency, row.concurrency, 0, 64) : row.concurrency; // 0=不限制，与 create 路径同口径
   const rpm = p.ratePerMin !== undefined ? clampInt(p.ratePerMin, row.rate_per_min, 1, 100000) : row.rate_per_min;
   db().prepare(
     `UPDATE localgw_keys SET name=?, scopes=?, expires_at=?, concurrency=?, rate_per_min=?,

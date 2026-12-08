@@ -107,8 +107,8 @@ class MemoryService {
 
   // ---------- 读 ----------
 
-  getById(id) {
-    const row = this.index.getById(id);
+  getById(id, relPath) {
+    const row = this.index.getById(id, relPath);
     if (!row) return null;
     return this._hydrate(row);
   }
@@ -231,6 +231,9 @@ class MemoryService {
     const cfg = this.flat();
     try {
       if (kind === "supersede" && cfg["review.autoConfirmSupersede"]) {
+        // 没有新 id 的 supersede 只是「疑似矛盾」建议，不能自动把旧条目标失效：
+        // 旧版这里会把 newId=null 也执行，review_queue 显示 resolved 但 superseded_by 为空。
+        if (!payload.newId) return;
         void this.markSuperseded(payload.oldId, payload.newId, payload.reason || "自动按推荐确认失效")
           .then((r) => { if (r && r.ok) this.index.reviewResolve(queueId, "confirmed"); })
           .catch(() => {});
@@ -245,6 +248,8 @@ class MemoryService {
           this.index.reviewResolve(queueId, "dismissed");
         }
       } else if (kind === "dedup" && cfg["review.autoConfirmDedup"]) {
+        // 同理：没有 targetId / newId 的去重建议只能进人工队列，不能拿 null 去失效数据
+        if (!payload.targetId || !payload.newId) return;
         void this.markSuperseded(payload.targetId, payload.newId, payload.reason || "自动按推荐采纳新记忆")
           .then((r) => { if (r && r.ok) this.index.reviewResolve(queueId, "adoptNew"); })
           .catch(() => {});
@@ -338,7 +343,7 @@ class MemoryService {
         } catch { /* 去重失败不阻断写入 */ }
       }
 
-      const dup = this._findByHash(hash);
+      const dup = this._findByHash(hash, cls.slug, type);
       // forceDedup：导入历史数据时不认「同身份可多条」——那是给日常记录留的口子，
       // 套在批量导入上会让同一批里重复出现的内容成倍落库（实测一条内容最多写了 91 份）
       const repeatable = !opts.forceDedup && this._allowsDuplicate(type, cfg);
@@ -461,7 +466,9 @@ class MemoryService {
           await this._markSupersededLocked(old.id, id, `L2 相似度 ${dedupVerdict.score}，新条信息量更大`);
           superseded.push(old.id);
         } else if (old) {
-          await this._deleteMemoryLocked(id, { purge: true });
+          // 旧条更全：新条进回收站，绝不能 purge。旧版 purge:true 会绕过回收站直接删文件，
+          // 用户只看到“已去重”，但新写入的那条 L1 原文已经找不回来了。
+          await this._deleteMemoryLocked(id, { purge: false, silent: true });
           return { ok: true, id: old.id, path: old.path, anchor: old.anchor, hash, noop: true, dedup: `L2 相似度 ${dedupVerdict.score}，保留信息量更大的旧条` };
         }
       } else if (dedupVerdict && (dedupVerdict.action === "queue-l4" || dedupVerdict.action === "merge-into")) {
@@ -507,17 +514,18 @@ class MemoryService {
     }
   }
 
-  _findByHash(hash) {
-    // 走 index 的常驻语句：导入时这里会被调用几万次，每次 prepare 等于每次重新编译 SQL
-    return this.index.findByHashActive(hash);
+  _findByHash(hash, project, type) {
+    // 走 index 的常驻语句：导入时这里会被调用几万次，每次 prepare 等于每次重新编译 SQL。
+    // 必须按 project/type 作用域：contentHash 不含这两项，旧版全局查会把别的项目同文记忆吞掉。
+    return this.index.findByHashActive(hash, project, type);
   }
 
-  async updateMemory(id, patch) {
+  async updateMemory(id, patch, relPath) {
     return this.withWrite(async () => {
       if (this.index.readOnly) {
         return { ok: false, message: "索引库来自更新版本的 AgentHub，当前处于只读模式：请升级应用后再编辑" };
       }
-      const row = this.index.getById(id);
+      const row = this.index.getById(id, relPath);
       if (!row) return { ok: false, message: "记忆不存在" };
       const cfg = this.flat();
       const current = this._hydrate(row);
@@ -607,22 +615,22 @@ class MemoryService {
     });
   }
 
-  async setFlag(id, key, value) {
+  async setFlag(id, key, value, relPath) {
     if (key !== "pinned" && key !== "starred") return { ok: false, message: "不支持的标记" };
-    return this.updateMemory(id, { [key]: value });
+    return this.updateMemory(id, { [key]: value }, relPath);
   }
 
-  async deleteMemory(id, { purge = false } = {}) {
+  async deleteMemory(id, { purge = false, relPath } = {}) {
     if (this.index.readOnly) {
       return { ok: false, message: "索引库来自更新版本的 AgentHub，当前处于只读模式：请升级应用后再删除" };
     }
-    return this.withWrite(() => this._deleteMemoryLocked(id, { purge }));
+    return this.withWrite(() => this._deleteMemoryLocked(id, { purge, relPath }));
   }
 
   // 已在写队列内的删除（writeMemory / 去重裁决复用，避免 withWrite 重入自等待）
   // silent：批量清理时压制逐条 deleted 事件（几千条会把前端事件流淹没），改由清理任务发一条汇总
-  async _deleteMemoryLocked(id, { purge = false, silent = false } = {}) {
-    const row = this.index.getById(id);
+  async _deleteMemoryLocked(id, { purge = false, silent = false, relPath } = {}) {
+    const row = this.index.getById(id, relPath);
     if (!row) return { ok: false, message: "记忆不存在" };
     if (row.type === "daily" && row.anchor) {
       const text = this.store.read(row.path);
@@ -1731,13 +1739,21 @@ class MemoryService {
       // 重建模式下这两项都省掉：rebuildIndex 开头已清空全表（removeByPath 查的删的全是空），
       // 且外层已开一个大事务（逐文件再开事务 = 每次提交刷一遍 WAL，实测占重建耗时 29%）
       if (opts.skipRemove && opts.skipTx) {
-        for (const row of rows) this.index.upsertOne(row, cfg);
+        for (const row of rows) {
+          this.index.upsertOne(row, cfg);
+          const old = oldById.get(row.id);
+          if (old && old.hash !== row.hash) this.index.repairClear(row.id, rel, ["distilled_at", "distill_run", "distill_error", "cold_at", "archived_at", "quality", "quality_reason"]);
+        }
       } else {
         const own = !opts.skipTx;
         if (own) this.index.db.exec("BEGIN");
         try {
           if (!opts.skipRemove) this.index.removeByPath(rel);
-          for (const row of rows) this.index.upsertOne(row, cfg);
+          for (const row of rows) {
+            this.index.upsertOne(row, cfg);
+            const old = oldById.get(row.id);
+            if (old && old.hash !== row.hash) this.index.repairClear(row.id, rel, ["distilled_at", "distill_run", "distill_error", "cold_at", "archived_at", "quality", "quality_reason"]);
+          }
           if (own) this.index.db.exec("COMMIT");
         } catch (e) {
           if (own) this.index.db.exec("ROLLBACK");
@@ -1788,6 +1804,10 @@ class MemoryService {
       aiProcessed: old ? (old.hash === hash ? !!old.ai_processed : false) : false,
       body: body + "\n" + (fmTitle || ""),
       }, cfg);
+      // 内容变了：旧结论的水位、冷存/归档状态全部作废，否则用户改了正文仍被当「已蒸过/已归档」
+      if (old && old.hash !== hash) {
+        this.index.repairClear(rowId, rel, ["distilled_at", "distill_run", "distill_error", "cold_at", "archived_at", "quality", "quality_reason"]);
+      }
       if (ownTx) this.index.db.exec("COMMIT");
     } catch (e) {
       if (ownTx) this.index.db.exec("ROLLBACK");
@@ -2139,11 +2159,15 @@ class MemoryService {
     const yesterday = this.index.db.prepare(
       "SELECT COUNT(*) AS c FROM mem WHERE created >= ? AND created < ?",
     ).get(dayStart - 86400000, dayStart).c;
-    const l2 = this.index.db.prepare("SELECT COUNT(*) AS c FROM mem WHERE layer = 'l2'").get().c;
+    const state = "(valid_to IS NULL OR valid_to > ?) AND NOT EXISTS (SELECT 1 FROM mem_repair_state s WHERE s.mem_id=mem.id AND s.path=mem.path AND (s.cold_at IS NOT NULL OR s.archived_at IS NOT NULL))";
+    const l2 = this.index.db.prepare(`SELECT COUNT(*) AS c FROM mem WHERE layer = 'l2' AND ${state}`).get(Date.now()).c;
+    const activeTotal = this.index.db.prepare(`SELECT COUNT(*) AS c FROM mem WHERE ${state}`).get(Date.now()).c;
+    const repair = (() => { try { return this.index.repairCounts() || {}; } catch { return {}; } })();
     const llm = this.index.llmUsageToday();
     return {
-      total: counts.total, projects: counts.projects, today: counts.today, yesterday,
+      total: counts.total, activeTotal, projects: counts.projects, today: counts.today, yesterday,
       pending: counts.pending, l2, agents: devices.length, indexBytes: counts.sizeOnDisk,
+      cold: Number(repair.cold || 0), archived: Number(repair.archived || 0),
       pendingWarnThreshold: Number(this.flat()["dedup.pendingWarnThreshold"] || 50),
       llmToday: llm.tokens, llmCalls: llm.calls,
     };
@@ -2176,17 +2200,29 @@ class MemoryService {
       if (text) parts.push(parseFrontmatter(text).body.trim());
     }
     const project = opts.project || null;
-    const rows = project
+    // 只取「活跃」L2：冷存/归档不进注入；再按标题去重，避免同一结论的重复 L2 占满前 12 条。
+    const rowsRaw = project
       ? this.index.db.prepare(`
-          SELECT title, summary FROM mem
-          WHERE layer = 'l2' AND project = ? AND (valid_to IS NULL OR valid_to > ?)
-          ORDER BY importance DESC, created DESC LIMIT 12
+          SELECT m.title, m.summary FROM mem m
+          WHERE m.layer = 'l2' AND m.project = ? AND (m.valid_to IS NULL OR m.valid_to > ?)
+            AND NOT EXISTS (SELECT 1 FROM mem_repair_state s WHERE s.mem_id=m.id AND s.path=m.path AND (s.cold_at IS NOT NULL OR s.archived_at IS NOT NULL))
+          ORDER BY m.importance DESC, m.created DESC LIMIT 30
         `).all(project, Date.now())
       : this.index.db.prepare(`
-          SELECT project, title, summary FROM mem
-          WHERE layer = 'l2' AND (valid_to IS NULL OR valid_to > ?)
-          ORDER BY importance DESC, created DESC LIMIT 12
+          SELECT m.project, m.title, m.summary FROM mem m
+          WHERE m.layer = 'l2' AND (m.valid_to IS NULL OR m.valid_to > ?)
+            AND NOT EXISTS (SELECT 1 FROM mem_repair_state s WHERE s.mem_id=m.id AND s.path=m.path AND (s.cold_at IS NOT NULL OR s.archived_at IS NOT NULL))
+          ORDER BY m.importance DESC, m.created DESC LIMIT 40
         `).all(Date.now());
+    const seenTitle = new Set();
+    const rows = [];
+    for (const r of rowsRaw) {
+      const k = `${r.project || ""}\u0000${String(r.title || "").toLowerCase().replace(/\s+/g, "")}`;
+      if (seenTitle.has(k)) continue;
+      seenTitle.add(k);
+      rows.push(r);
+      if (rows.length >= 12) break;
+    }
     const lines = parts.filter(Boolean);
     if (rows.length) {
       lines.push("## 关键结论");

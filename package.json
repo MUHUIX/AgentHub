@@ -18,6 +18,7 @@
     "gen:icon": "node tools/gen-icon.cjs",
     "gen:theme": "node tools/gen-theme-tokens.cjs",
     "verify:memory": "node tools/verify/m-run-all.cjs",
+    "governance": "node tools/memory-governance-cli.cjs",
     "verify:pet": "node tools/verify/pet-verify.cjs",
     "verify:gateway": "node tools/gateway-closure-check.cjs && node tools/gateway-deps-purity.cjs && node tools/gateway-deps-purity.cjs --entry electron/backend/plugin-updater.cjs && node tools/verify/gw-gates.cjs && node tools/gateway-headless-smoke.cjs",
     "test": "node scripts/run-all-tests.cjs"
@@ -50,7 +51,7 @@
     "wait-on": "^7.2.0"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=22.5"
   },
   "build": {
     "appId": "com.huidada1.agenthub",

@@ -28,7 +28,7 @@ import { agentLabel, projectLabel } from "./labels";
 import { useMemoryStore } from "../../stores/memory";
 import MemHelp from "./MemHelp.vue";
 
-const props = defineProps<{ show: boolean; id: string }>();
+const props = defineProps<{ show: boolean; id: string; path?: string }>();
 const emit = defineEmits<{
   (e: "close"): void;
   (e: "changed"): void;
@@ -65,7 +65,7 @@ const tagsText = computed(() => (memory.value?.tags || []).join(" · "));
 /* 请求序号：在演化链/相关记忆里快速连点时，晚到的旧详情不许覆盖新详情 */
 let detailSeq = 0;
 watch(
-  () => [props.show, props.id] as const,
+  () => [props.show, props.id, props.path] as const,
   async ([show, id]) => {
     if (!show || !id) return;
     const my = ++detailSeq;
@@ -73,7 +73,7 @@ watch(
     loading.value = true;
     error.value = "";
     try {
-      const r = await api.memoryGet(id);
+      const r = await api.memoryGet(id, props.path);
       if (my !== detailSeq) return;
       memory.value = r.memory;
       related.value = r.related || [];
@@ -104,12 +104,12 @@ async function save() {
       body: draft.value.body,
       tags: draft.value.tags.map((t) => t.replace(/^#/, "").trim()).filter(Boolean),
       importance: draft.value.importance,
-    });
+    }, memory.value.path);
     ElMessage.success("已保存");
     editing.value = false;
     emit("changed");
     // 保存后整份重拉：相关记忆 / 演化链可能因标题/标签变化而重算，只刷新 memory 字段会用旧值
-    const r = await api.memoryGet(memory.value.id);
+    const r = await api.memoryGet(memory.value.id, memory.value.path);
     memory.value = r.memory;
     related.value = r.related || [];
     chain.value = r.timeline || [];
@@ -124,8 +124,8 @@ async function toggleFlag(key: "pinned" | "starred") {
   if (!memory.value) return;
   const next = key === "pinned" ? !memory.value.pinned : !memory.value.starred;
   try {
-    if (key === "pinned") await api.memoryPin(memory.value.id, next);
-    else await api.memoryStar(memory.value.id, next);
+    if (key === "pinned") await api.memoryPin(memory.value.id, next, memory.value.path);
+    else await api.memoryStar(memory.value.id, next, memory.value.path);
     memory.value = { ...memory.value, [key]: next };
     emit("changed");
   } catch (e) {
@@ -141,7 +141,7 @@ async function remove() {
     return;
   }
   try {
-    await api.memoryDelete(memory.value.id);
+    await api.memoryDelete(memory.value.id, false, memory.value.path);
     ElMessage.success("已移入回收站");
     emit("changed");
     emit("close");

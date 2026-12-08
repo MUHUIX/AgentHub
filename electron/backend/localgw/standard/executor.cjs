@@ -20,10 +20,21 @@ async function executeStandard({ provider, pool, store, model, input, signal, on
   if (authorize() !== true) throw Object.assign(new Error("执行来源未授权"), { status: 403 });
   signal?.throwIfAborted();
   attemptLedger?.assertAvailable();
-  const account = probe ? pool.accountPlan(provider.id, undefined, excludeAccounts, 0, model).find(row => row.eligible)?.account
-    : pool.pickAccount(provider.id, undefined, excludeAccounts, 0, model, pinAccountId,
-      { allowSqueeze: lgwConfig.get().routing.allowSqueeze === true, forcePreferred: pinForced === true });
-  if (!account) return { ok: false, status: 503, errCode: "no_account", error: "渠道当前无可用账号", switchable: true, events: [] };
+  // 派号失败必须带上"为什么失败"：都忙（concurrency）与真没号（no_account_at_all）
+  // 在上层的正确处置完全相反——前者该等待或让位，后者才该把这条渠道整条排除本轮。
+  // 改造前两者都只表现为 account 为空，于是繁忙但健康的高吞吐渠道会在负载峰值被整条摘掉。
+  const squeezeOpt = { allowSqueeze: lgwConfig.get().routing.allowSqueeze === true, forcePreferred: pinForced === true };
+  let account = null, blockedCode = "";
+  if (probe) {
+    const rows = pool.accountPlan(provider.id, undefined, excludeAccounts, 0, model);
+    account = rows.find(row => row.eligible)?.account || null;
+    blockedCode = account ? "" : (require("../../proxy/account-plan.cjs").soleBlockCode(rows) || "no_account_at_all");
+  } else {
+    const picked = pool.pickAccountWithReason(provider.id, undefined, excludeAccounts, 0, model, pinAccountId, squeezeOpt);
+    account = picked.account;
+    blockedCode = picked.blockedCode;
+  }
+  if (!account) return { ok: false, status: 503, errCode: "no_account", noAccountCode: blockedCode, error: "渠道当前无可用账号", switchable: true, events: [] };
   let leased = false, committed = false, firstAt = 0, usage, finish, releaseAuthority, attemptScope, reservation;
   const ownsLedger = !attemptLedger;
   const ledger = attemptLedger || createAttemptLedger({ deadlineAt, signal });

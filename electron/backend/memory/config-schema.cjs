@@ -76,6 +76,9 @@ const SCHEMA = {
   "deep.personaMinMemories": { type: "number", def: 30, min: 5, max: 500, label: "画像最少记忆数", group: "深层记忆", hot: true, tier: "advanced" },
   "deep.evidenceRequired":   { type: "boolean", def: true, label: "画像结论必须附证据链", group: "深层记忆", hot: true, tier: "advanced" },
   "deep.distillMaxPerProject": { type: "number", def: 60, min: 20, max: 1000, label: "单项目蒸馏素材上限", group: "深层记忆", hot: true, tier: "internal", desc: "一次蒸馏喂给模型多少条素材（按重要度取前 N 条）。默认 60：覆盖面够用，成本与输出都可控" },
+  // 蒸馏水位：只蒸没蒸过的 L1，避免每天重复蒸同一批。首次回填只看最近 90 天，老库不会被一天全量重蒸。
+  "deep.watermark":          { type: "boolean", def: true, label: "蒸馏水位（只蒸新素材）", group: "深层记忆", hot: true, tier: "advanced", desc: "开启后每批素材只蒸一次；旧版本没有水位，会把同一批最新记忆反复蒸" },
+  "deep.backfillDays":       { type: "number", def: 90, min: 1, max: 3650, label: "首次蒸馏回填天数", group: "深层记忆", hot: true, tier: "advanced", desc: "开启水位后，第一次只回填最近 N 天的 L1；更老的历史不自动重蒸" },
 
   // ===== 自动化 =====
   "auto.enabled":         { type: "boolean", def: true, label: "自动化总开关", group: "自动化", hot: true, tier: "basic" },
@@ -103,6 +106,8 @@ const SCHEMA = {
       // 每天清理：回收站到期彻底删除（恒定执行）+ 按下面五个清理开关删除异常记忆。
       // 五个开关全关时只做回收站清理，不做全库扫描（零额外成本）
       cleanup: { enabled: true, daily: "11:20" },
+      // 每周只做体检 + 生成计划，不自动改历史数据；apply 必须人工确认
+      governance: { enabled: true, weekly: 1, weeklyTime: "11:40" },
     },
     label: "任务开关与节奏",
     desc: "默认开：深度勤快全开模式；各任务节奏独立自定义生效",
@@ -120,6 +125,15 @@ const SCHEMA = {
   "cleanup.autoDeleteError":      { type: "boolean", def: false, label: "自动清理报错记忆", group: "清理", hot: true, tier: "advanced", desc: "文件存在但读取失败（权限/损坏）的记忆：整份移入回收站" },
   "cleanup.autoDeleteConflict":   { type: "boolean", def: false, label: "自动清理冲突记忆", group: "清理", hot: true, tier: "advanced", desc: "同步冲突未裁决的记忆：整份移入回收站并清掉冲突记录（每日记录类多节文件保守跳过）" },
   "cleanup.autoDeleteInvalid":    { type: "boolean", def: false, label: "自动清理无效记忆", group: "清理", hot: true, tier: "advanced", desc: "内容为空壳、进不了索引的文件（迁移/删除后的残骸）：整份移入回收站" },
+
+  // ===== 存量治理（只读体检 + 手动执行，可回滚；不自动删任何文件） =====
+  "governance.maxL2PerProject": { type: "number", def: 120, min: 20, max: 5000, label: "单项目 L2 封顶条数", group: "治理", hot: true, tier: "advanced", desc: "超过上限的 L2 只做本机侧表归档，不删文件；0/关闭请用治理页" },
+  "governance.nearThreshold":   { type: "number", def: 0.8, min: 0.5, max: 1, step: 0.05, label: "L2 标题近重复阈值", group: "治理", hot: true, tier: "advanced", desc: "字面 bigram 相似度；越高越保守" },
+  "governance.scanNearCap":     { type: "number", def: 1500, min: 10, max: 5000, label: "单项目体检比对上限", group: "治理", hot: true, tier: "internal", desc: "防止超大项目把体检拖慢" },
+  "governance.planTtlHours":    { type: "number", def: 24, min: 1, max: 168, label: "治理计划有效期（小时）", group: "治理", hot: true, tier: "internal", desc: "过期后必须重新体检，避免拿旧名单误伤" },
+  "l1.cold.coldMaxBytes":       { type: "number", def: 300, min: 80, max: 5000, label: "短日志冷存字节上限", group: "治理", hot: true, tier: "advanced", desc: "小于该值的 daily 才可能进入冷存" },
+  "l1.cold.coldMinAgeDays":     { type: "number", def: 90, min: 7, max: 3650, label: "短日志冷存最小年龄（天）", group: "治理", hot: true, tier: "advanced" },
+  "l1.cold.coldMaxImportance":  { type: "number", def: 3, min: 1, max: 5, label: "短日志冷存最高重要度", group: "治理", hot: true, tier: "advanced", desc: "重要度高于该值的短日志不冷存" },
 
   // 待确认收件箱的自动确认三开关：开启后对应建议入队即按推荐执行，不再进收件箱等人。
   // 开启即全自动：不按置信度筛选，任何置信度的建议都按推荐处理。
@@ -167,6 +181,7 @@ const SCHEMA = {
   "dedup.l4.minCandidateScore": { type: "number", def: 0.62, min: 0, max: 1, step: 0.01, label: "L4 触发最低候选分", group: "去重", hot: true, tier: "advanced" },
   "dedup.l4.autoUpdateThreshold": { type: "number", def: 0.8, min: 0, max: 1, step: 0.01, label: "L4 UPDATE 自动执行置信", group: "去重", hot: true, tier: "advanced" },
   "dedup.l4.batchSize":         { type: "number", def: 20, min: 1, max: 50, label: "L4 单批条数", group: "去重", hot: true, tier: "internal" },
+  "dedup.scanLimit":             { type: "number", def: 500, min: 10, max: 10000, label: "每轮巡检上限", group: "去重", hot: true, tier: "internal", desc: "从最老的 pending 开始扫，避免新条目永远排不上" },
   "dedup.duplicateIdentityTypes": { type: "multiselect", def: ["incident", "fix", "daily", "log"], options: ["incident", "fix", "daily", "log", "note", "session"], label: "允许同身份多条目的类别", group: "去重", hot: true, tier: "advanced" },
   "dedup.pendingWarnThreshold": { type: "number", def: 50, min: 1, max: 999, label: "队列积压告警阈值", group: "去重", hot: true, tier: "advanced" },
 
@@ -242,7 +257,7 @@ function cloneDefault(v) {
 // 自动化任务的默认执行时间（调度器与 schema 各写了一份，此处做一致性归口）。
 // 2026-10-08 起默认排在 11:00~12:00 窗口依次跑：失效判定 11:00 → L2 蒸馏 11:10 → 异常清理 11:20；
 // 去重合并/人格画像：周一 11:00 / 11:10。与 scheduler.cjs 的 TASK_DEFS 保持一致。
-const TASK_DEFAULT_TIMES = { supersede: "11:00", distill: "11:10", consolidate: "11:00", profile: "11:10", cleanup: "11:20" };
+const TASK_DEFAULT_TIMES = { supersede: "11:00", distill: "11:10", consolidate: "11:00", profile: "11:10", cleanup: "11:20", governance: "11:40" };
 const TASK_DEFAULT_WEEKLY = { consolidate: 1, profile: 1 }; // 周一
 
 /**

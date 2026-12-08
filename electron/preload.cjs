@@ -337,6 +337,11 @@ const ALLOWED_COMMANDS = new Set([
   "memory_profile_save",
   "memory_health_run",
   "memory_health_get",
+  "memory_governance_status",
+  "memory_governance_scan",
+  "memory_governance_plan",
+  "memory_governance_apply",
+  "memory_governance_rollback",
   "memory_review_list",
   "memory_review_resolve",
   // ===== 记忆中枢：WebDAV 同步 =====

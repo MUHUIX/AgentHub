@@ -40,6 +40,10 @@ function isLocalOnly(rel, localOnly) {
 function shouldSkip(rel, localOnly) {
   if (isLocalOnly(rel, localOnly)) return true;
   const segs = rel.split("/");
+  // 报告是本地统计/审计产物，不是记忆事实源；整目录同步只会让包变大并制造无意义冲突。
+  if (segs[0] === "reports") return true;
+  // 画像历史快照同理：只同步当前 profile/*.md，不同步 .history 里的旧版本。
+  if (segs[0] === "profile" && segs.includes(".history")) return true;
   if (segs.some((s) => EXCLUDE_DIRS.includes(s))) return true;
   const base = segs[segs.length - 1];
   if (EXCLUDE_FILES.includes(base)) return true;

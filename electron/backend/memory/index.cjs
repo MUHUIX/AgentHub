@@ -36,6 +36,7 @@ const { MemoryTasks } = require("./tasks.cjs");
 const { MemoryScheduler, TASK_DEFS } = require("./scheduler.cjs");
 const { MemorySync } = require("./sync.cjs");
 const { DedupEngine } = require("./dedup.cjs");
+const { MemoryGovernance } = require("./governance.cjs");
 const { ImportEngine, migrateLegacySources } = require("./import/engine.cjs");
 const { LlmClient } = require("./llm/client.cjs");
 const agents = require("./agents.cjs");
@@ -60,6 +61,7 @@ let providers = null;
 let llm = null;
 let tasksRunner = null;
 let scheduler = null;
+let governance = null;
 let syncer = null;
 let dedupEngine = null;
 let importer = null;
@@ -276,6 +278,7 @@ function init() {
     gatewayResolver: () => gatewayProbe(),
   });
   dedupEngine = new DedupEngine({ service, client: providers.client, emit });
+  governance = new MemoryGovernance({ service, getConfig: () => service.flat(), emit });
   tasksRunner = new MemoryTasks({ service, client: providers.client, emit, rootDir });
   scheduler = new MemoryScheduler({
     service,
@@ -286,6 +289,7 @@ function init() {
   // 任务实现（tasks.cjs）把真实进度（i/N 或阶段）交回调度器，由调度器统一更新 running 快照并广播
   tasksRunner.onProgress = (percent, phase) => scheduler.progress(percent, phase);
   scheduler.dedup = dedupEngine;
+  scheduler.governance = governance;
   scheduler.verifyHook = () => reconcileAgents();
   scheduler.loadHistory();
   importer = new ImportEngine({
@@ -427,6 +431,7 @@ async function shutdown() {
   scheduler = null;
   syncer = null;
   dedupEngine = null;
+  governance = null;
   importer = null;
   access = null;
   booted = false;
@@ -671,15 +676,15 @@ function register(ipcMain) {
   // ===== 记忆读写 =====
   ipcMain.handle("memory_stats", handle(() => ok(need().stats())));
   ipcMain.handle("memory_list", handle((args) => ok(need().list(args))));
-  ipcMain.handle("memory_get", handle(({ id }) => {
-    const m = need().getById(id);
+  ipcMain.handle("memory_get", handle(({ id, path: relPath }) => {
+    const m = need().getById(id, relPath);
     return m ? ok({ memory: m, related: need().relatedTo(id, 5), timeline: need().timeline(id) }) : fail("记忆不存在");
   }));
   ipcMain.handle("memory_write", handle((args) => need().writeMemory(args)));
-  ipcMain.handle("memory_update", handle(({ id, ...patch }) => need().updateMemory(id, patch)));
-  ipcMain.handle("memory_delete", handle(({ id, purge }) => need().deleteMemory(id, { purge })));
-  ipcMain.handle("memory_pin", handle(({ id, value }) => need().setFlag(id, "pinned", value)));
-  ipcMain.handle("memory_star", handle(({ id, value }) => need().setFlag(id, "starred", value)));
+  ipcMain.handle("memory_update", handle(({ id, path: relPath, ...patch }) => need().updateMemory(id, patch, relPath)));
+  ipcMain.handle("memory_delete", handle(({ id, path: relPath, purge }) => need().deleteMemory(id, { purge, relPath })));
+  ipcMain.handle("memory_pin", handle(({ id, path: relPath, value }) => need().setFlag(id, "pinned", value, relPath)));
+  ipcMain.handle("memory_star", handle(({ id, path: relPath, value }) => need().setFlag(id, "starred", value, relPath)));
   ipcMain.handle("memory_recent", handle((args) => ok({ rows: need().recent(args) })));
   ipcMain.handle("memory_heatmap", handle(({ days }) => ok({ days: need().heatmap(days) })));
   ipcMain.handle("memory_tags", handle(() => {
@@ -1098,6 +1103,27 @@ function register(ipcMain) {
     const raw = service && service.index ? service.index.getMeta("mem_health_report") : null;
     if (!raw) return ok({ report: null });
     try { return ok({ report: JSON.parse(raw) }); } catch { return ok({ report: null }); }
+  }));
+  // ===== 记忆治理（存量体检 / 手动 apply / 回滚） =====
+  ipcMain.handle("memory_governance_status", handle(() => {
+    if (!governance) throw new Error("治理模块未装载");
+    return ok(governance.status());
+  }));
+  ipcMain.handle("memory_governance_scan", handle(() => {
+    if (!governance) throw new Error("治理模块未装载");
+    return ok(governance.scan({ persist: true }));
+  }));
+  ipcMain.handle("memory_governance_plan", handle(() => {
+    if (!governance) throw new Error("治理模块未装载");
+    return ok(governance.plan());
+  }));
+  ipcMain.handle("memory_governance_apply", handle(({ planId, stages }) => {
+    if (!governance) throw new Error("治理模块未装载");
+    return governance.apply(planId, stages);
+  }));
+  ipcMain.handle("memory_governance_rollback", handle(({ runId }) => {
+    if (!governance) throw new Error("治理模块未装载");
+    return governance.rollback(runId);
   }));
   ipcMain.handle("memory_profile_get", handle(() => {
     // 读取前自愈兜底：若本地文件因版本更新或仓库重置缺失，自动从全局持久缓存恢复

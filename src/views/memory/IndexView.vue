@@ -25,6 +25,7 @@ import * as api from "../../api/ipc";
 import { formatInteger, timeAgo } from "../../composables/useFormat";
 import MemHelp from "../../components/memory/MemHelp.vue";
 import SearchDebugPanel from "../../components/memory/SearchDebugPanel.vue";
+import GovernancePanel from "../../components/memory/GovernancePanel.vue";
 
 const app = useAppStore();
 const mem = useMemoryStore();
@@ -137,6 +138,9 @@ watch(active, (v) => {
         <span class="v">{{ sizeKb(mem.index?.walBytes || 0) }}</span>
       </div>
     </div>
+
+    <!-- 存量治理：只读体检 + 手动执行 + 回滚（老用户升级后先跑这里） -->
+    <GovernancePanel />
 
     <!-- 检索调试台（含 digest 概览预览）：排查「该搜到的没搜到」，默认收起；
          组件与「记忆浏览」搜索空态的入口共用同一份实现（SearchDebugPanel） -->

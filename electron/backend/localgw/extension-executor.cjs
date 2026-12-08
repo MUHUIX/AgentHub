@@ -58,14 +58,21 @@ function createExtensionExecutor({ pool, poolService, onSuccess = () => {}, onFa
     }
     signal?.throwIfAborted();
     attemptLedger?.assertAvailable();
-    // Probe preserves the old read-only selection: accountPlan, no lastUsed update.
-    // 积分优先模式下 pinAccountId 是网关已经定好的号：仍然走 pickAccount 以保留
-    // 「余额耗尽自动标 exhausted / 更新 lastUsed」的既有副作用，只是优先取它。
-    const account = probe
-      ? pool.accountPlan(ref.channel, undefined, excludeAccounts, 0, model).find(row => row.eligible)?.account
-      : pool.pickAccount(ref.channel, undefined, excludeAccounts, 0, model, pinAccountId,
-        { allowSqueeze: lgwConfig.get().routing.allowSqueeze === true, forcePreferred: pinForced === true });
-    if (!account) throw failure("NO_ACCOUNT", "渠道当前无可用账号", { status: 503, scope: "invocation", replay: "safe" });
+    // 派号失败必须带原因（与标准链同一判据）：都忙与真没号在上层的处置相反。
+    const squeezeOpt = { allowSqueeze: lgwConfig.get().routing.allowSqueeze === true, forcePreferred: pinForced === true };
+    let account = null, blockedCode = "";
+    if (probe) {
+      const rows = pool.accountPlan(ref.channel, undefined, excludeAccounts, 0, model);
+      account = rows.find(row => row.eligible)?.account || null;
+      blockedCode = account ? "" : (require("../../proxy/account-plan.cjs").soleBlockCode(rows) || "no_account_at_all");
+    } else {
+      // 积分优先模式下 pinAccountId 是网关已经定好的号：仍然走带原因的选号以保留
+      // 「余额耗尽自动标 exhausted / 更新 lastUsed」的既有副作用，只是优先取它。
+      const picked = pool.pickAccountWithReason(ref.channel, undefined, excludeAccounts, 0, model, pinAccountId, squeezeOpt);
+      account = picked.account;
+      blockedCode = picked.blockedCode;
+    }
+    if (!account) throw failure("NO_ACCOUNT", "渠道当前无可用账号", { status: 503, scope: "invocation", replay: "safe", noAccountCode: blockedCode });
     const ownsLedger = !attemptLedger;
     const ledger = attemptLedger || createAttemptLedger({ limit: Math.min(10, Math.max(1, 1 + attemptsRemaining)), deadlineAt, signal });
     // Only facts for this invocation; never export connection identity or grant

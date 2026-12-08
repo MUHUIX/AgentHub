@@ -340,17 +340,32 @@ function pickEgress(accountId) {
 // 所有条目都被标记不健康时**照样发**（挑最早恢复的那个）：这张表回答的是
 // 「优先绕开谁」，不是「能不能拒了这个请求」。宁可撞一次已知坏的出口，
 // 也不要因为自己的健康判定把一次正常流量变成 502。
-const EGRESS_FAIL_THRESHOLD = 2;     // 连续连接类失败 2 次即摘除
+const EGRESS_FAIL_THRESHOLD = 2;     // 同一观察窗内累计连接类失败 2 次即摘除
 const EGRESS_PROBE_BASE_MS = 30000;  // 摘除后 30s 放回来再试
 const EGRESS_PROBE_CAP_MS = 600000;  // 反复坏则翻倍封顶 10min（不永久拉黑：Clash 会自己重启）
-const egressHealth = new Map();      // item.id → { fails, openUntil, strikes }
+/** 连败的观察窗。"连续"必须落到一个具体时长上才有可判定性：
+ *   · 取 5 分钟，与最短摘除时长（30s）之间留出一个数量级的余量，保证一次偶发失败后
+ *     紧接着的第二次真实失败仍然能凑够阈值、真的把坏出口摘掉；
+ *   · 同时跨窗的两次孤立失败（比如相隔半小时各抖一次）不再累计成摘除——
+ *     那更像链路本身偶发抖动，把出口摘了反而减少可用出口数量。 */
+const EGRESS_FAIL_WINDOW_MS = 300000;
+// item.id → { fails, lastFailAt, openUntil, strikes }
+//   fails/lastFailAt 表达"正在累积连败、尚未摘除"；openUntil 表达"已摘除到何时"（0 = 未摘除）。
+//   ⚠ 这两个状态字段不可混用判据：清理时"未摘除"表现为 openUntil === 0，
+//      它**不是**"已过期"的意思——早先版本用 `openUntil <= now` 统一判过期，
+//      会把刚记上第 1 次连败（openUntil 仍为 0）的条目立刻删掉，
+//      导致 fails 永远停在 1、阈值永不触发，整层健康判定形同虚设。
+const egressHealth = new Map();
 
 /** 记一次连接类失败。返回当前状态供调用方打日志。 */
 function noteEgressFailure(id, now = Date.now()) {
   const key = String(id || "");
   if (!key) return null;
-  const prev = egressHealth.get(key) || { fails: 0, openUntil: 0, strikes: 0 };
-  prev.fails += 1;
+  const prev = egressHealth.get(key) || { fails: 0, lastFailAt: 0, openUntil: 0, strikes: 0 };
+  // 先判"上一次的连败还算不算数"：超出观察窗则本轮从头计，避免相隔很久的偶发抖动被凑成摘除。
+  const stale = prev.fails > 0 && now - (prev.lastFailAt || 0) > EGRESS_FAIL_WINDOW_MS;
+  prev.fails = stale ? 1 : prev.fails + 1;
+  prev.lastFailAt = now;
   if (prev.fails >= EGRESS_FAIL_THRESHOLD) {
     prev.strikes += 1;
     prev.fails = 0;
@@ -381,9 +396,20 @@ function egressHealthView(now = Date.now()) {
   return out;
 }
 
-/** 清理过期项（长跑进程里这张表也必须有人收） */
+/** 清理不再需要占位的条目（长跑进程里这张表也必须有人收）。
+ *  两类可以收走，其余一律保留：
+ *    · 曾被摘除且摘除时刻已过 —— 摘除周期结束，连带的 strikes 也一并作废（回到"干净出口"）；
+ *    · 未被摘除、但连败已陈旧（超观察窗，已不可能再凑够阈值）—— 只留无意义的计数徒占条目。
+ *  ⚠ 「未被摘除」的判据是 `openUntil <= 0`，绝不能等同于"已过期"：正在累积连败的条目
+ *    其 openUntil 本就是 0，若一并删掉则 fails 永远数不到阈值，本层摘除能力会静默失效。 */
 function pruneEgressHealth(now = Date.now()) {
-  for (const [id, hit] of egressHealth) if (hit.openUntil <= now) egressHealth.delete(id);
+  for (const [id, hit] of egressHealth) {
+    if (hit.openUntil > 0) {
+      if (hit.openUntil <= now) egressHealth.delete(id);
+    } else if (now - (hit.lastFailAt || 0) > EGRESS_FAIL_WINDOW_MS) {
+      egressHealth.delete(id);
+    }
+  }
 }
 
 // ===== dispatcher 缓存（LRU）=====

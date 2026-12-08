@@ -18,6 +18,9 @@ const store = require("./store.cjs");
 // 「账号状态变化」事件（复用 events.cjs 的既有通道），让「解冷却/到点复活」后第一次渲染能
 // 立刻反映，而不是等下一次 credits 刷新才顺带看见（审查整改 F15）。
 const events = require("./events.cjs");
+// 冷却原因等出向文案按码点截断：这些串会拼上上游原文（可能含 emoji / 生僻字），
+// 从代理对中间切断会把孤立半字符写进库，显示与匹配都会坏掉。
+const { truncateText } = require("../text-truncate.cjs");
 
 /** 「即将到期」窗口（天）：设置页可调，index.cjs 出号池视图前按 settings().expiringSoonDays 灌入。
  *  放本模块的模块级变量（仿 store.usageRetentionDays），避免让热路由模块依赖 config。
@@ -74,11 +77,46 @@ function decoratePackageStates(packages, now) {
   }));
 }
 
+/** 冷却时刻的天花板。
+ *  `coolAccountMs` / `coolAccountModel` 接收的是**外部上报值**（渠道给的 retryAfter 换算来的
+ *  绝对时刻），一次字段异常或一处换算 bug 就能把它写成几乎永久的未来：状态判定靠
+ *  `cool_until <= now` 才复活，而这类状态是持久化的、跨重启存活，用户唯一出路是手点
+ *  「解除冷却」——但那个按钮的语义是"我确认这号还能用"，用户无从判断眼前这个其实是异常值。
+ *  内部各层退避（次日 04:00 锚点、2h 风控、60s 限流、模型级指数退避的 cap）都是自算值、
+ *  自带上限，不经过这里，因此本天花板只约束"别人给我们的数"。 */
+const COOL_CEILING_MS = 8 * 24 * 3600 * 1000;   // 8 天
+
+/** 把外部上报的冷却到期时刻夹进可信区间。
+ *  下限：不得早于 now+1s（否则等于当场解除，冷却失去意义）；
+ *  上限：不得晚于 now+天花板。
+ *  NaN / Infinity / 负数 / 非数字都有确定的归一结果，不抛错——冷却本身不该因为一个脏值炸掉请求。 */
+function clampCoolUntil(untilMs, now = Date.now()) {
+  const floor = now + 1000;
+  const raw = Number(untilMs);
+  // 数值型无穷：语义是"上游认为这个号极长时间别再用"，按上限收敛（既给缓冲也不永久钉死）
+  if (raw === Infinity) return now + COOL_CEILING_MS;
+  // 真正的脏值（NaN / undefined / null / 非数字串）：落最短冷却，
+  // 与加天花板之前的行为逐字一致——不因一个读不懂的值改变冷却长度
+  if (!Number.isFinite(raw)) return floor;
+  return Math.min(Math.max(raw, floor), now + COOL_CEILING_MS);
+}
+
+/** 冷却是否已到期（读取侧判定，**只影响判定、绝不回写数据库**）。
+ *  超出天花板的历史值按"已到期"处理：要么当初写入的就是异常远值，要么这号已经等了远超
+ *  任何合理期限——两种情况下"继续等下去"这个承诺本身都已不可信，放它回来比继续钉死更负责。
+ *  不在这里回写是刻意的：解除冷却必须走 setAvailable 唯一入口（见文件内 F3 约束），
+ *  自动改写等于替用户做了他没确认的决定。 */
+function coolExpired(coolUntil, now) {
+  if (!coolUntil) return false;
+  if (coolUntil - now > COOL_CEILING_MS) return true;
+  return coolUntil <= now;
+}
+
 /** 派生有效状态：cooling 到期自动回 online；exhausted 到次日 04:00 后给复活机会。
  *  只返回派生状态，不落库——落库时机由调用方 poolAccounts 统一收，避免双写 */
 function effectiveStatus(acc, now) {
   now = now || Date.now();
-  if (acc.status === "cooling" && acc.cool_until && acc.cool_until <= now) return "online";
+  if (acc.status === "cooling" && coolExpired(acc.cool_until, now)) return "online";
   if (acc.status === "exhausted" && acc.cool_until && acc.cool_until <= now) return "online";
   return acc.status;
 }
@@ -140,11 +178,15 @@ function accountPlan(channel, strategy, excludeIds, maxInFlight, model) {
  *  前三条是「等了也没用」，后三条是「需要人介入」，强试只会白打一次上游并续期风控窗口。 */
 function forcable(row) {
   if (!row || row.eligible) return false;
-  switch (row.reason) {
-    case "本轮已尝试":
-    case "该账号模型冷却中":
+  // 判据走结构化码。若拿到的是不带 code 的旧行形态，再由中文文案反查一次码——
+  // 目的是让同一判据在两种数据形态下结论一致，而不是悄悄退化成 default→false 少放号。
+  const codes = require("./account-plan.cjs").BLOCK_CODES;
+  const code = row.code || codes[row.reason] || "other";
+  switch (code) {
+    case "tried_this_round":
+    case "model_cooled":
       return true;
-    case "账号非在线状态":
+    case "status":
       return row.account && row.account.status === "cooling";
     default:
       return false;
@@ -165,12 +207,13 @@ function forcable(row) {
  *  三级选路的第二级「全忙时按余量挤占」（upstream/rotate.rs）——没有任何可用号时，
  *  从「仅因并发已满被挡」的账号里挑超额最小的强塞一个，宁可多占一格也不直接 503。
  *  只挤并发档：冷却/耗尽/无凭据是「等了也没用」的状态，不参与挤占。 */
-function pickAccount(channel, strategy, excludeIds, maxInFlight, model, preferredId, opts) {
+function pickAccountResult(channel, strategy, excludeIds, maxInFlight, model, preferredId, opts) {
   const squeeze = opts && opts.allowSqueeze === true;
   const forcePreferred = opts && opts.forcePreferred === true;
   const rows = accountPlan(channel, strategy, excludeIds, maxInFlight, model);
   for (const r of rows) {
-    if (r.reason === "余额耗尽" || r.reason === "余额已过期") {
+    // 走结构化码而不是中文字面量比较（理由见 account-plan.cjs 的 BLOCK_CODES）
+    if (r.code === "no_balance" || r.code === "balance_expired") {
       store.updateAccount(r.account.id, { status: "exhausted", coolUntil: nextDay4AM(), coolReason: `${r.reason}，已自动切换` });
     }
   }
@@ -185,18 +228,40 @@ function pickAccount(channel, strategy, excludeIds, maxInFlight, model, preferre
   if (!row && squeeze) {
     let best = null;
     for (const r of rows) {
-      if (r.reason !== "账号并发已满") continue;
+      if (r.code !== "concurrency") continue;
       const over = (Number(r.inFlight) || 0) - (Number(r.limit) || 0);
       if (!best || over < best.over) best = { row: r, over };
     }
     row = best && best.row;
   }
-  if (!row) return null;
+  // blockedCode：拿不到号时"为什么拿不到"。必须区分"这家此刻满了、等一下就有"
+  // 与"这家真没号了"——前者的正确处置是等待或让位，后者的正确处置才是整条排除本轮不再选它。
+  // 改造前两者都表现为 accountId 为空，于是繁忙但健康的高吞吐渠道会在负载峰值时被整条摘掉，
+  // 流量反而挤给冷闲渠道（越忙的渠道越先被排除，是一种反向的负载分配）。
+  if (!row) return { account: null, blockedCode: require("./account-plan.cjs").soleBlockCode(rows) || "no_account_at_all" };
   const picked = row.account;
   const now = Date.now();
   memLastUsed.set(picked.id, now);
   picked.lastUsed = now;
-  return picked;
+  return { account: picked, blockedCode: "" };
+}
+
+/**
+ * 带阻塞原因的选号。返回 `{account, blockedCode}`：
+ *   · account 非空 → 正常派号，blockedCode 为 ""；
+ *   · account 为空 → blockedCode 说明为什么：`concurrency`（都忙）/ `tried_this_round` /
+ *     `model_cooled` / `no_credential` / `no_balance` / `balance_expired` / `status` /
+ *     `no_account_at_all`（这渠道根本没号）/ `mixed`（原因不一致，不可聚合表述）。
+ */
+function pickAccountWithReason(channel, strategy, excludeIds, maxInFlight, model, preferredId, opts) {
+  return pickAccountResult(channel, strategy, excludeIds, maxInFlight, model, preferredId, opts);
+}
+
+/** 兼容既有调用方的原签名：只返回账号对象，拿不到就是 null。
+ *  需要知道"为什么拿不到"的调用方请改用 pickAccountWithReason——不要在这里塞属性，
+ *  那会让 `if (!account)` 这类既有判空写法的行为变得难以推理。 */
+function pickAccount(channel, strategy, excludeIds, maxInFlight, model, preferredId, opts) {
+  return pickAccountResult(channel, strategy, excludeIds, maxInFlight, model, preferredId, opts).account;
 }
 
 /** 次日 04:00（402 积分耗尽的长冷却点，对齐 HardCredit） */
@@ -252,7 +317,9 @@ function coolAccountModel(accId, model, untilMs, reason, opts) {
     store.upsertModelCooldown(accId, lowerModel, until, reason);
     return;
   }
-  modelCool.set(key, { until: untilMs, reason: reason || "" });
+  // 非退避分支接收的同样是外部/上层算出的绝对时刻，统一过天花板；
+  // 上面的 backoff 分支是自算增量（base·2^n 且已被 cap 封顶），不经此处，保持原样。
+  modelCool.set(key, { until: clampCoolUntil(untilMs), reason: reason || "" });
   store.upsertModelCooldown(accId, lowerModel, untilMs, reason);
 }
 
@@ -261,7 +328,10 @@ function isModelCooled(accId, model) {
   ensureModelCoolHydrated();
   const hit = modelCool.get(modelCoolKey(accId, model));
   if (!hit) return false;
-  if (hit.until <= Date.now()) {
+  // 用 coolExpired 而不是裸比时间：本次修复前写入库里的异常远值必须也能被判到期，
+  // 否则写入侧的天花板管不到存量数据，号×模型会一直冷却到天荒地老。
+  // 判到期后走既有的清内存 + 清库分支，顺带把这批脏数据回收掉。
+  if (coolExpired(hit.until, Date.now())) {
     modelCool.delete(modelCoolKey(accId, model));
     store.deleteModelCooldowns(accId, String(model).toLowerCase());
     return false;
@@ -309,9 +379,17 @@ function coolAccountMs(id, untilMs, detail, opts) {
   let msg = typeof detail === "string" ? detail : "";
   if (opts && opts.soft && opts.streak) {
     const ms = Math.max(0, (Number(untilMs) || 0) - Date.now());
-    msg = `${msg}${msg ? " " : ""}(软限流 #${opts.streak}，退避 ${Math.round(ms / 1000)}s)`.slice(0, 400);
+    msg = truncateText(`${msg}${msg ? " " : ""}(软限流 #${opts.streak}，退避 ${Math.round(ms / 1000)}s)`, 400);
   }
-  store.updateAccount(id, { status: "cooling", coolUntil: Math.max(Number(untilMs) || 0, Date.now() + 1000), coolReason: msg });
+  // 外部上报的绝对时刻必须过天花板（判据与理由见 COOL_CEILING_MS 处注释）
+  const now = Date.now();
+  const raw = Number(untilMs);
+  if (Number.isFinite(raw) && raw - now > COOL_CEILING_MS) {
+    // 被夹取过要在原因里如实说明：静默改小会让人以为上游真只要求等到上限时刻，
+    // 从而掩盖了一处真实存在的数据异常（上游字段或渠道换算的 bug）。
+    msg = `${msg}${msg ? " " : ""}(上游恢复时间超出上限，已夹到 ${Math.round(COOL_CEILING_MS / 86400000)} 天)`;
+  }
+  store.updateAccount(id, { status: "cooling", coolUntil: clampCoolUntil(untilMs, now), coolReason: truncateText(msg, 400) });
 }
 
 // ===== 并发租约 / 防惊群 / 软限流指数 / 会话判定计数（内存态） =====
@@ -449,7 +527,9 @@ function accountModelCool(id) {
   const out = [];
   for (const [k, v] of modelCool) {
     if (!k.startsWith(prefix)) continue;
-    if (v.until <= now) continue;
+    // 与 isModelCooled 同一判据：超出上限的存量脏值不再显示为"冷却中"，
+    // 否则号池详情会一直挂着一个永不结束的模型冷却，与选号侧的实际行为不一致
+    if (coolExpired(v.until, now)) continue;
     out.push({ model: k.slice(prefix.length), until: v.until, reason: v.reason || "" });
   }
   return out;
@@ -479,8 +559,10 @@ function poolSummary(channel) {
 }
 
 module.exports = {
-  effectiveStatus, deriveAccountCredits, decoratePackageStates, setExpiringSoonDays, expiringSoonMs, poolAccounts, accountPlan, pickAccount, coolAccount, coolAccountMs,
+  effectiveStatus, deriveAccountCredits, decoratePackageStates, setExpiringSoonDays, expiringSoonMs, poolAccounts, accountPlan, pickAccount, pickAccountWithReason, pickAccountResult, forcable, coolAccount, coolAccountMs,
   coolAccountModel, isModelCooled, accountModelCool, poolSummary, nextDay4AM,
+  // 冷却天花板的三个判据对外可见：自测要直接钉住它们，且视图层若需展示"已夹取"也无需另算一份
+  COOL_CEILING_MS, clampCoolUntil, coolExpired,
   acquireAccount, releaseAccount, inFlightCount, softBackoffMs, noteSessionDead, noteServerError, noteSuccess,
   releaseCool, updateStatus, zeroBalanceUsable, setCooldownTunables,
 };

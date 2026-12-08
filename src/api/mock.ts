@@ -1611,7 +1611,35 @@ export const mock = {
       case "memory_costs_estimate":
         return { estimates: { extract: "每批 20 条约 800 token", distill: "每项目约 3,000 token", profile: "每次约 8,000 token" } };
       case "memory_stats":
-        return { total: MEM_ROWS.length, projects: 2, today: 2, yesterday: 1, pending: 3, l2: 2, agents: 1, indexBytes: 1560000, llmToday: 12340, llmCalls: 412 };
+        return { total: MEM_ROWS.length, activeTotal: MEM_ROWS.length, projects: 2, today: 2, yesterday: 1, pending: 3, l2: 2, agents: 1, indexBytes: 1560000, llmToday: 12340, llmCalls: 412, cold: 0, archived: 0 };
+      case "memory_governance_status":
+        return { ok: true, writable: true, quick: { layers: { l1: 12, l2: 4, total: 16 }, active: { l1: 12, l2: 4, total: 16 }, ratio: 0.33, repair: { rows: 0, cold: 0, archived: 0 } }, lastScan: null, lastPlan: null, lastRun: null };
+      case "memory_governance_scan":
+        return {
+          generatedAt: new Date().toISOString(), ratio: 0.33,
+          layers: { l1: 12, l2: 4, total: 16 }, active: { l1: 12, l2: 4, total: 16 },
+          pending: { l1: 2, l2: 1, total: 3 },
+          noise: { count: 1, sample: [{ id: MEM_ROWS[0].id, title: MEM_ROWS[0].title, path: MEM_ROWS[0].path }] },
+          exact: { groups: 1, rows: 2, sample: [] }, near: { clusters: 0, rows: 0, threshold: 0.8, sample: [] },
+          cold: { count: 0, sample: [] },
+          cap: { maxPer: 120, projectsOver: 0, wouldArchive: 0, samples: [] },
+          profile: { count: 0 }, glossary: { groups: 0, rows: 0 },
+          evidence: { withEvidence: 4, sets: 4, maxReuse: 1, suspicious: 0 },
+        };
+      case "memory_governance_plan":
+        return { id: "gov_preview", createdAt: new Date().toISOString(), expiresAt: Date.now() + 86400000, defaultStages: ["noise", "profile", "exact", "near", "cold", "cap", "pending"], stages: [
+          { id: "noise", title: "归档提示词/工具回显噪声", count: 1, default: true, note: "侧表标记，不删文件" },
+          { id: "profile", title: "把画像文件移出记忆索引", count: 0, default: true, note: "画像仍是派生视图" },
+          { id: "exact", title: "归档 L2 完全重复", count: 1, default: true, note: "每组留 1 条" },
+          { id: "near", title: "归档 L2 标题近重复", count: 0, default: true, note: "字面相似" },
+          { id: "cold", title: "冷存 90 天前短日志", count: 0, default: true, note: "只冷存不删除" },
+          { id: "cap", title: "L2 每项目封顶 120 条", count: 0, default: true, note: "超出侧表归档" },
+          { id: "pending", title: "清理历史 pending 欠账", count: 3, default: true, note: "只改标记" },
+        ] };
+      case "memory_governance_apply":
+        return { ok: true, runId: "gov_preview_run", counts: { noise: 1, exact: 1, pending: 3 }, errors: [], fresh: {} };
+      case "memory_governance_rollback":
+        return { ok: true, restored: 2, skipped: [] };
       case "memory_list": {
         // 与真实后端同口径的筛选+分页：预览环境若不模拟，筛选/分页/边界 bug 在浏览器里全不可见
         let rows = [...MEM_ROWS] as Record<string, unknown>[];

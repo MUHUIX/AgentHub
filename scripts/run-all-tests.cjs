@@ -63,6 +63,31 @@ const EXTRA_FILES = [
   "tools/usage-alias-merge-selftest.cjs",
   // 本地网关原地重发策略：旋钮边界、429/证书/预算排除面、插件错误码归一表回归
   "tools/localgw-retry-policy-selftest.cjs",
+  // ── 以下 6 个为 2026-12 上游增量对照整改的判据回归，全部纯离线、不触网不触库 ──
+  // 出口健康状态机：连败累积不得被清理误删（阈值判据的唯一守门人）
+  "tools/netproxy-egress-health-selftest.cjs",
+  // 失败作用域单源：链路故障不得算到账号头上（记账与重发两侧共用一张表）
+  "tools/localgw-failure-scope-selftest.cjs",
+  // 内容拒答归因分档：拒答不是模型故障，不得钉死账号×模型或放弃换号
+  "tools/localgw-refusal-attribution-selftest.cjs",
+  // 冷却时长天花板：外部上报的恢复时刻不得把账号永久冻死
+  "tools/pool-cool-ceiling-selftest.cjs",
+  // 出向字符串按码点截断：不得在错误上报路径上产出孤立代理项
+  "tools/text-truncate-selftest.cjs",
+  // 插件子进程环境变量最小权限：云凭据在任何放行组合下都不得抵达插件
+  "tools/plugin-env-selftest.cjs",
+  // 请求头申报与权限授予的对应关系：清单里明写的头不能因为开关拿不到而静默不投递
+  "tools/plugin-header-permission-selftest.cjs",
+  // 非对话端点准入：必须先过闸再读体（顺序反了限流即失去一半意义，且只有源码断言能抓）
+  "tools/localgw-light-endpoint-admission-selftest.cjs",
+  // 选号阻塞原因码：中文文案不得再当判据；"都忙"与"真没号"必须可区分（反向负载分配的根因）
+  "tools/account-block-code-selftest.cjs",
+  // 运行时版本声明与容器停机宽限的一致性（错了不会立刻报：桌面永远正常，只在部署面炸）
+  "tools/gateway-runtime-consistency-selftest.cjs",
+  // 密钥并发「0=不限制」四处同源（后端改了但落库或前端拦住，功能就等于不存在）
+  "tools/key-concurrency-unlimited-selftest.cjs",
+  // 签到到账核对：只看响应自述会把"接口成功但未入账"记成成功，且核对绝不能反过来误判真实成功
+  "tools/autoclaw-checkin-verify-selftest.cjs",
   // 页面可达性：MODULES 声明 ↔ App.vue 挂载块必须一一对应。
   // 为什么值得进闸（而不是只留在 tools/ 里当手动脚本）：本仓库没有路由库，一个页能不能打开
   // 由两份清单共同决定，vue-tsc 对模板字符串一条都抓不到。本轮新增三个容器板块 + 两个隐藏
@@ -85,16 +110,22 @@ if (!targets.length) {
 // ProxyModelsView.vue / ProxyProvidersView.vue / server.cjs 等）。这些不是本次审查整改的回归，
 // 是「测试资产未随业务下线同步清理」的历史债。把它们记入 KNOWN_FAILING 让护仓闸跑其余测试，
 // 并在此处留下明确提示：任何新增失败都不能进这个清单。
+//
+// ⚠ 这份名单的固有风险是「只进不出」：脚本被修好后若忘记摘除，它会以"已知失败"的身份
+//   继续存在，白拿的豁免会一直掩盖它真实状态。因此下方在汇总处会反过来提示可摘除项，
+//   新增条目的门槛也应远高于删除条目。
+//
+// 已从本名单摘除（2026-12-08，判据已随链路迁移重建并各自独立验证通过）：
+//   - test-model-hint.cjs         → 判据迁至 localgw/model-hint.cjs（未知模型名相近提示）
+//   - test-concurrency-message.cjs → 判据迁至 localgw/concurrency-hint.cjs（全部候选并发满的聚合判定）
 const KNOWN_FAILING = new Set([
   "dev-anthropic-in-test.cjs",
   "dev-ccswitch-test.cjs",
   "dev-responses-in-test.cjs",
   "test-atomic-tmp-pid.cjs",
   "test-bundle-size.cjs",
-  "test-concurrency-message.cjs",
   "test-conv-notes-log.cjs",
   "test-custom-provider.cjs",
-  "test-model-hint.cjs",
   "test-provider-ui.cjs",
   "test-reasoning-effort-off.cjs",
   "test-usage-retention.cjs",
@@ -127,6 +158,15 @@ console.log(`\n共 ${results.length} 个脚本：${results.length - bad.length -
 if (known.length) {
   console.log(`已知资产缺失（转发链路下线遗留，非本次回归）：\n${known.map((x) => `  - ${x.f}`).join("\n")}`);
 }
+// 反向提醒：豁免名单里的脚本这次其实跑通了 → 说明它已被修好，应尽快摘除，
+// 否则它会在"已知失败"的掩护下失去回归价值（名单只进不出是这类机制的固有误用）。
+const revivable = results.filter(x => x.ok && KNOWN_FAILING.has(x.f)).map(x => x.f);
+if (revivable.length) {
+  console.log(`⚠ 以下脚本已被列入豁免名单但本次运行通过，请从 KNOWN_FAILING 中摘除：\n${revivable.map(f => `  - ${f}`).join("\n")}`);
+}
+// 名单里已经不存在于磁盘的条目同样要提示（文件早删了却还挂在名单上，纯属噪音）
+const stale = [...KNOWN_FAILING].filter(f => !results.some(r => r.f === f));
+if (stale.length) console.log(`· 豁免名单中的失效条目（本轮未运行，建议清理）：${stale.join(", ")}`);
 if (bad.length) {
   console.log(`失败清单（必须修复）：\n${bad.map((x) => `  - ${x.f}`).join("\n")}`);
   process.exit(1);

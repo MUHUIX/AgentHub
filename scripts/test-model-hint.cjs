@@ -1,117 +1,93 @@
-/**
- * ============================================================
- *  作者：沐晖
- *  日期：2026-10-22
- *  版权声明：本代码归沐晖所有。
- *    · 禁止滥用本人代码（含用于违法违规、恶意攻击、侵犯他人权益等用途）；
- *    · 禁止在未经本人授权的情况下直接搬运本代码（含复制、转载、用于商业项目）。
- *    此注释为版权与授权声明，禁止删除。
- * ============================================================
- */
-// 反代网关 · 未知模型提示自测（issue #117）
-// 运行：node scripts/test-model-hint.cjs
-// 隔离：APPDATA 指到 mkdtemp 出来的临时目录；端口 19575（与其它闸错开）
-//
-// 背景：用户报「WorkBuddy 里明明有 deepseek4.1，网关却说找不到」。查下来模型确实在目录里
-// （workbuddy_ai 区的 deepseek-v4.1-flash），真正的坑是**名字**——漏后缀、写简写、
-// 分隔符不一致（gpt5 vs gpt-5）。此时原先只回一长串可用模型，人眼在那串里对不上，
-// 用户的第一反应是「网关不支持这个模型」。
-//
-// 现在先给最接近的几个（nearModelIds），再给全量列表。
 "use strict";
-const fs = require("node:fs");
-const os = require("node:os");
+// 未知模型名的相近提示自测。
+//
+// 模型名记错是最高频的误用形态（漏后缀、少一段、只错分隔符、大小写不一致）。
+// 这类请求按原文查不到，若只回一句"未配置"，用户无法区分"网关不支持"与"我打错了"。
+// 本文件钉住提示的判据与边界，其中最重要的是**宁可不说，也不要说错**：
+// 归一后过短就放弃包含判定、无相似项返回空、最多三条、最相近的排前面。
+//
+// 这个能力曾在一次链路迁移中随旧转发模块一起消失，本组断言同时防止它再次静默失踪，
+// 因此除了函数判据，还断言它确实接在网关的未知模型分支上（见文件末尾的结构断言）。
+
 const path = require("node:path");
-const http = require("node:http");
+const fs = require("node:fs");
+const { nearModelIds, modelHintText, LOOSE_MIN_LENGTH, MAX_HINTS } =
+  require("../electron/backend/localgw/model-hint.cjs");
 
-process.env.APPDATA = fs.mkdtempSync(path.join(os.tmpdir(), "agenthub-modelhint-"));
-
-const PORT = 19575;
-
-let pass = 0;
-let failed = 0;
-function ok(cond, msg, got) {
-  if (cond) {
-    pass++;
-    console.log("  \u2713", msg);
-  } else {
-    failed++;
-    console.log("  \u2717", msg, got !== undefined ? `→ got ${JSON.stringify(got).slice(0, 260)}` : "");
-  }
+let pass = 0; let failed = 0;
+function ok(cond, name, detail) {
+  if (cond) { pass += 1; return; }
+  failed += 1;
+  console.log("  ✗ " + name + (detail === undefined ? "" : " — " + JSON.stringify(detail)));
 }
 
-const store = require("../electron/backend/proxy/store.cjs");
-const server = require("../electron/backend/proxy/server.cjs");
+// 覆盖四种典型误写形态的真实目录样本
+const all = [
+  { id: "deepseek-v4.1-flash" },
+  { id: "deepseek-v4-pro" },
+  { id: "claude-sonnet-4.5" },
+  { id: "gpt-5" },
+  { id: "gpt-5-codex" },
+  { id: "kimi-k2.7-code" },
+];
 
-function post(body, headers) {
-  return new Promise((resolve, reject) => {
-    const h = { "content-type": "application/json", "anthropic-version": "2023-06-01", ...(headers || {}) };
-    const req = http.request({ host: "127.0.0.1", port: PORT, path: "/v1/messages", method: "POST", headers: h }, (res) => {
-      let text = "";
-      res.setEncoding("utf8");
-      res.on("data", (c) => (text += c));
-      res.on("end", () => resolve({ status: res.statusCode, text }));
-    });
-    req.setTimeout(15000, () => req.destroy(new Error("请求 15s 无响应")));
-    req.on("error", reject);
-    req.write(JSON.stringify(body));
-    req.end();
-  });
-}
+// ── 1. 四种常见误写都要命中 ───────────────────────────────────
+ok(nearModelIds("deepseek-v4.1", all).join() === "deepseek-v4.1-flash", "漏后缀：deepseek-v4.1 → deepseek-v4.1-flash");
+ok(nearModelIds("claude-sonnet", all).join() === "claude-sonnet-4.5", "少一段：claude-sonnet → claude-sonnet-4.5");
+// 同一前缀的 gpt-5-codex 也算形近项，因此这里断言的是"最相近的排首位"而非"只有一条"；
+// 若要断言唯一命中，用下面的窄目录单独覆盖（避免夹具增删让判据断言变得脆弱）。
+ok(nearModelIds("gpt5", all)[0] === "gpt-5", "只差分隔符：gpt5 → 首位是 gpt-5");
+ok(nearModelIds("gpt5", [{ id: "gpt-5" }, { id: "zzz" }]).join() === "gpt-5", "窄目录下唯一命中 gpt-5");
+ok(nearModelIds("Claude-Sonnet", all).join() === "claude-sonnet-4.5", "大小写不敏感");
 
-(async () => {
-  // ===== ① 形近匹配（纯函数）=====
-  console.log("① 形近匹配（纯函数）:");
-  const all = [{ id: "deepseek-v4.1-flash" }, { id: "claude-sonnet-4.5" }, { id: "gpt-5" }, { id: "kimi-k2.8-preview" }];
-  ok(server.nearModelIds("deepseek-v4.1", all).join() === "deepseek-v4.1-flash", "漏后缀：deepseek-v4.1 → deepseek-v4.1-flash");
-  ok(server.nearModelIds("claude-sonnet", all).join() === "claude-sonnet-4.5", "少一段：claude-sonnet → claude-sonnet-4.5");
-  ok(server.nearModelIds("gpt5", all).join() === "gpt-5", "只差分隔符：gpt5 → gpt-5");
-  ok(server.nearModelIds("Claude-Sonnet", all).join() === "claude-sonnet-4.5", "大小写不敏感");
-  ok(server.nearModelIds("nope-xyz", all).length === 0, "完全不像 → 空（不乱猜）");
-  ok(server.nearModelIds("", all).length === 0, "空串 → 空");
-  ok(server.nearModelIds("model", []).length === 0, "目录为空 → 空");
-  // 短名的误报：归一后 <4 时不做「包含」判定——一个 "a" 会命中目录里所有含 a 的模型，
-  // 三个名额被毫无关系的名字占满，提示反而变成噪音（比不提示更误导）
-  ok(server.nearModelIds("a", [{ id: "a-b" }, { id: "a-c" }, { id: "a-d" }, { id: "a-e" }]).length === 0, "归一后过短（<4）不做包含判定：一个 \"a\" 不该把无关模型全列出来");
-  ok(server.nearModelIds("gpt-5", [{ id: "gpt5" }, { id: "zzz" }]).join() === "gpt5", "归一后完全相同仍命中（只差分隔符的误用照旧提示）");
-  ok(server.nearModelIds("gpt5", [{ id: "gpt5-a" }, { id: "gpt5-b" }, { id: "gpt5-c" }, { id: "gpt5-d" }]).length === 3, "最多只给 3 个（不刷屏）");
-  // 目录顺序随机，不排序时更接近的名字可能被挤在三个名额之外
-  ok(server.nearModelIds("claude-sonnet", [{ id: "claude-sonnet-4.5-20260101" }, { id: "claude-sonnet-4.5" }])[0] === "claude-sonnet-4.5", "更接近的排前面（长度差小者优先）");
+// ── 2. 没把握时绝不乱猜 ───────────────────────────────────────
+ok(nearModelIds("nope-xyz", all).length === 0, "完全不像 → 空（不乱猜）");
+ok(nearModelIds("", all).length === 0, "空串 → 空");
+ok(nearModelIds("model", []).length === 0, "目录为空 → 空");
+ok(nearModelIds(null, all).length === 0, "null 入参不炸");
+ok(nearModelIds(undefined, undefined).length === 0, "两侧都缺省不炸");
 
-  // ===== ② 端到端：真 HTTP 打进真调度核心 =====
-  console.log("\n② 端到端·未知模型提示:");
-  store.open();
-  const gwKey = store.createKey({ name: "modelhint-e2e", route: "auto", dailyQuota: 0, rateLimit: 0 });
-  const SETTINGS = () => ({
-    port: PORT, bind: "127.0.0.1", rateLimitPerMin: 0, concurrency: 8,
-    routeStrategy: "smart", fixedChannel: "", modelOverrides: {}, debugStatus: false,
-    humanizeJitter: false, disabledModels: [], modelFallback: {}, modelAliases: {},
-    channelCooldownMs: 1, channelCooldownCapMs: 1,
-  });
-  const sr = await server.start(SETTINGS);
-  ok(sr.ok === true && sr.port === PORT, "端到端：网关在测试端口起来", sr);
+// ── 3. 归一后过短放弃包含判定，但保留"只差分隔符" ───────────────
+ok(nearModelIds("a", [{ id: "a-b" }, { id: "a-c" }, { id: "a-d" }, { id: "a-e" }]).length === 0,
+  `归一后过短（<${LOOSE_MIN_LENGTH}）不做包含判定：一个 "a" 不该把无关模型全列出来`);
+ok(nearModelIds("gpt-5", [{ id: "gpt5" }, { id: "zzz" }]).join() === "gpt5",
+  "归一后完全相同仍命中（只差分隔符的误用照旧提示）");
+// 边界：刚好到达长度下限时要开始做包含判定
+ok(nearModelIds("deep", all).includes("deepseek-v4.1-flash"), "达到长度下限后包含判定生效");
+ok(nearModelIds("eep", all).length === 0, "低于下限即便形似也不列（避免噪音占满名额）");
 
-  const MSG = (model) => ({ model, max_tokens: 64, stream: false, messages: [{ role: "user", content: "hi" }] });
+// ── 4. 数量与排序 ─────────────────────────────────────────────
+ok(nearModelIds("gpt5", [{ id: "gpt5-a" }, { id: "gpt5-b" }, { id: "gpt5-c" }, { id: "gpt5-d" }]).length === MAX_HINTS,
+  `最多只给 ${MAX_HINTS} 个（不刷屏）`);
+ok(nearModelIds("claude-sonnet", [{ id: "claude-sonnet-4.5-20260101" }, { id: "claude-sonnet-4.5" }])[0] === "claude-sonnet-4.5",
+  "更接近的排前面（长度差小者优先）");
+ok(nearModelIds("k", all).length === 0 && nearModelIds("kimi", all)[0] === "kimi-k2.7-code",
+  "同一目录对不同长度给出不同严格度");
 
-  {
-    const res = await post(MSG("deepseek-v4.1"), { "x-api-key": gwKey.secret });
-    ok(res.status === 400, "未知模型 → 400", res.status);
-    ok(/model_not_found|invalid_request_error/.test(res.text), "错误类型是 model_not_found / invalid_request_error", res.text.slice(0, 160));
-    ok(/相近的模型有：/.test(res.text), "提示里出现「相近的模型有：」", res.text.slice(0, 260));
-    ok(/deepseek-v4\.1-flash/.test(res.text), "形近模型正是 deepseek-v4.1-flash（漏后缀的典型误用）", res.text.slice(0, 260));
-  }
-  {
-    // 完全不像的模型：不该乱猜，但仍要给全量可用列表
-    const res = await post(MSG("zzz-not-a-real-model"), { "x-api-key": gwKey.secret });
-    ok(res.status === 400, "无相似项时仍 400", res.status);
-    ok(!/相近的模型有：/.test(res.text), "没有形近项就不出现「相近的模型有：」（避免噪声）", res.text.slice(0, 200));
-    ok(/可用模型：/.test(res.text), "仍然给出可用模型列表", res.text.slice(0, 200));
-  }
+// ── 5. 畸形目录条目不能被带崩 ─────────────────────────────────
+ok(nearModelIds("gpt-5", [null, undefined, {}, { id: "" }, { id: 123 }, { id: "gpt-5-x" }]).length > 0,
+  "目录含畸形条目时仍能给出提示");
+ok(nearModelIds("gpt-5", [{ id: { nested: 1 } }]).length === 0, "id 是对象时归一为空、不命中");
 
-  console.log(`\n${failed ? "\u2717" : "OK"} 未知模型提示自测：${pass} 项通过，${failed} 项失败`);
-  await server.stopAsync().catch(() => {});
-  process.exit(failed ? 1 : 0);
-})().catch((e) => {
-  console.error("自测异常：", (e && e.stack) || e);
-  process.exit(1);
-});
+// ── 6. 文案形态 ───────────────────────────────────────────────
+const text = modelHintText("deepseek-v4.1", all);
+ok(text.startsWith("相近的模型有："), "文案沿用既有约定「相近的模型有：」", text);
+ok(!text.includes("、") && text.includes("deepseek-v4.1-flash"), "以逗号分隔且含目标模型", text);
+ok(modelHintText("nope-xyz", all) === "", "无相似项 → 空串（调用方据此不加提示）");
+ok(modelHintText("claude", [{ id: "claude-1" }, { id: "claude-2" }, { id: "claude-3" }, { id: "claude-4" }])
+  .split("：")[1].split(", ").length === 3, "文案里最多三条");
+// 提示本身不得把用户原文回显成可疑结构（模型名可来自外部输入）
+ok(modelHintText("deepseek-v4.1", all).length < 200, "提示长度有界", modelHintText("deepseek-v4.1", all).length);
+
+// ── 7. 接入点结构断言（防止"实现了但没接上"，也防止接错分支）──────
+const srvPath = path.join(__dirname, "..", "electron", "backend", "localgw", "server.cjs");
+const srv = fs.readFileSync(srvPath, "utf8");
+ok(/require\("\.\/model-hint\.cjs"\)/.test(srv), "网关未引入本模块（能力会静默失效）");
+ok(/modelHint\(model, models\.list\(snapshot\)/.test(srv), "未知模型分支未接上相近提示");
+ok(/if \(!allowed\) \{[\s\S]{0,240}modelHint\(/.test(srv),
+  "提示必须只在未受限（404）分支给出——受限密钥下给提示会泄露未授权模型的存在性");
+ok(/catch \{[\s\S]{0,80}(提示是附加价值|照常返回原错误)/.test(srv),
+  "取目录失败必须被吞掉，不能把 404 变成 500");
+
+console.log(`\n${failed ? "✗" : "OK"} 未知模型提示自测：${pass} 项通过，${failed} 项失败`);
+process.exit(failed ? 1 : 0);

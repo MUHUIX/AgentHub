@@ -71,11 +71,11 @@ const kpi = computed(() => {
   const s = mem.stats;
   return [
     {
-      label: "记忆总数",
-      value: s ? formatInteger(s.total) : "-",
-      foot: s ? `L2 ${s.l2} 条 · ${s.projects} 个项目` : "",
+      label: "活跃记忆",
+      value: s ? formatInteger(s.activeTotal ?? s.total) : "-",
+      foot: s ? `L2 ${s.l2} 条 · ${s.projects} 个项目${s.cold || s.archived ? ` · 冷存/归档 ${formatInteger((s.cold || 0) + (s.archived || 0))}` : ""}` : "",
       page: "browse",
-      help: "库里全部记忆条数（含每日流水、会话摘要、手写笔记与 AI 蒸馏出的深层记忆）。",
+      help: "当前参与检索与蒸馏的记忆数；冷存/归档仍保留在磁盘，可在「检索与索引 · 存量治理」恢复。",
     },
     {
       label: "已连通 Agent",

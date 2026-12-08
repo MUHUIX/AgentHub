@@ -54,6 +54,12 @@ services:
     # always 会让用户手动 `docker stop` 之后、机器一重启又自启，反而更难理解。
     # ⚠️ 这一度是回归（task-1 整体重写本文件时丢了它，见方案风险 R8），gw-gates 现已有断言盯它
     restart: unless-stopped
+    # 排空预算必须小于容器宽限，否则优雅停机走不完就被 SIGKILL。
+    # 网关内部 DRAIN_TIMEOUT_MS 为 15s（见 gateway/src/index.cjs），Docker 默认宽限只有 10s
+    # → 每次滚动重启都在第 10 秒硬切，正在飞的上游连接、待落盘的记账与子插件进程被一刀带走，
+    # 而停机日志仍会显示"已排空"（那句结论因此不可信）。
+    # 这里给 25s = 15s 排空 + 插件强杀与落盘的余量。
+    stop_grace_period: 25s
     ports:
       # 本地网关（客户端连接）：必须对宿主网络可达，无前缀
       - "${AGENTHUB_PROXY_PORT:-19527}:${AGENTHUB_PROXY_PORT:-19527}"

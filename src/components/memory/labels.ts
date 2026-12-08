@@ -28,6 +28,9 @@ const LABELS: Record<string, string> = {
   dedup: "去重",
   optimize: "提示词优化",
   cleanup: "清理",
+  health: "体检",
+  governance: "治理体检",
+  "index-scan": "索引扫描",
   light: "轻量",
   heavy: "重型",
 };

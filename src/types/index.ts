@@ -1932,11 +1932,14 @@ export type MemoryDetail = MemoryRow & {
 
 export type MemoryStats = {
   total: number;
+  activeTotal?: number;
   projects: number;
   today: number;
   yesterday: number;
   pending: number;
   l2: number;
+  cold?: number;
+  archived?: number;
   agents: number;
   indexBytes: number;
   llmToday: number;

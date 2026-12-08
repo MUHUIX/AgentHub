@@ -91,6 +91,7 @@ const dayRows = ref<MemoryRow[]>([]);
 const trash = ref<{ name: string; trashedAt: number; originPath: string; size: number }[]>([]);
 const drawerOpen = ref(false);
 const drawerId = ref("");
+const drawerPath = ref("");
 /** 新增记忆改为弹窗（原来就地展开一张卡，把列表往下挤） */
 const createOpen = ref(false);
 /** 搜不到时的排查弹层：带上当前搜索词，直接看分词与命中（排障动作回到发生搜索的地方） */
@@ -348,14 +349,15 @@ async function pickDay(day: string) {
   }
 }
 
-function openDrawer(id: string) {
+function openDrawer(id: string, path?: string) {
   drawerId.value = id;
+  drawerPath.value = path || "";
   drawerOpen.value = true;
 }
 
 async function togglePin(row: MemoryRow) {
   try {
-    await api.memoryPin(row.id, !row.pinned);
+    await api.memoryPin(row.id, !row.pinned, row.path);
     row.pinned = !row.pinned;
   } catch (e) {
     ElMessage.error((e as Error).message || "操作失败");
@@ -364,7 +366,7 @@ async function togglePin(row: MemoryRow) {
 
 async function toggleStar(row: MemoryRow) {
   try {
-    await api.memoryStar(row.id, !row.starred);
+    await api.memoryStar(row.id, !row.starred, row.path);
     row.starred = !row.starred;
   } catch (e) {
     ElMessage.error((e as Error).message || "操作失败");
@@ -378,7 +380,7 @@ async function removeRow(row: MemoryRow) {
     return;
   }
   try {
-    await api.memoryDelete(row.id);
+    await api.memoryDelete(row.id, false, row.path);
     ElMessage.success("已移入回收站");
     await load();
     await loadMeta();
@@ -662,7 +664,7 @@ watch(filters, () => {
                   :key="r.id + (r.anchor || '')"
                   :style="{ '--i': i }"
                   :class="{ 'is-new': r.id === mem.lastNewId, 'is-superseded': r.superseded }"
-                  @click="openDrawer(r.id)"
+                  @click="openDrawer(r.id, r.path)"
                 >
                   <td class="mono">
                     <el-tooltip :content="timeAgo(r.created)" placement="top">
@@ -749,7 +751,7 @@ watch(filters, () => {
             <table class="mem-table mem-table-list">
               <thead><tr><th>时间</th><th>标题</th><th>层级</th><th>重要</th><th>Agent</th></tr></thead>
               <tbody>
-                <tr v-for="r in dayRows" :key="r.id + (r.anchor || '')" :class="{ 'is-superseded': r.superseded }" @click="openDrawer(r.id)">
+                <tr v-for="r in dayRows" :key="r.id + (r.anchor || '')" :class="{ 'is-superseded': r.superseded }" @click="openDrawer(r.id, r.path)">
                   <!-- formatDateTime 返回 "MM-DD HH:mm"（恰 11 字符）：取 "HH:mm" 要从第 6 位切（同天列表日期已在标题），slice(11) 会切出空串 -->
                   <td><span class="mem-mono">{{ formatDateTime(r.created).slice(6, 11) }}</span></td>
                   <td>
@@ -827,6 +829,7 @@ watch(filters, () => {
     <MemoryDetailDrawer
       :show="drawerOpen"
       :id="drawerId"
+      :path="drawerPath"
       @close="drawerOpen = false"
       @open="openDrawer"
       @changed="() => { load(); loadMeta(); }"

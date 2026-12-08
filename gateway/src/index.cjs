@@ -224,7 +224,22 @@ if (!HAS_ADMIN_TOKEN && isNonLoopbackHost(ADMIN_BIND)) {
 // （Web 端登录页要据此判断"这是网关托管的 Web UI 还是纯前端预览"，必须无凭据可读）
 const PUBLIC_PATHS = new Set(["/api/livez", "/api/readyz", "/api/capabilities"]);
 const BODY_LIMIT = "4mb";
-const DRAIN_TIMEOUT_MS = 15000;
+// 优雅排空预算。容器形态下它必须**严格小于**编排器给的停机宽限（compose 的 stop_grace_period），
+// 否则排空会在中途被 SIGKILL 截断，而停机日志仍会显示"已排空"——一个不可信的结论
+// 比没有这个结论更糟：运维据此认为优雅停机电源正常，实际每次滚动重启都在硬切。
+// 两者都可经环境变量覆盖（编排器常按部署面统一注入），默认值与 docker-compose.yml 同源。
+const STOP_GRACE_PERIOD_S = Math.max(1, Math.floor(Number(process.env.STOP_GRACE_PERIOD_S) || 25));
+const DRAIN_TIMEOUT_MS = (() => {
+  const wanted = Math.max(1000, Math.floor(Number(process.env.GATEWAY_DRAIN_TIMEOUT_MS) || 15000));
+  const ceiling = STOP_GRACE_PERIOD_S * 1000;
+  if (wanted >= ceiling) {
+    // 宁可提前主动强断并如实报告，也不要被动挨一刀、最后还显示成功
+    const shrunk = Math.max(1000, Math.floor(ceiling / 2));
+    console.warn(`[AgentHub Gateway] 排空预算 ${wanted}ms 不小于停机宽限 ${ceiling}ms，会被 SIGKILL 截断 → 已自动收敛到 ${shrunk}ms（宽限的一半）`);
+    return shrunk;
+  }
+  return wanted;
+})();
 // Web UI 产物目录：镜像内由 ui 构建层 COPY 到 gateway/public；本地验证用 AGENTHUB_UI_DIR 指 dist
 const UI_DIR = process.env.AGENTHUB_UI_DIR || path.join(__dirname, "..", "public");
 
@@ -1756,6 +1771,7 @@ async function shutdown(signal) {
   // 把一个没人等的 install 插进正在关闭的 plugin-host（容器优雅停机的常见竞态）
   try { pluginUpdater?.stop(); } catch { /* 未装配或已停 */ }
 
+  const drainStartedAt = Date.now();
   const drain = (async () => {
     const deadline = Date.now() + DRAIN_TIMEOUT_MS;
     try { await localgw.shutdown(); } catch { /* 未装配 */ }
@@ -1763,9 +1779,15 @@ async function shutdown(signal) {
   })();
   const timeout = new Promise((resolve) => setTimeout(() => resolve({ drained: false }), DRAIN_TIMEOUT_MS));
   const drained = await Promise.race([drain, timeout]);
+  // 停机结论必须如实可区分：把"没等完"也报成"已排空"，会让运维以为优雅停机正常走完，
+  // 实际每次滚动重启都在硬切——不可信的结论比没有结论更有害。
+  const drainElapsed = Date.now() - drainStartedAt;
+  const outcome = drained.drained
+    ? `已排空（${drainElapsed}ms）`
+    : `超预算主动强断（等待 ${drainElapsed}ms，预算 ${DRAIN_TIMEOUT_MS}ms）`;
   extensionPool.close();
   pluginHost.killAll();
-  console.log(`[AgentHub Gateway] 本地网关已停（${drained.drained ? "已排空" : "超时强断"}）`);
+  console.log(`[AgentHub Gateway] 本地网关已停（${outcome}）`);
   // shutdown() = stopTimers() + netproxy.closeAll()。原先这里只调 stopTimers()，
   // 于是容器停机**不释放 undici 出口池**（直连池 + 每条出口的 ProxyAgent），
   // 靠进程退出兜：滚动重启时这些 keep-alive 连接不会优雅关闭，出口侧会看到

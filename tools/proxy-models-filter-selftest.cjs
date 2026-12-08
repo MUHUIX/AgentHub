@@ -24,6 +24,7 @@
 //
 // 走真实 HTTP 链路（假上游 + 沙盒 APPDATA），断言收集式不 fail-fast。
 "use strict";
+require("./lib/offline-legacy-guard.cjs");
 const os = require("node:os");
 const path = require("node:path");
 const fs = require("node:fs");

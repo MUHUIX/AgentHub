@@ -82,6 +82,13 @@ class MemorySearch {
     if (opts.starred) where.push("m.starred = 1");
     if (opts.pinned) where.push("m.pinned = 1");
     if (!includeSuperseded) where.push("(m.valid_to IS NULL OR m.valid_to > " + Date.now() + ")");
+    // 治理后的冷存/归档默认不参与检索；显式 includeCold/includeArchived 才放出来。
+    if (!opts.includeCold) {
+      where.push("NOT EXISTS (SELECT 1 FROM mem_repair_state s WHERE s.mem_id=m.id AND s.path=m.path AND s.cold_at IS NOT NULL)");
+    }
+    if (!opts.includeArchived) {
+      where.push("NOT EXISTS (SELECT 1 FROM mem_repair_state s2 WHERE s2.mem_id=m.id AND s2.path=m.path AND s2.archived_at IS NOT NULL)");
+    }
 
     // index.dualIndex=false → 退回保真索引（标题加权只在双索引模式下启用）
     const useWeighted = cfg["index.dualIndex"] !== false;
@@ -220,7 +227,8 @@ class MemorySearch {
     const db = this.index.db;
     const known = new Set(scored.map((r) => r.id));
     const weight = num(cfg["search.weightGraph"], 0.05);
-    const fetchStmt = db.prepare("SELECT * FROM mem WHERE id = ? AND (valid_to IS NULL OR valid_to > ?)");
+    const fetchStmt = db.prepare(`SELECT * FROM mem WHERE id = ? AND (valid_to IS NULL OR valid_to > ?)
+      AND NOT EXISTS (SELECT 1 FROM mem_repair_state s WHERE s.mem_id=mem.id AND s.path=mem.path AND (s.cold_at IS NOT NULL OR s.archived_at IS NOT NULL))`);
     const getNei = db.prepare("SELECT dst AS id FROM mem_link WHERE src = ? UNION SELECT src AS id FROM mem_link WHERE dst = ?");
     const extra = [];
     let frontier = scored.slice(0, 10).map((r) => r.id);
@@ -297,13 +305,16 @@ class MemorySearch {
                ROW_NUMBER() OVER (PARTITION BY project ORDER BY pinned DESC, created DESC) AS rn
         FROM mem
         WHERE layer = 'l1' AND (valid_to IS NULL OR valid_to > ?)
+          AND NOT EXISTS (SELECT 1 FROM mem_repair_state s WHERE s.mem_id=mem.id AND s.path=mem.path AND (s.cold_at IS NOT NULL OR s.archived_at IS NOT NULL))
       ) WHERE rn <= ?
       ORDER BY project, rn
       LIMIT ?
     `).all(Date.now(), per, maxRows);
     const counts = db.prepare(`
       SELECT COALESCE(project, '(general)') AS p, COUNT(*) AS c, MAX(created) AS latest
-      FROM mem WHERE valid_to IS NULL OR valid_to > ? GROUP BY p ORDER BY latest DESC
+      FROM mem WHERE (valid_to IS NULL OR valid_to > ?)
+        AND NOT EXISTS (SELECT 1 FROM mem_repair_state s WHERE s.mem_id=mem.id AND s.path=mem.path AND (s.cold_at IS NOT NULL OR s.archived_at IS NOT NULL))
+      GROUP BY p ORDER BY latest DESC
     `).all(Date.now());
     return { rows, counts, limit };
   }
@@ -312,7 +323,10 @@ class MemorySearch {
     const db = this.index.db;
     const days = Math.min(Math.max(1, opts.days || 7), 365);
     const since = Date.now() - days * 86400000;
-    const where = ["created >= ?", "(valid_to IS NULL OR valid_to > ?)"];
+    const where = [
+      "created >= ?", "(valid_to IS NULL OR valid_to > ?)",
+      "NOT EXISTS (SELECT 1 FROM mem_repair_state s WHERE s.mem_id=mem.id AND s.path=mem.path AND (s.cold_at IS NOT NULL OR s.archived_at IS NOT NULL))",
+    ];
     const params = [since, Date.now()];
     if (opts.project) { where.push("project = ?"); params.push(opts.project); }
     if (opts.agent) { where.push("agent = ?"); params.push(opts.agent); }
@@ -338,6 +352,8 @@ class MemorySearch {
       params.push(`%,${String(opts.tag).replace(/[%_\\]/g, (m) => "\\" + m)},%`);
     }
     if (!opts.includeSuperseded) where.push("(valid_to IS NULL OR valid_to > " + Date.now() + ")");
+    if (!opts.includeCold) where.push("NOT EXISTS (SELECT 1 FROM mem_repair_state s WHERE s.mem_id=mem.id AND s.path=mem.path AND s.cold_at IS NOT NULL)");
+    if (!opts.includeArchived) where.push("NOT EXISTS (SELECT 1 FROM mem_repair_state s2 WHERE s2.mem_id=mem.id AND s2.path=mem.path AND s2.archived_at IS NOT NULL)");
     if (opts.starred) where.push("starred = 1");
     if (opts.pinned) where.push("pinned = 1");
     if (opts.after) { where.push("created >= ?"); params.push(opts.after); }

@@ -18,6 +18,7 @@
 // 连败计数重置为 1，不会立即再降级——要在 60s 窗内再连败 2 次才会以 streak+1 翻倍重降，
 // 与「连续 2 次真实失败才降级」的防抖动准则自洽。
 "use strict";
+require("./lib/offline-legacy-guard.cjs");
 const os = require("node:os");
 const path = require("node:path");
 const fs = require("node:fs");

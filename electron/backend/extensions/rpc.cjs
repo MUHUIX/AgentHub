@@ -1,7 +1,10 @@
 "use strict";
 // Transport only: no provider, account, network or Electron-specific behavior.
+// 下方 text-truncate 是零依赖纯函数（不触库、不触网、不碰 Electron API），
+// 引入它是为了让"错误文案截断"与请求流水用同一套码点语义，不破坏本文件的传输层纯净约束。
 const { EventEmitter } = require("node:events");
 const { TextDecoder } = require("node:util");
+const { truncateText } = require("../text-truncate.cjs");
 
 function rpcError(code, message) { return Object.assign(new Error(message), { code }); }
 const has = (value, key) => Object.prototype.hasOwnProperty.call(value, key);
@@ -189,7 +192,9 @@ class RpcPeer extends EventEmitter {
       if (result && typeof result.then === "function") throw new Error("Synchronous RPC notification cannot await business work");
       return;
     }
-    const replyError = error => request ? this.send({ jsonrpc: "2.0", id: frame.id, error: { code: Number.isInteger(error.code) ? error.code : -32603, message: String(error.message || "RPC handler failed").slice(0, 512) } }) : Promise.resolve();
+    // 错误文案走的是上报路径，最需要让人看清原因；上游原文常含 emoji 或生僻字，
+    // 用 slice 从代理对中间切断会产出孤立半字符，经 JSON 序列化后成为不可比较的坏字符串。
+    const replyError = error => request ? this.send({ jsonrpc: "2.0", id: frame.id, error: { code: Number.isInteger(error.code) ? error.code : -32603, message: truncateText(error.message || "RPC handler failed", 512) } }) : Promise.resolve();
     const handler = this.handlers.get(frame.method);
     if (!handler) { replyError(rpcError(-32601, "RPC method not found")).catch(error => this.close(error)); return; }
     if (this.running.size + this.notificationCount >= this.maxConcurrent) {

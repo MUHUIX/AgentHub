@@ -251,10 +251,11 @@ function estimateTokens(text) {
 // 曾经目录监听的忽略列表与这里的 skipDirs 各写一套（监听漏了 reports），同步冲突留档被索引成行、
 // 而扫描又永远看不见它 →「孤儿行 1」无论怎么点修复都消不掉。
 
-/** 记忆文件的四个顶层目录，其余顶层（reports/config/_import/…）都不入索引 */
-const INDEX_TOP_DIRS = ["projects", "general", "profile", "notes"];
-/** 内部目录：即使在四个顶层之内也不扫（备份/中间产物） */
-const INDEX_SKIP_DIRS = new Set([".trash", "index", "reports", "config", "_import", ".history"]);
+/** 记忆文件的三个顶层目录，其余顶层（profile/reports/config/_import/…）都不入索引。
+ *  profile 是派生视图，不是 L1/L2 记忆；从索引移除可避免画像生成画像、数量虚高。 */
+const INDEX_TOP_DIRS = ["projects", "general", "notes"];
+/** 内部目录：即使在顶层之内也不扫（备份/中间产物）；profile 也在这里兜底。 */
+const INDEX_SKIP_DIRS = new Set([".trash", "index", "reports", "config", "_import", ".history", "profile"]);
 
 /** 相对路径是否属于索引范围 */
 function isIndexableRel(rel) {

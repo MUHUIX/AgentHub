@@ -18,6 +18,7 @@ const config = require("../config.cjs");
 const proxyStore = require("../proxy/store.cjs");
 const lgwConfig = require("./config.cjs");
 const { validateExecutionFacts, identifier, integer } = require("../extensions/provider-protocol.cjs");
+const { truncateText } = require("../text-truncate.cjs");
 
 function executionFactsForLog(value) {
   if (!Array.isArray(value)) return [];
@@ -45,20 +46,25 @@ CREATE TABLE IF NOT EXISTS localgw_logs (
   prompt_tokens INTEGER NOT NULL DEFAULT 0,
   completion_tokens INTEGER NOT NULL DEFAULT 0,
   err_code TEXT NOT NULL DEFAULT '',
-  sensitive_hits TEXT NOT NULL DEFAULT ''
+  sensitive_hits TEXT NOT NULL DEFAULT '',
+  attempts TEXT NOT NULL DEFAULT '[]'
 );
 CREATE INDEX IF NOT EXISTS idx_localgw_logs_ts ON localgw_logs(ts DESC);
 CREATE INDEX IF NOT EXISTS idx_localgw_logs_channel ON localgw_logs(channel);
 `;
 
-/** 增量迁移：老库（v1.91.0 之前建的表）没有 sensitive_hits 列。
- *  CREATE TABLE IF NOT EXISTS 不会给已存在的表补列，所以必须单独 ALTER；
- *  重复执行会抛 "duplicate column name"，按惯例包 try/catch 当幂等处理。 */
+/** 增量迁移：CREATE TABLE IF NOT EXISTS 不会给已存在的表补列，所以老库缺的列必须单独 ALTER。
+ *  逐列独立 try/catch——重复执行会抛 "duplicate column name"，按惯例当幂等处理。
+ *  两条约束写在这里以免下次又分叉：
+ *    ① 新列必须同时出现在下面的清单与上方 SCHEMA 里（SCHEMA 管新库一次建好，清单管老库补列）；
+ *    ② 清单顺序 = 列的引入顺序，不要在中间插入（老库按序补列，乱序会让缺列判定不直观）。 */
+const ADDED_COLUMNS = [
+  "ALTER TABLE localgw_logs ADD COLUMN sensitive_hits TEXT NOT NULL DEFAULT ''",
+  "ALTER TABLE localgw_logs ADD COLUMN attempts TEXT NOT NULL DEFAULT '[]'",
+];
 function migrate() {
-  try {
-    proxyStore.open().exec("ALTER TABLE localgw_logs ADD COLUMN sensitive_hits TEXT NOT NULL DEFAULT ''");
-  } catch {
-    /* 列已存在（或表刚由 SCHEMA 建好，已带该列）——两种情况都无需处理 */
+  for (const ddl of ADDED_COLUMNS) {
+    try { proxyStore.open().exec(ddl); } catch { /* 列已存在（或刚由 SCHEMA 建好）——无需处理 */ }
   }
 }
 
@@ -67,7 +73,6 @@ function ensure() {
   if (ready) return;
   proxyStore.open().exec(SCHEMA);
   migrate();
-  try { proxyStore.open().exec("ALTER TABLE localgw_logs ADD COLUMN attempts TEXT NOT NULL DEFAULT '[]'"); } catch {}
   ready = true;
 }
 
@@ -90,12 +95,14 @@ function insert(row) {
       row.promptTokens || 0,
       row.completionTokens || 0,
       row.errCode || "",
-      String(row.sensitiveHits || "").slice(0, 500),
+      // 以下截断一律按码点，不用 slice：这些值都可能带上游原文（含 emoji / 生僻字），
+      // 从代理对中间切断会把孤立半字符写进 TEXT 列，渲染成乱码且再也匹配不上原值。
+      truncateText(row.sensitiveHits, 500),
       JSON.stringify((row.attempts || []).slice(0, 128).map((a) => {
         const facts = executionFactsForLog(a.executionFacts);
-        return { channel: String(a.channel || "").slice(0, 100), model: String(a.model || "").slice(0, 200), code: String(a.code || "").slice(0, 60), ms: Math.max(0, Math.round(a.ms || 0)), committed: !!a.committed,
+        return { channel: truncateText(a.channel, 100), model: truncateText(a.model, 200), code: truncateText(a.code, 60), ms: Math.max(0, Math.round(a.ms || 0)), committed: !!a.committed,
           // 实际使用的账号：积分优先选号后「为什么走这个号」要能被核对（账号 id 是本机 UUID，不含凭据）
-          ...(a.accountId ? { accountId: String(a.accountId).slice(0, 64) } : {}),
+          ...(a.accountId ? { accountId: truncateText(a.accountId, 64) } : {}),
           ...(facts.length ? { executionFacts: facts } : {}) };
       }))
     );
@@ -117,7 +124,11 @@ function list(opts) {
   const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
   const totalRow = proxyStore.open().prepare(`SELECT COUNT(*) AS n FROM localgw_logs ${clause}`).get(...args);
   const rows = proxyStore.open().prepare(
-    `SELECT * FROM localgw_logs ${clause} ORDER BY ts DESC LIMIT ? OFFSET ?`
+    // 必须有次级排序键：本表 id 是随机 UUID（不含时间信息），同一毫秒写入的多条流水
+    // 在只有 `ORDER BY ts DESC` 时相对顺序不确定 → LIMIT/OFFSET 分页会出现同一行跨页重复、
+    // 或某行任何一页都不出现。改用 SQLite 的 rowid（真实插入顺序、严格单调）作为次级键，
+    // 语义上同时满足"同毫秒按写入先后"，且请求列表页带自动刷新轮询，这条不是理论问题。
+    `SELECT * FROM localgw_logs ${clause} ORDER BY ts DESC, rowid DESC LIMIT ? OFFSET ?`
   ).all(...args, Math.min(1000, Math.max(1, Math.round(Number(limit) || 50))), Math.max(0, Math.round(Number(offset) || 0)));
   return {
     rows: rows.map((r) => ({

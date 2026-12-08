@@ -158,6 +158,10 @@ async function forward(req, channel, realModel, modelRequested, ctx = {}, timeou
     const cancelled = requestSignal.aborted;
     return { ok: false, status: cancelled ? requestSignal.reason?.code === "TIMEOUT" ? 504 : 499 : error.status || 503,
       errCode: cancelled ? requestSignal.reason?.code === "TIMEOUT" ? "timeout" : "cancelled" : error.code || "EXECUTION_SERVICE_UNAVAILABLE",
+      // 执行器在"派不出账号"时会带 noAccountCode（都忙 / 真没号 / 模型冷却…）。
+      // 这里必须原样透传，否则上层拿不到原因，只能一律把渠道整条排除——
+      // 于是繁忙但健康的插件渠道会在负载峰值被最先摘掉，正是这条判据要避免的反向负载分配。
+      ...(error.noAccountCode ? { noAccountCode: String(error.noAccountCode) } : {}),
       failureScope: "service", switchable: false, committed: false, events: [],
       error: cancelled ? "模型调用已取消或超时" : String(error.message || "执行来源不可用") };
   } finally { releaseAuthority?.(); clearTimeout(timer); }

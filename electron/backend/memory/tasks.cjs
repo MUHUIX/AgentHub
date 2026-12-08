@@ -22,6 +22,7 @@
 
 const fs = require("fs");
 const path = require("path");
+const crypto = require("crypto");
 
 const { parseFrontmatter, parseDailySections } = require("./store.cjs");
 const { normalizeTags } = require("./service.cjs");
@@ -343,9 +344,12 @@ class MemoryTasks {
       // 只把真正写入的条目标记为已处理：给了序号却全无有效内容（空摘要、越界重要度）
       // 属于模型没干活，标记了就等于把这条记忆静默吞掉
       if (Object.keys(patch).length) {
-        processedIds.push(target.row.id);
-        await this.service.updateMemory(target.row.id, patch);
-        done++;
+        const u = await this.service.updateMemory(target.row.id, patch, target.row.path);
+        // 写回失败不能标记 processed：旧版无条件 push，失败条目从此再也不处理。
+        if (u && u.ok) {
+          processedIds.push(target.row.id);
+          done++;
+        }
       }
     }
     // 单批无有效写入不算致命（其余批可能正常），但这一批的条目保持 pending 下轮重试
@@ -425,9 +429,11 @@ class MemoryTasks {
       if (!target || !Array.isArray(entry.tags)) continue;
       const merged = normalizeTags([...(target.row.tags ? String(target.row.tags).split(",") : []), ...entry.tags]);
       if (merged.length) {
-        processedIds.push(target.row.id);
-        await this.service.updateMemory(target.row.id, { tags: merged });
-        done++;
+        const u = await this.service.updateMemory(target.row.id, { tags: merged }, target.row.path);
+        if (u && u.ok) {
+          processedIds.push(target.row.id);
+          done++;
+        }
       }
     }
     return { ok: processedIds.length > 0, tokens, done, ids: processedIds };
@@ -559,7 +565,17 @@ class MemoryTasks {
     const cfg = this.flat();
     if (cfg["deep.enabled"] === false) return { processed: 0, tokens: 0, detail: "深层记忆已关闭（配置项 deep.enabled）" };
     const db = this.service.index.db;
-    const maxPerProject = Number(cfg["deep.distillMaxPerProject"] || 200);
+    // 旧版这里默认 200，而配置默认是 60；更致命的是没有「蒸到哪了」的水位：
+    // 每天按 importance DESC 取同一批最新 60 条，蒸过的还会反复蒸。
+    // 现在：默认只蒸「还没蒸过」的 L1，按创建时间从旧到新推进；首次回填只看最近 N 天，
+    // 避免老用户 2 万条历史第一天被全量重蒸（100 万 token 级）。
+    const maxPerProject = Math.min(Math.max(Number(cfg["deep.distillMaxPerProject"] || 60), 5), 500);
+    const watermark = cfg["deep.watermark"] !== false;
+    const backfillDays = Math.min(Math.max(Number(cfg["deep.backfillDays"] || 90), 1), 3650);
+    const since = Date.now() - backfillDays * 86400000;
+    // 短日志不蒸馏：旧版 auto.minBodyBytes 只用于 extract/tag，runDistill 完全不看。
+    // 先放进 SQL，避免最老的 60 条全是短日志时把后面的可用素材永远堵住。
+    const minBytes = Math.min(Math.max(Number(cfg["auto.minBodyBytes"] || 0), 0), 5000);
     const projects = (opts.project
       ? [{ project: opts.project }]
       : db.prepare(`
@@ -590,23 +606,29 @@ class MemoryTasks {
       const p = projects[pi];
       this._progress(8 + Math.round((pi / projects.length) * 80), `蒸馏第 ${pi + 1}/${projects.length} 个项目（${p.project || "通用"}）`);
       const rows = db.prepare(`
-        SELECT id, title, summary, created, tags FROM mem
-        WHERE layer = 'l1' AND COALESCE(project, '') = ? AND (valid_to IS NULL OR valid_to > ?)
-        ORDER BY importance DESC, created DESC LIMIT ?
-      `).all(p.project, Date.now(), maxPerProject);
+        SELECT m.id, m.path, m.title, m.summary, m.size, m.created, m.tags FROM mem m
+        WHERE m.layer = 'l1' AND COALESCE(m.project, '') = ? AND (m.valid_to IS NULL OR m.valid_to > ?)
+          AND m.created >= ?
+          AND COALESCE(m.size, 0) >= ?
+          AND NOT EXISTS (SELECT 1 FROM mem_repair_state s WHERE s.mem_id=m.id AND s.path=m.path
+            AND (s.cold_at IS NOT NULL OR s.archived_at IS NOT NULL${watermark ? " OR s.distilled_at IS NOT NULL" : ""}))
+        ORDER BY m.created ASC LIMIT ?
+      `).all(p.project, Date.now(), since, minBytes, maxPerProject);
       if (rows.length < 5) continue; // 少于 5 条素材蒸馏不出稳定结论
-      const knownIds = new Set(rows.map((r) => r.id));
+      const usable = rows;
+      const knownIds = new Set(usable.map((r) => r.id));
       const prompt = [
-        "你是知识蒸馏器。以下是某项目最近的原始记忆记录。",
+        "你是知识蒸馏器。以下是某项目待蒸馏的原始记忆记录。",
         "请输出严格 JSON：",
-        '{"knowledge":[{"title":"","body":"","tags":[]}],"decisions":[{"title":"","body":"","reason":"","tags":[]}],"glossary":[{"term":"","meaning":""}],"supersedeSuggestions":[{"oldId":"","reason":""}]}',
+        '{"knowledge":[{"title":"","body":"","tags":[],"evidence":["mem_id"]}],"decisions":[{"title":"","body":"","reason":"","tags":[],"evidence":["mem_id"]}],"glossary":[{"term":"","meaning":""}],"supersedeSuggestions":[{"oldId":"","reason":""}]}',
         "要求：只输出 JSON，不要解释、不要 Markdown 围栏；",
         // 素材可达 200 条，不封顶时模型会把 4000 output token 全写满并截断 → JSON 配不平 → 整轮蒸馏白跑
         // （L2 一直空着的第二个根因）。所以既限条数又限长度，并要求合并同类项。
         "数量上限：knowledge ≤6 条、decisions ≤4 条、glossary ≤10 条、supersedeSuggestions ≤10 条；素材多时合并同类项，宁少勿多；",
         "每条 body ≤120 字；不要编造原文没有的信息；没有内容就返回空数组。",
+        "evidence 必须是上面素材里真实出现过的 mem_id，1~3 个；没有证据的结论不要输出。",
         "",
-        ...rows.map((r) => `[${r.id}] ${r.title}：${r.summary || ""}`),
+        ...usable.map((r) => `[${r.id}] ${r.title}：${r.summary || ""}`),
       ].join("\n");
       let result;
       modelTried++;
@@ -636,10 +658,12 @@ class MemoryTasks {
         continue;
       }
       const slug = p.project || null;
+      const distillRun = `d_${Date.now().toString(36)}_${pi}`;
       for (const item of Array.isArray(parsed.knowledge) ? parsed.knowledge : []) {
         const w = await this._writeL2({
           type: "knowledge", title: item.title, body: item.body,
-          tags: item.tags, project: p.project, evidence: rows.slice(0, 12).map((r) => r.id),
+          tags: item.tags, project: p.project,
+          evidence: this._pickEvidence(item, usable),
         });
         if (w) written++;
       }
@@ -647,12 +671,20 @@ class MemoryTasks {
         const body = item.reason ? `${item.body}\n\n理由：${item.reason}` : item.body;
         const w = await this._writeL2({
           type: "decision", title: item.title, body,
-          tags: item.tags, project: p.project, evidence: rows.slice(0, 12).map((r) => r.id),
+          tags: item.tags, project: p.project,
+          evidence: this._pickEvidence(item, usable),
         });
         if (w) written++;
       }
       if (Array.isArray(parsed.glossary) && parsed.glossary.length) {
         this._appendGlossary(slug, parsed.glossary);
+      }
+      // 水位：只有本轮真正解析成功并跑完的素材才标记，失败/截断的项目下轮还能重试。
+      // 这是「同一批条目每天被反复蒸馏」的根因修复。
+      if (watermark) {
+        for (const r of usable) {
+          this.service.index.repairSet(r.id, r.path, { distilled_at: Date.now(), distill_run: distillRun, updated_at: Date.now() });
+        }
       }
       for (const s of Array.isArray(parsed.supersedeSuggestions) ? parsed.supersedeSuggestions : []) {
         if (!s.oldId) continue;
@@ -663,7 +695,7 @@ class MemoryTasks {
         this.service.autoConfirmReview("supersede", this.service.index.reviewAdd("supersede", supPayload), supPayload);
       }
       done++;
-      reports.push(`${p.project || "(general)"}：素材 ${rows.length} 条 → 新增 L2 ${written - writtenBefore} 条`);
+      reports.push(`${p.project || "(general)"}：素材 ${usable.length} 条 → 新增 L2 ${written - writtenBefore} 条`);
       writtenBefore = written;
     }
 
@@ -686,22 +718,60 @@ class MemoryTasks {
     };
   }
 
+  /**
+   * 为单条结论挑证据：优先用模型给的、且在素材里真实存在的 id；
+   * 否则按标题/摘要字面重合度挑 1~3 条，避免旧版「所有结论都复用同一组前 12 条」。
+   */
+  _pickEvidence(item, rows) {
+    const valid = new Map((rows || []).map((r) => [r.id, r]));
+    const given = Array.isArray(item && item.evidence) ? item.evidence : [];
+    const picked = [];
+    for (const id of given) {
+      if (valid.has(id) && !picked.includes(id)) picked.push(id);
+      if (picked.length >= 3) break;
+    }
+    if (picked.length) return picked;
+    const query = `${item && item.title ? item.title : ""} ${item && item.body ? item.body : ""}`;
+    const qgrams = textBigrams(query);
+    const scored = (rows || []).map((r) => {
+      const rg = textBigrams(`${r.title || ""} ${r.summary || ""}`);
+      let inter = 0;
+      for (const x of qgrams) if (rg.has(x)) inter++;
+      return { id: r.id, score: inter };
+    }).sort((a, b) => b.score - a.score);
+    return scored.filter((x) => x.score > 0).slice(0, 3).map((x) => x.id);
+  }
+
   async _writeL2({ type, title, body, tags, project, evidence }) {
     if (!title || !body) return false;
     const clean = String(body).trim().slice(0, 1200);
-    // 判重交给 writeMemory 内部的 L1 哈希兜底（此前的预检公式与 contentHash 不同、
-    // 且没算证据后缀与 tags，永远匹配不上，属死代码）
-    const existing = this.service.index.db.prepare(
-      "SELECT id, summary, path FROM mem WHERE layer='l2' AND type = ? AND title = ? AND COALESCE(project,'') = ? AND (valid_to IS NULL OR valid_to > ?)",
-    ).get(type, title, project || "", Date.now());
+    const db = this.service.index.db;
+    // 1) 完全同名：保持旧语义，追加到同一条 L2
+    // 2) 近似标题：旧版只认「标题+项目+类型」完全相等，近似标题一律新建，
+    //    于是「索引优化」「索引优化方案」这类同一结论会反复产出。这里先做字面近重复收口。
+    const existingRows = db.prepare(
+      "SELECT id, title, path FROM mem WHERE layer='l2' AND type = ? AND COALESCE(project,'') = ? AND (valid_to IS NULL OR valid_to > ?) ORDER BY created DESC LIMIT 120",
+    ).all(type, project || "", Date.now());
+    const nTitle = normTitleText(title);
+    let existing = existingRows.find((r) => normTitleText(r.title) === nTitle) || null;
+    if (!existing) {
+      const q = textBigrams(title);
+      let best = null;
+      for (const r of existingRows) {
+        const score = jaccardText(q, textBigrams(r.title));
+        if (score >= 0.9 && (!best || score > best.score)) best = { row: r, score };
+      }
+      if (best) existing = best.row;
+    }
     if (existing) {
-      // 同标题的 L2：走 UPDATE 语义（追加新内容，保留历史）
-      const cur = this.service.getById(existing.id);
+      // 同标题/近标题的 L2：走 UPDATE 语义（追加新内容，保留历史）
+      const cur = this.service.getById(existing.id, existing.path);
       if (!cur) return false; // 查询与回读之间行被删/索引变更：跳过，交由下轮重试
+      if (String(cur.body || "").includes(clean)) return true; // 同一结论重复蒸到：不再追加
       await this.service.updateMemory(existing.id, {
         body: `${cur.body}\n\n---\n\n${clean}`,
         tags: normalizeTags([...(cur.tags || []), ...(Array.isArray(tags) ? tags : [])]),
-      });
+      }, existing.path);
       return true;
     }
     const r = await this.service.writeMemory({
@@ -747,8 +817,10 @@ class MemoryTasks {
     const kept = lines.filter((l) => !existingTerms.has(termOf(l)) && !generalTerms.has(termOf(l)));
     if (!kept.length) return;
     const merged = existing ? `${existing.trimEnd()}\n${kept.join("\n")}\n` : `${kept.join("\n")}\n`;
-    // 词典文件带上稳定 id 的 frontmatter：否则每次重建索引都会给它分配新随机 id
-    const head = existing && existing.startsWith("---") ? "" : "---\nid: glossary-entries\ntype: knowledge\nlayer: l2\ntitle: 术语表\n---\n\n";
+    // 词典文件带稳定且唯一的 id：旧版所有项目的 glossary 都写 id: glossary-entries，
+    // 27 个文件同 id 时 getById 只能命中最新一条，编辑/删除必然错文件。
+    const glossaryId = `glossary-${crypto.createHash("sha1").update(rel).digest("hex").slice(0, 10)}`;
+    const head = existing && existing.startsWith("---") ? "" : `---\nid: ${glossaryId}\ntype: knowledge\nlayer: l2\ntitle: 术语表\n---\n\n`;
     this.service.store.writeAtomic(rel, head + merged, { backup: true });
     this.service.reindexFile(rel);
   }
@@ -765,17 +837,38 @@ class MemoryTasks {
     if (cfg["deep.personaEnabled"] === false) return { processed: 0, tokens: 0, detail: "画像生成已关闭（配置项 deep.personaEnabled）" };
     const db = this.service.index.db;
     const minMemories = Number(cfg["deep.personaMinMemories"] || 30);
-    const total = db.prepare("SELECT COUNT(*) AS c FROM mem WHERE valid_to IS NULL OR valid_to > ?").get(Date.now()).c;
+    const total = db.prepare(`
+      SELECT COUNT(*) AS c FROM mem m
+      WHERE (m.valid_to IS NULL OR m.valid_to > ?)
+        AND NOT EXISTS (SELECT 1 FROM mem_repair_state s WHERE s.mem_id=m.id AND s.path=m.path AND (s.cold_at IS NOT NULL OR s.archived_at IS NOT NULL))
+        AND m.path NOT LIKE 'profile/%'
+    `).get(Date.now()).c;
     if (total < minMemories) {
       return { processed: 0, tokens: 0, detail: `记忆还太少（${total}/${minMemories} 条），先积累一些再做画像` };
     }
-    const rows = db.prepare(`
-      SELECT id, title, summary, layer, project, agent, tags, created FROM mem
-      WHERE (layer = 'l2' OR importance >= 4) AND (valid_to IS NULL OR valid_to > ?)
-      ORDER BY importance DESC, created DESC LIMIT ?
+    // 画像只从 L1 的高重要度原文归纳；旧版取「L2 或 importance>=4」，L2 本身是摘要，
+    // 相当于拿“摘要的摘要”去生成画像，且蒸馏过的 L2 会反复自我强化。
+    // L1 不足 10 条时才补少量 L2 决策，保证冷启动仍可用。
+    let rows = db.prepare(`
+      SELECT m.id,m.title,m.summary,m.layer,m.project,m.agent,m.tags,m.created FROM mem m
+      WHERE m.layer='l1' AND COALESCE(m.importance,3) >= 4
+        AND (m.valid_to IS NULL OR m.valid_to > ?)
+        AND m.path NOT LIKE 'profile/%'
+        AND NOT EXISTS (SELECT 1 FROM mem_repair_state s WHERE s.mem_id=m.id AND s.path=m.path AND (s.cold_at IS NOT NULL OR s.archived_at IS NOT NULL))
+      ORDER BY m.importance DESC, m.created DESC LIMIT ?
     `).all(Date.now(), Math.min(Number(cfg["deep.batchSize"] || 50) * 3, 150))
-      // 隐私白名单：永不上传项目的内容不能拼进画像 prompt
       .filter((r) => this._allowedByPrivacy(r));
+    if (rows.length < 10) {
+      const extra = db.prepare(`
+        SELECT m.id,m.title,m.summary,m.layer,m.project,m.agent,m.tags,m.created FROM mem m
+        WHERE m.layer='l2' AND (m.valid_to IS NULL OR m.valid_to > ?)
+          AND m.path NOT LIKE 'profile/%'
+          AND NOT EXISTS (SELECT 1 FROM mem_repair_state s WHERE s.mem_id=m.id AND s.path=m.path AND (s.cold_at IS NOT NULL OR s.archived_at IS NOT NULL))
+        ORDER BY m.importance DESC, m.created DESC LIMIT 30
+      `).all(Date.now()).filter((r) => this._allowedByPrivacy(r));
+      const seen = new Set(rows.map((r) => r.id));
+      rows = rows.concat(extra.filter((r) => !seen.has(r.id)));
+    }
 
     const prompt = [
       "你是用户画像分析师。基于下面的记忆（含用户手写笔记与项目决策），归纳稳定特征。",
@@ -844,7 +937,7 @@ class MemoryTasks {
       }
     } catch {}
     const reportFile = this._writeReport("profile", "画像生成报告", [
-      `素材 ${rows.length} 条（L2 + 高重要度）`,
+      `素材 ${rows.length} 条（L1 高重要度，必要时补少量 L2）`,
       dim ? `生成分区：${dim}（单维度）` : `生成分区：${written} 个`,
       `token 消耗：${result.usage.input + result.usage.output}`,
     ]);
@@ -914,3 +1007,26 @@ class MemoryTasks {
 }
 
 module.exports = { MemoryTasks, extractJson, pickItems, validEntries };
+
+/** 标题/短文本归一：用于 L2 近似判重，不改变原文 */
+function normTitleText(s) {
+  return String(s == null ? "" : s)
+    .toLowerCase()
+    .replace(/[\s\u3000]+/g, "")
+    .replace(/[，。！？；：、,.!?;:'"“”‘’（）()\[\]【】<>《》_\-—…·]/g, "")
+    .trim();
+}
+
+function textBigrams(s) {
+  const t = normTitleText(s);
+  const set = new Set();
+  for (let i = 0; i < t.length - 1; i++) set.add(t.slice(i, i + 2));
+  return set;
+}
+
+function jaccardText(a, b) {
+  if (!a.size || !b.size) return 0;
+  let inter = 0;
+  for (const x of a) if (b.has(x)) inter++;
+  return inter / (a.size + b.size - inter);
+}

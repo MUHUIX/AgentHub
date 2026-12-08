@@ -166,6 +166,30 @@ CREATE TABLE IF NOT EXISTS review_queue (
 );
 CREATE INDEX IF NOT EXISTS idx_review_status ON review_queue(status, kind);
 
+-- 记忆治理状态（2026-12-08）：只加侧表，不动 mem 结构，旧版本忽略。
+-- 这是本机缓存，不参与 WebDAV 同步；键用 (mem_id, path)，重复 id 也不会串文件。
+CREATE TABLE IF NOT EXISTS mem_repair_state (
+  mem_id          TEXT NOT NULL,
+  path            TEXT NOT NULL,
+  origin          TEXT,
+  distilled_at    INTEGER,
+  distill_run     TEXT,
+  distill_attempts INTEGER DEFAULT 0,
+  distill_error   TEXT,
+  quality         TEXT,
+  quality_reason  TEXT,
+  archived_at     INTEGER,
+  archive_reason  TEXT,
+  merged_into     TEXT,
+  cold_at         INTEGER,
+  updated_at      INTEGER,
+  PRIMARY KEY (mem_id, path)
+);
+CREATE INDEX IF NOT EXISTS idx_mrs_distill ON mem_repair_state(distilled_at);
+CREATE INDEX IF NOT EXISTS idx_mrs_quality ON mem_repair_state(quality);
+CREATE INDEX IF NOT EXISTS idx_mrs_path ON mem_repair_state(path);
+CREATE INDEX IF NOT EXISTS idx_mrs_cold ON mem_repair_state(cold_at);
+
 -- 检索审计（2026-10-16 沿用 recall_audit 机制）：每次检索一行，
 -- 用于回答「搜了什么没搜到」「哪些记忆从未被命中」。写入 best-effort：
 -- 失败绝不影响检索。保留 90 天，写入时顺手清理。
@@ -208,6 +232,13 @@ const MEM_COL_TYPES = {
   t_title: "TEXT", t_summary: "TEXT", t_body: "TEXT", t_tags: "TEXT",
   w_title: "TEXT", access_count: "INTEGER", last_hit_at: "INTEGER",
 };
+
+const REPAIR_COLS = [
+  "origin", "distilled_at", "distill_run", "distill_attempts", "distill_error",
+  "quality", "quality_reason", "archived_at", "archive_reason", "merged_into",
+  "cold_at", "updated_at",
+];
+
 
 class MemoryIndex {
   constructor(dbFile) {
@@ -270,9 +301,15 @@ class MemoryIndex {
     // 下面几条都在逐条写入/导入的热路径上：每次调用重新 prepare 等于每次重新编译 SQL，
     // 批量导入几万条时这块开销可观，一律在 open 时备好
     this._getById = this.db.prepare("SELECT * FROM mem WHERE id = ? ORDER BY updated DESC LIMIT 1");
+    this._getByIdPath = this.db.prepare("SELECT * FROM mem WHERE id = ? AND path = ? LIMIT 1");
     this._findByHashActive = this.db.prepare(
       "SELECT * FROM mem WHERE hash = ? AND (valid_to IS NULL OR valid_to > ?) ORDER BY created DESC LIMIT 1",
     );
+    this._findByHashScoped = this.db.prepare(
+      "SELECT * FROM mem WHERE hash = ? AND (valid_to IS NULL OR valid_to > ?) AND COALESCE(project,'') = ? AND COALESCE(type,'') = ? ORDER BY created DESC LIMIT 1",
+    );
+    this._getRepair = this.db.prepare("SELECT * FROM mem_repair_state WHERE mem_id = ? AND path = ?");
+    this._deleteRepairByPath = this.db.prepare("DELETE FROM mem_repair_state WHERE path = ?");
     this._findBySessionTitle = this.db.prepare("SELECT id FROM mem WHERE session = ? AND title = ? LIMIT 1");
     this._getIdsByPath = this.db.prepare("SELECT id FROM mem WHERE path = ?");
     // upsert 是 INSERT OR REPLACE：新列不写就会在重写时被重置，先取旧热度再带上
@@ -286,9 +323,16 @@ class MemoryIndex {
     this._insertLink = this.db.prepare("INSERT OR IGNORE INTO mem_link (src, dst, kind) VALUES (?, ?, ?)");
   }
 
-  /** 仍有效的同内容条目（L1 去重判定） */
-  findByHashActive(hash) {
+  /** 仍有效的同内容条目（L1 去重判定）。
+   *  project/type 是可选作用域：老调用不传时保持全局行为；写入路径应传，
+   *  避免不同项目的同文记忆互相吞掉。 */
+  findByHashActive(hash, project, type) {
     if (!hash) return null;
+    if (project !== undefined || type !== undefined) {
+      return this._findByHashScoped.get(
+        hash, Date.now(), String(project || ""), String(type || ""),
+      ) || null;
+    }
     return this._findByHashActive.get(hash, Date.now()) || null;
   }
 
@@ -455,6 +499,7 @@ class MemoryIndex {
     if (this.readOnly) return false;
     const rows = this._getIdsByPath.all(relPath);
     this._deleteByPath.run(relPath);
+    try { this._deleteRepairByPath.run(relPath); } catch { /* 侧表不存在时忽略 */ }
     for (const r of rows) {
       if (r && r.id) this._deleteLinksByNode.run(r.id, r.id);
     }
@@ -468,8 +513,57 @@ class MemoryIndex {
     return true;
   }
 
-  getById(id) {
+  getById(id, relPath) {
+    if (relPath) return this._getByIdPath.get(id, relPath) || null;
     return this._getById.get(id) || null;
+  }
+
+  // ---------- 记忆治理侧表（本机缓存，不参与同步） ----------
+
+  repairGet(memId, relPath) {
+    return this._getRepair.get(memId, relPath) || null;
+  }
+
+  /** 局部 upsert：只写传入的字段，未传字段保持原值。 */
+  repairSet(memId, relPath, patch = {}) {
+    if (this.readOnly) return false;
+    const cols = REPAIR_COLS.filter((c) => Object.prototype.hasOwnProperty.call(patch, c));
+    if (!cols.length) return false;
+    const values = cols.map((c) => patch[c] === undefined ? null : patch[c]);
+    const marks = cols.map(() => "?").join(", ");
+    const updates = cols.map((c) => `${c}=excluded.${c}`).join(", ");
+    this.db.prepare(`
+      INSERT INTO mem_repair_state (mem_id, path, ${cols.join(", ")}, updated_at)
+      VALUES (?, ?, ${marks}, ?)
+      ON CONFLICT(mem_id, path) DO UPDATE SET ${updates}, updated_at=excluded.updated_at
+    `).run(memId, relPath, ...values, patch.updated_at || Date.now());
+    return true;
+  }
+
+  repairClear(memId, relPath, keys = []) {
+    if (this.readOnly) return false;
+    const cols = REPAIR_COLS.filter((c) => keys.includes(c));
+    if (!cols.length) return false;
+    const sets = cols.map((c) => `${c}=NULL`).join(", ");
+    this.db.prepare(`UPDATE mem_repair_state SET ${sets}, updated_at=? WHERE mem_id=? AND path=?`)
+      .run(Date.now(), memId, relPath);
+    return true;
+  }
+
+  repairCounts() {
+    try {
+      return this.db.prepare(`
+        SELECT
+          COUNT(*) AS total,
+          SUM(CASE WHEN distilled_at IS NOT NULL THEN 1 ELSE 0 END) AS distilled,
+          SUM(CASE WHEN cold_at IS NOT NULL THEN 1 ELSE 0 END) AS cold,
+          SUM(CASE WHEN archived_at IS NOT NULL THEN 1 ELSE 0 END) AS archived,
+          SUM(CASE WHEN quality = 'weak' THEN 1 ELSE 0 END) AS weak
+        FROM mem_repair_state
+      `).get();
+    } catch {
+      return { total: 0, distilled: 0, cold: 0, archived: 0, weak: 0 };
+    }
   }
 
   /**

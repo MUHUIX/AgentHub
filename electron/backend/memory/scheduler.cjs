@@ -40,6 +40,9 @@ const TASK_DEFS = [
   { id: "cleanup", name: "异常记忆清理", needsModel: false, daily: "11:20", estimate: "0（本地扫描）" },
   // 记忆体检（纯 SQL 统计，零 LLM）：僵尸/趋势/分布/演化链/回收站，报告落 mem_meta + 广播
   { id: "health", name: "记忆体检", needsModel: false, daily: "11:30", estimate: "0（本地统计）" },
+  // 存量治理体检（纯 SQL + 本地字面比对，零 LLM）：只生成治理计划，不自动改历史数据。
+  // 真正的 apply 必须用户在界面/CLI 手动触发，且写入侧表可回滚。
+  { id: "governance", name: "记忆治理体检", needsModel: false, weekly: 1, weeklyTime: "11:40", estimate: "0（本地统计）" },
 ];
 
 const TICK_MS = 60000;
@@ -509,6 +512,8 @@ class MemoryScheduler {
         return this._runCleanup();
       case "health":
         return Promise.resolve(this._runHealth());
+      case "governance":
+        return this._runGovernance();
       default:
         throw new Error(`任务 ${id} 未实现`);
     }
@@ -598,8 +603,32 @@ class MemoryScheduler {
    * 记忆体检（纯 SQL 统计，零 LLM）：产出报告落 mem_meta（前端/IPC 可取），
    * 广播 memory-health 事件（前端后续做面板时直接用）。只读模式下跳过。
    */
-  _runHealth() {
+  /**
+   * 存量治理体检：默认只 scan + 生成 plan，不改任何历史记忆。
+   * 老用户升级后第一次跑这个任务，只会多一份 reports/governance/last-scan.json；
+   * 真正 apply 必须人工点确认（IPC/CLI），且写侧表可回滚。
+   */
+  _runGovernance() {
+    if (!this.governance) {
+      return { processed: 0, updated: 0, tokens: 0, detail: "治理模块未装载" };
+    }
     if (this.service.index.readOnly) {
+      return { processed: 0, updated: 0, tokens: 0, detail: "索引库只读模式，跳过治理体检" };
+    }
+    const report = this.governance.scan({ persist: true });
+    const plan = this.governance.plan(report);
+    this.service.index.setMeta("mem_gov_last_scan", String(Date.now()));
+    this.emit({ type: "governance", phase: "done", report, plan });
+    return {
+      processed: report.layers.total,
+      updated: 0,
+      tokens: 0,
+      detail: `治理体检完成：L1 ${report.active.l1} / L2 ${report.active.l2}（${Math.round(report.ratio * 100)}%）· 噪声 ${report.noise.count} · L2 完全重复 ${report.exact.rows} · 近重复 ${report.near.rows} · 可冷存 ${report.cold.count} · 待确认计划 ${plan.id}`,
+      report: "reports/governance/last-scan.json",
+    };
+  }
+
+  _runHealth() {    if (this.service.index.readOnly) {
       return { processed: 0, updated: 0, tokens: 0, detail: "索引库只读模式，跳过体检" };
     }
     const report = this.service.healthReport();
