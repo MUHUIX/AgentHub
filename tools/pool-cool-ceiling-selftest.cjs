@@ -106,13 +106,27 @@ check("6 nextDay4AM 经 clamp 后数值不变（上限远大于它）",
 const src = require("node:fs").readFileSync(require.resolve("../electron/backend/proxy/pool.cjs"), "utf8");
 function bodyOf(fnName) {
   const at = src.indexOf(`function ${fnName}(`);
-  return at < 0 ? "" : src.slice(at, at + 900);
+  // 2000：判据现在分散在带说明注释的 if/else 两个分支里，900 会切掉 else 分支，
+  // 那时"写入过 clamp"这条会因看不见而误报通过（判据断言宁可切多不可切少）
+  return at < 0 ? "" : src.slice(at, at + 2000);
 }
+// 形状断言：钉的是"写入前必须过 clamp、且不得被短值截断"这两条判据，
+// 而不是钉某一行写法。判据不变时允许实现改写；判据被删时这几条必须炸。
 check("7 coolAccountModel 非退避分支写入前过 clamp",
-  /modelCool\.set\(key,\s*\{\s*until:\s*clampCoolUntil\(untilMs\)/.test(src),
+  /until\s*=\s*mergeCoolUntil\(cur \? cur\.until : 0,\s*clampCoolUntil\(untilMs/.test(bodyOf("coolAccountModel")),
   "写入侧漏夹取");
+check("7 模型级写入与已生效的那条取长（只延不缩）",
+  /function mergeCoolUntil\(existingUntil, freshUntil, now, opts\)/.test(src)
+  && /return prev > now && prev > fresh \? prev : fresh;/.test(src),
+  "取长判据缺失：短冷却会截断正在生效的长冷却");
+check("7 上游明示时刻是唯一允许缩短的例外",
+  /if \(opts && opts\.upstream\) return fresh;/.test(src),
+  "upstream 例外判据缺失");
 check("7 内部 backoff 分支未被夹取污染（自算增量保持原样）",
-  /const until = now \+ Math\.min\(base \* Math\.pow\(2, hits\), cap\);/.test(bodyOf("coolAccountModel")));
+  /until = now \+ Math\.min\(base \* Math\.pow\(2, hits\), cap\);/.test(bodyOf("coolAccountModel")));
+check("7 backoff 分支不经 merge（否则退避翻倍会被旧长值顶死）",
+  !/mergeCoolUntil/.test(bodyOf("coolAccountModel").split("if (opts && opts.backoff)")[1]?.split("} else {")[0] || ""),
+  "退避增量被取长逻辑污染");
 check("7 isModelCooled 用统一判据而非裸比时间（存量脏值能被救回）",
   /if \(coolExpired\(hit\.until, Date\.now\(\)\)\)/.test(bodyOf("isModelCooled")),
   "读取侧仍在裸比 until <= now，异常远值会永久冷却");

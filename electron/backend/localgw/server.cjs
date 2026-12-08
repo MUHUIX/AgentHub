@@ -536,35 +536,42 @@ async function handleCompletion(req, res, ctx, protocol) {
     // 会话粘性：同一个对话（模型 + 首条 user 消息）上次成功用过哪个号，下次优先还用它。
     // sticky=off 时返回空串，整条链路零开销。
     const convKey = routeAssist.stickyKeyFor(body, req.headers);
-    // 三级兜底的第一级：全渠道都没有可用账号时，挑「冷却中且恢复最早」的强试一次。
-    // 正常路径 anyEligible 为真，这段不产生任何决策。
+
+    // 全渠道都没有可用账号时的两条出路，由配置里的策略开关决定走哪条：
+    //   ① 默认：不花掉一次上游请求，把「最早恢复时刻」随 429 + Retry-After 交回客户端（见循环出口）；
+    //   ② 显式开启 poolWideRetryEnabled：违约强试恢复最早的号一次，能拿到上游真实错误与恢复时刻，
+    //      代价是这一次撞击会把上游的限流窗口再续一次，整池因此更难自愈。
+    // 开关关着时这里一次判定都不算（健康路径零额外开销）。
     let bestEffort = null;
-    if (c.routing.failover !== false) {
+    if (retryPolicy.proxySettings().coolPolicy?.poolWideRetryEnabled === true && c.routing.failover !== false) {
       const anyEligible = bindings.some((m) => {
         try { return pool.accountPlan(m.channel, undefined, [], 0, m.realModel).some((r) => r.eligible); } catch { return false; }
       });
-      if (!anyEligible) bestEffort = routeAssist.bestEffort(bindings, Date.now());
+      if (!anyEligible) {
+        const recovery = routeAssist.earliestRecovery(bindings, Date.now());
+        // 只有拿到"具体哪个 cooling 号"才谈得上强试；纯渠道级/模型级冷却没有可派的号，
+        // 那正是更该走默认出口（换渠道或等）的情形。
+        bestEffort = recovery && recovery.binding && recovery.accountId ? recovery : null;
+      }
     }
 
     let loops = 0;
-    // 强制派号：bestEffort（全池冷却时强试恢复最早的那个）与同账号原地重发都要求
-    // 「就是这一号，别看它冷却了就悄悄换人」。形如 { accountId, channel, memberKey }
-    // —— 必须带渠道：round-robin / 模型组 / 积分优先这几条路，下一轮 pick 出来的
-    // 渠道**不一定**还是刚才那个，把 A 渠道的号强制派给 B 渠道会静默落回 B 的首个可用号，
-    // 于是「同账号重发」名不副实，且被推迟的那笔账会被无声丢掉。
+    // 强制派号：同账号原地重发与上面那条可选的违约强试都要求
+    // 「就是这一号，别看它冷却了就悄悄换人」。
+    // 形如 { accountId, channel, memberKey } —— 必须带渠道：round-robin / 模型组 / 积分优先
+    // 这几条路，下一轮 pick 出来的渠道**不一定**还是刚才那个，把 A 渠道的号强制派给 B 渠道
+    // 会静默落回 B 的首个可用号，于是「同账号重发」名不副实，且被推迟的那笔账会被无声丢掉。
     let forcedPin = null;
     while (attemptLedger.remaining > 0 && loops++ < 128) {
       ac.signal.throwIfAborted();
       let binding, pinAccountId = "";
       if (bestEffort) {
-        // 强试只发生一次：把真实的上游错误（含 429 恢复时间）带回客户端，比直接 503 有用。
+        // 强试只发生一次：这次要的就是上游那句真实 429 与它的恢复时刻。
+        // 这个号**必定**处于 cooling，不加 forcePreferred 会被 eligible 闸挡回 no_account，
+        // 整条兜底就此静默失效，所以走与原地重发同一条通道。
         binding = bestEffort.binding;
         pinAccountId = bestEffort.accountId;
         bestEffort = null;
-        // 这里的号**必定**处于 cooling（bestEffort 只从 cooling 里挑），
-        // 不加 forcePreferred 就会被 pickAccount 的 eligible 闸挡回去 → 直接 no_account，
-        // 整条「三级兜底」从此静默失效（v1.96 迁 localgw 后一直是这个状态）。
-        // 走与原地重发同一条通道（channel 天然与 binding 一致，下面的归属校验必然通过）。
         forcedPin = { accountId: pinAccountId, channel: binding.channel, memberKey: groupMode ? routing.groupMemberKey(binding) : "" };
       } else if (groupMode && group.strategy === "credit") {
         const picked = creditPicker.pick({
@@ -848,7 +855,31 @@ async function handleCompletion(req, res, ctx, protocol) {
     // 循环出口兜底补记：走到这里若还压着一笔账，说明它是在某次 `break` 的前一刻
     // 被推迟的（渠道被 excluded、预算耗尽、failover 关闭等），不补就等于这次 5xx 免单。
     replayPending();
-    if (!forwardResult?.ok && !res.writableEnded && !res.destroyed) {
+    // 「一个上游请求都没发出去」是这条分支的前提：只要真发出去过，客户端就该拿到上游的
+    // 真实错误，而不是网关自己算出来的时刻。只有全渠道都无号可选时才会一次都没发。
+    //
+    // 为什么在这里回 429 而不是 503：503 在客户端语义里是"网关坏了"，会触发重连、
+    // 换密钥这类完全错误的反应；真实情况是"这里的量到顶了，某个时刻会自己好"，
+    // 429 + Retry-After 才是客户端能正确消费、并且真会照着等的那一档。
+    // 时刻取**最早**而不是最晚：号是逐个恢复的，报最晚会让客户端多睡一段本不必睡的时间。
+    let cooldownReplied = false;
+    if (!forwardResult && !attempts.length && !groupMode && !res.writableEnded && !res.destroyed) {
+      const recovery = routeAssist.earliestRecovery(bindings, Date.now());
+      if (recovery) {
+        const when = new Date(recovery.resetAt);
+        const now = new Date();
+        const sameDay = when.toDateString() === now.toDateString();
+        const clock = `${sameDay ? "今天" : `${when.getMonth() + 1}月${when.getDate()}日`}${String(when.getHours()).padStart(2, "0")}:${String(when.getMinutes()).padStart(2, "0")}`;
+        const seconds = Math.max(1, Math.ceil((recovery.resetAt - now.getTime()) / 1000));
+        // Retry-After 必须在写状态行之前挂上（各协议的 endErr 都不接受额外响应头参数）
+        try { if (!res.headersSent) res.setHeader("retry-after", String(seconds)); } catch { /* 头已提交：退化成只靠文案带时刻 */ }
+        forwardResult = { ok: false, status: 429, errCode: "routing_cooldown",
+          error: `号池当前全部处于冷却期，${clock} 起陆续恢复；网关未提前重发（那只会把上游窗口再续一次）` };
+        sink.endErr(429, forwardResult.error, "rate_limit_error", "routing_cooldown");
+        cooldownReplied = true;
+      }
+    }
+    if (!cooldownReplied && !forwardResult?.ok && !res.writableEnded && !res.destroyed) {
       const noRoute = group ? `模型组「${model}」当前没有可用成员` : "当前没有可用渠道";
       sink.endErr(forwardResult?.status || 503, forwardResult?.error || noRoute, "upstream_error",
         forwardResult?.errCode || (group ? "no_group_member" : "no_route"));
@@ -859,7 +890,13 @@ async function handleCompletion(req, res, ctx, protocol) {
     oplog.insert({ ts: Date.now(), apiKeyPrefix: ctx.apiKeyPrefix, channel: channelUsed, model, status: ok ? "success" : forwardResult?.errCode === "cancelled" ? "cancelled" : "error", ms,
       promptTokens: aggregatedUsage(events, "in"), completionTokens: aggregatedUsage(events, "out"), errCode: forwardResult?.errCode,
       sensitiveHits: forwardResult?.outboundHits || "", attempts });
-    if (ok) usagehook.afterRequest({ apiKeyId: ctx.apiKeyId, channel: channelUsed, model, ms, promptTokens: aggregatedUsage(events, "in"), completionTokens: aggregatedUsage(events, "out") });
+    // 落账必须带上 accountId：号池每行的「今日 N 次 · N」就靠它，缺了这一维，
+    // "整池为什么同时冷却"这类问题在界面上永远查不出是哪个号烧的（历史回归）。
+    if (ok) usagehook.afterRequest({
+      apiKeyId: ctx.apiKeyId, channel: channelUsed, model, ms,
+      promptTokens: aggregatedUsage(events, "in"), completionTokens: aggregatedUsage(events, "out"),
+      accountId: forwardResult?.accountId || "", accountName: forwardResult?.accountName || "",
+    });
     await maybeWriteToMemory(body, channelUsed, model, ok ? "success" : "error");
   } catch (e) {
     // 异常路径同样要把推迟的账补记：emit 抛错、sink 写失败这些都会在「执行器已经

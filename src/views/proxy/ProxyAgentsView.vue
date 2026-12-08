@@ -229,7 +229,7 @@ const SMS_ONLY_CHANNELS: ProxyChannelId[] = ["autoclaw", "loomy"];
 // 前端不渲染签到与自动签到入口——点了一次「一键签到」只得到一条无意义结果，徒增困惑。
 // 与 NO_OAUTH_CHANNELS 同一分工：渠道能力的展示层开关，判定口径在各自适配器
 // MonkeyCode 双站：上游没有签到 / 每日任务类活动（也没有余额接口），一并归入不适用。
-// 千问办公双站：上游没有可领取的每日活动（Agent2Providers endpoints.rs supports_checkin=false），
+// 千问办公双站：上游没有可领取的每日活动（上游不下发 supports_checkin），
 // 适配器如实回报 unavailable，故不渲染签到入口。
 // Command Code 同样没有签到 / 领取活动（capabilities.checkin=false）。
 // Kiro / Antigravity / OrcaTerm 上游没有签到类活动；豆包工作已接每日签到（写链路 + 回查）。
@@ -1293,6 +1293,33 @@ async function releaseCool(acc: ProxyAccount) {
   }
 }
 
+// ===== 渠道×模型共享冷却（整条渠道一个判定，不属于任何一个号）=====
+// 与上面 releaseCool 的区别必须在界面上说得清：解号只解那个号；解渠道等于宣布
+// "这堵墙不在这家这个模型上"，之后整条池子会重新接这个模型的量，误点代价大得多。
+// 所以是独立入口 + 独立确认，不与「解冷却」合并成一个按钮。
+const chanCoolBusy = ref("");
+/** 剩余时长：与账号级共用 fmtLeft，同一把秒表，读数口径必须一致 */
+function chanCoolLeft(until: number): string {
+  return until > now.value ? fmtLeft(until - now.value) : "";
+}
+async function releaseChanCool(channel: ProxyChannelId, model: string) {
+  if (chanCoolBusy.value) return;
+  chanCoolBusy.value = model;
+  try {
+    const r = await api.proxyChannelCoolOff(channel, model);
+    if (r.ok === false) {
+      toast(r.message || "解除失败", "err");
+      return;
+    }
+    toast(`已解除该渠道在 ${model} 上的共享冷却，此模型重新对全池开放`);
+  } catch (e) {
+    toast(String((e as Error).message || e), "err");
+  } finally {
+    chanCoolBusy.value = "";
+    await refresh();
+  }
+}
+
 async function doDelete() {
   if (!delRow.value) return;
   try {
@@ -1736,7 +1763,10 @@ function tickNow() {
   const t = todayStr();
   if (t !== today.value) today.value = t; // 跨天：行内签到三态自动回退（模板吃响应式的 today）
   const needs = pool.value.some(
-    (c) => (c.health && c.health.until > now.value) || c.accounts.some((a) => a.status === "cooling" && a.coolUntil)
+    (c) =>
+      (c.health && c.health.until > now.value)
+      || (c.channelCool || []).some((m) => m.until > now.value)
+      || c.accounts.some((a) => a.status === "cooling" && a.coolUntil)
   );
   if (needs) now.value = Date.now();
 }
@@ -2046,7 +2076,13 @@ onUnmounted(() => {
         <!-- 聚合顶部（单一数据源实时推导） -->
         <div class="agg">
           <div class="agg-item">
-            <span>总余额</span>
+            <span>
+              可用余额
+              <QMark
+                :width="340"
+                text="只累加「此刻在线且已绑定凭据」的账号，这也是路由打分实际看到的量。冷却中 / 已耗尽 / 需重登 / 已停用的号都不计入，所以整池被限流时这里必然是 0——这不代表号里没有积分：旁边的「全池」与下方逐行余额才是这批号的总量。要恢复流量只能等冷却到点、点「解冷却」，或补新号。"
+              />
+            </span>
             <div class="agg-val">
               <el-tooltip
                 :content="isZcodeChannel(ch.id) ? `${fmtInt(ch.summary.totalCredits)} Tokens` : (isQoderChannel(ch.id) ? `${fmtCredits(ch.summary.totalCredits)} Credits（精确值 ${ch.summary.totalCredits}）` : '')"
@@ -2057,6 +2093,11 @@ onUnmounted(() => {
               </el-tooltip>
               <!-- 单位一直显示：积分 / Tokens / Credits（按渠道口径，只给数字看不出量纲） -->
               <em class="agg-unit">{{ balanceUnit(ch.id) }}</em>
+              <!-- 两个口径并排的理由：只看可用余额会在"全池冷却"时读出 0，而每行还挂着 800+ 的余额，
+                   同屏矛盾会让人误判成"号被跑光"，实际只是当日频率墙。全池合计一并给出。 -->
+              <em v-if="(ch.summary.pooledCredits ?? 0) > ch.summary.totalCredits" class="agg-unit agg-unit-all">
+                / 全池 {{ fmtBalance(ch.summary.pooledCredits ?? 0, ch.id) }}
+              </em>
             </div>
           </div>
           <div class="agg-item"><span>账号数</span><b>{{ ch.summary.accountCount }}</b></div>
@@ -2064,6 +2105,28 @@ onUnmounted(() => {
           <div class="agg-item"><span>最早到期</span><b>{{ ch.summary.earliestExpire ? fmtDate(ch.summary.earliestExpire) : "-" }}</b></div>
           <div class="agg-item"><span>今日消耗</span><b>{{ ch.summary.todayReq }} 次 · {{ fmtK(ch.summary.todayTokens) }}</b></div>
           <div class="agg-item"><span>上次刷新</span><b>{{ fmtAgo(ch.summary.lastCreditsAt) }}</b></div>
+        </div>
+        <!-- 渠道×模型共享冷却：这是**整条渠道**的一个判定，刻意不摊进下面每一行账号里。
+             十个号各显示一条相同原因，用户读到的是「十个号都坏了」，
+             而事实是「一条与号无关的墙」——两种判断的处置动作完全相反（前者会去救号，后者只需等）。 -->
+        <div v-if="ch.channelCool && ch.channelCool.length" class="chan-cool">
+          <div class="chan-cool-hd">
+            <span class="tag tag-warn">整条渠道限额</span>
+            <span>下列模型在这家渠道上对所有号都不可用，与号本身无关；到点自动恢复，期间该模型的请求直接改走其他渠道。</span>
+          </div>
+          <div v-for="mc in ch.channelCool" :key="mc.model" class="chan-cool-row">
+            <code>{{ mc.model }}</code>
+            <span class="chan-cool-why">{{ mc.reason || "同渠道多个号先后在此模型撞上限额" }}</span>
+            <span class="mono chan-cool-left">剩 {{ chanCoolLeft(mc.until) }}</span>
+            <button
+              class="btn btn-sm"
+              :disabled="chanCoolBusy === mc.model"
+              title="确认这堵墙已经不在了：解除后该模型立刻重新对所有号开放（下一次请求若仍被上游拒绝，会重新计入并再次冷却）"
+              @click="releaseChanCool(ch.id, mc.model)"
+            >
+              {{ chanCoolBusy === mc.model ? "解除中…" : "解除限额" }}
+            </button>
+          </div>
         </div>
         <!-- 账号明细表格：参考用量明细 table table-bare 标准 -->
         <div class="table-scroll" style="margin-top: 8px">
@@ -3366,6 +3429,12 @@ onUnmounted(() => {
   font-size: 11px;
   color: var(--text-3);
 }
+/* 全池合计的补充读数：视觉上必须弱于主读数（它是"总量"，主读数是"可用量"），
+   但两者同框——分开放会让人以为页面上有两个互相矛盾的余额 */
+.agg-unit-all {
+  margin-left: 2px;
+  opacity: 0.86;
+}
 /* 工具栏控件同高端对齐：左侧下拉的可见框是 el-select__wrapper 的 34px（全局 .f-el-select
    标准），故外层 .el-select 与右侧各按钮一律 34px——此前后者 24px + 外层 24px 内层 34px
    的错配会让下拉向下溢出 10px，一排控件高低参差 */
@@ -4169,6 +4238,50 @@ onUnmounted(() => {
 /* ===== 状态列：冷却剩余 + 点击弹最近错误小窗 ===== */
 .cool-left {
   margin-left: 6px;
+  font-size: 10.5px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+/* ===== 渠道×模型共享冷却：整条渠道一条横幅，位置就在聚合行与账号表之间 =====
+   刻意做成"渠道级"的形状（横幅 + 表外），而不是塞进账号表某一行：
+   它描述的不是任何一个号，视觉上如果被读成一行号，用户就会去点那一行的「解冷却」。 */
+.chan-cool {
+  margin-top: 10px;
+  padding: 9px 12px 10px;
+  border: 1px solid color-mix(in srgb, var(--warn, #d97706) 34%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--warn, #d97706) 7%, transparent);
+}
+.chan-cool-hd {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+.chan-cool-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 7px;
+  font-size: 11.5px;
+}
+.chan-cool-row code {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--text-3) 14%, transparent);
+  font-size: 11px;
+}
+.chan-cool-why {
+  flex: 1 1 auto;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chan-cool-left {
+  flex: 0 0 auto;
   font-size: 10.5px;
   color: var(--text-3);
   font-variant-numeric: tabular-nums;

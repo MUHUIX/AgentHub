@@ -13,11 +13,11 @@
 // ── 它与 route-plan 的分工 ───────────────────────────────────
 // route-plan 是纯函数：给账号数组，返回带原因的位次。
 // 本模块负责从号池取出真实账号、把运行期状态喂进去、再把结果翻译成调用方要的东西：
-//   · pinForBinding  同渠道多号时，算出「这一轮该钉哪个号」
-//   · bestEffort     全渠道都没可用号时，挑一个冷却中但恢复最早的强试一次
-//   · failureAction  失败后该记退避、记垫底，还是什么都不记
-//   · requestNeeds   这次请求要不要 tools / images / video
-//   · previewModel   只读的计划预览（IPC 用，不产生任何副作用）
+//   · pinForBinding    同渠道多号时，算出「这一轮该钉哪个号」
+//   · earliestRecovery 全渠道都没可用号时，算出最早恢复的时刻（只报时刻，不提前重发）
+//   · failureAction    失败后该记退避、记垫底，还是什么都不记
+//   · requestNeeds     这次请求要不要 tools / images / video
+//   · previewModel     只读的计划预览（IPC 用，不产生任何副作用）
 //
 // ── 为什么 pin 而不是改执行器 ────────────────────────────────
 // 执行器已经有 `pinAccountId`：积分优先选号就靠它把账号钉住，pin 失效时还会自己回落。
@@ -27,7 +27,7 @@
 // 所有增强只在「多候选 / 异常 / 兜底」时生效：
 //   · 单账号渠道直接返回空 pin，不改变原有行为；
 //   · 能力过滤后一个候选都不剩时保留原候选，宁可让上游回明确的 400；
-//   · 只有 cooling 账号允许强试，余额耗尽/无凭据强试没有意义。
+//   · 全渠道都在冷却时只报最早恢复时刻、不提前重发（违约重发会把上游窗口续期）。
 "use strict";
 const pool = require("../proxy/pool.cjs");
 const routePlan = require("./route-plan.cjs");
@@ -38,7 +38,7 @@ const lgwConfig = require("./config.cjs");
 // 这里的 require 会拿到半初始化的模块对象，表现是 failureAction 偶发不可用）。
 const retryPolicy = require("./retry-policy.cjs");
 
-/** 这次请求需要哪些能力。判定与 Agent2API 的 RequestNeeds 同口径。 */
+/** 这次请求需要哪些能力。判据在此单点：计划预览与转发路径共用同一份，两处各写迟早分叉。 */
 function requestNeeds(body) {
   const messages = Array.isArray(body && body.messages) ? body.messages : [];
   const needs = { tools: false, images: false, video: false };
@@ -92,6 +92,10 @@ function supportsBinding(binding, needs) {
 function failureAction(errCode, failureScope) {
   // 非账号作用域一律不罚号（出口 / 宿主链路 / 本次调用自身），判据单点见 retry-policy
   if (retryPolicy.isNonAccountScope(failureScope)) return "none";
+  // 账号×模型这一档不给账号记位次账：那笔账已经落在那对组合上了，账号本身没被判故障。
+  // 只看错误码会漏掉这条——插件申报 `scope:account-model` 的限流归一后就是 `rate`，
+  // 光按码判会给一个本身健康的号垫底 30 分钟。
+  if (failureScope === "account-model") return "none";
   // 归一（剥 UPSTREAM_ 前缀 + 语义码别名）由 retry-policy 单点负责，本函数只写动作表
   const code = retryPolicy.normalizeCode(errCode);
   // 模型级限流罚「账号×模型」负缓存（applyExtensionFailure/applyFailure 已落），不再让账号垫底
@@ -145,30 +149,52 @@ function pinForBinding(binding, options = {}) {
 }
 
 /**
- * 全渠道没有可用账号时的兜底：挑「冷却中且恢复最早」的那个强试一次。
- * 与 Agent2API 的第一级兜底同语义 —— 上游若已实际解除限额就能成功，
- * 否则把真实的 429 与恢复时间带回客户端，比直接 503 有用。
- * 余额耗尽 / 无凭据的账号不参与：那不是"等一会儿就好"的状态。
+ * 全渠道没有可用账号时，算出「最早可能恢复」的那一刻——**只报时刻，不提前重发**。
+ *
+ * 为什么不再强试一次：冷却本身就是一条"到点之前别碰上游"的记账。把它违约执行的那次请求
+ * 几乎必然再撞一次同样的墙，而撞击本身会把上游的限流窗口重新续期——于是每个号都被这样
+ * 一轮轮续下去，倒计时永远回不到零。用户看到的"全池同时冷却、永远等不到"就是这么来的。
+ * 把最早恢复时刻随 429 + Retry-After 交回客户端，退避这件事才做得对（客户端会读）。
+ *
+ * 三处来源都要算，漏一处就会报出一个比真实更早、因而必然再撞的时刻：
+ *   · 账号级 cooling；
+ *   · 账号×模型负缓存；
+ *   · 渠道×模型共享冷却。
+ * 余额耗尽 / 无凭据 / 停用不参与：那不是"等一会儿就好"的状态。
  */
-function bestEffort(bindings, now = Date.now()) {
-  let best = null;
+function earliestRecovery(bindings, now = Date.now()) {
+  let best = 0;
+  let bestAccount = null;
+  let bestBinding = null;
+  const note = (until) => {
+    const at = Number(until) || 0;
+    if (at > now && (!best || at < best)) best = at;
+  };
   for (const binding of Array.isArray(bindings) ? bindings : []) {
     if (!binding || !binding.channel || !binding.realModel) continue;
+    const model = String(binding.realModel);
+    note(pool.channelCoolUntil?.(binding.channel, model, now));
     let rows;
     try {
-      rows = pool.accountPlan(binding.channel, undefined, [], 0, String(binding.realModel));
+      rows = pool.accountPlan(binding.channel, undefined, [], 0, model);
     } catch {
       continue;
     }
     for (const row of Array.isArray(rows) ? rows : []) {
       const account = row && row.account;
-      if (!account || account.status !== "cooling") continue;
-      const until = Number(account.coolUntil) || 0;
-      if (!(until > now)) continue;
-      if (!best || until < best.resetAt) best = { binding, accountId: account.id, resetAt: until };
+      if (!account) continue;
+      // 违约强试只在"配置允许"时才用得上这两个字段；时刻则三处来源都要算
+      if (account.status === "cooling" && Number(account.coolUntil) > now
+        && (!bestAccount || Number(account.coolUntil) < Number(bestAccount.coolUntil))) {
+        bestAccount = account;
+        bestBinding = binding;
+      }
+      note(account.status === "cooling" ? account.coolUntil : 0);
+      for (const cool of pool.accountModelCool(account.id) || []) note(cool.until);
     }
   }
-  return best;
+  if (!best) return null;
+  return { resetAt: best, accountId: bestAccount ? bestAccount.id : "", binding: bestBinding };
 }
 
 /** 号池的中文原因 → 计划里的状态码（预览面板用；未知一律 blocked）。 */
@@ -213,11 +239,16 @@ async function previewModel(model, options = {}) {
       state: reasonState(row.reason),
       reason: String(row.reason || ""),
     }));
+    // 渠道×模型共享冷却单独列一份，而不是只把它摊成"每个账号一条相同的原因"：
+    // 十个号显示十行"该渠道此模型共享冷却中"会让人以为是十个号各自坏了，
+    // 而事实是一条与号无关的墙。界面拿这一行去说"这一家这个模型整条在等"。
+    const shared = pool.channelCoolUntil(binding.channel, binding.realModel, Date.now());
     return {
       channel: binding.channel,
       realModel: binding.realModel,
       group: binding.groupName || "",
       stickyHit: plan.stickyHit,
+      channelCooling: shared ? { until: shared } : null,
       ordered: plan.ordered,
       blocked,
     };
@@ -233,7 +264,7 @@ module.exports = {
   stickyMode,
   stickyKeyFor,
   pinForBinding,
-  bestEffort,
+  earliestRecovery,
   reasonState,
   previewModel,
 };

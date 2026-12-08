@@ -95,6 +95,10 @@ function defaultConfig(): AppConfig {
       channelFailoverMax: 3,
       channelCooldownMs: 120000,
       channelCooldownCapMs: 900000,
+      // 冷却档位与作用域策略：与 stores/app.ts、后端 config.cjs 三处同一套默认值，
+      // 预览里也要给全，否则配置页首帧读到 undefined 会把开关渲染成"关"、误导成真实状态。
+      cooldownTunables: { softBaseMs: 60000, softCapMs: 7200000, breakerThreshold: 3, breakerBaseMs: 1800000, breakerCapMs: 21600000 },
+      coolPolicy: { rateScopesWholeAccount: false, channelShareEnabled: true, channelRateThreshold: 2, poolWideRetryEnabled: false },
       ccSwitchModel: "",
       channelEnabled: {},
       checkinAutoRules: {},
@@ -332,8 +336,11 @@ const PROXY_POOL = [
   {
     id: "workbuddy", display: "WorkBuddy CN", domain: "copilot.tencent.com", costTier: "", poolStrategy: "credit_first",
     health: null as { until: number; reason: string; streak: number } | null,
+    // 渠道×模型共享冷却：整条渠道在这个模型上被上游挡着，与下面任何一个号都无关。
+    // 用户看到的应该是「这一家这个模型在等」，而不是「十个号各自冷却」——形状就长这样。
+    channelCool: [{ channel: "workbuddy", model: "hy3-preview", until: NOW + 420_000, reason: "同渠道两个号先后在此模型撞上日额墙" }] as { channel: string; model: string; until: number; reason: string }[],
     checkinAuto: { enabled: false, time: "09:00", jitterMin: 0 },
-    summary: { channel: "workbuddy", totalCredits: 34120, accountCount: 2, onlineCount: 1, earliestExpire: NOW + 12 * 86400000, expiringSoon: false, todayReq: 203, todayTokens: 41200, lastCreditsAt: ago(40) },
+    summary: { channel: "workbuddy", totalCredits: 34120, pooledCredits: 41230, accountCount: 2, onlineCount: 1, earliestExpire: NOW + 12 * 86400000, expiringSoon: false, todayReq: 203, todayTokens: 41200, lastCreditsAt: ago(40) },
     accounts: [
       // 该渠道今日已全部签完（工具栏按钮应显示"签到成功"完成态）
       { id: "a3", channel: "workbuddy", uid: "wb_7c21", name: "工作号", status: "online", credits: 34120, creditsAt: ago(40), expiresAt: NOW + 12 * 86400000, coolUntil: 0, coolReason: "", source: "scan", lastUsed: ago(8), todayReq: 203, todayTokens: 41200, createdAt: NOW - 15 * 86400000, hasToken: true, packages: [{ code: "wb-base", name: "CodeBuddy 个人版月度包", total: 30000, used: 0, remaining: 30000, expiresAt: NOW + 12 * 86400000, expired: false, expiringSoon: false }, { code: "wb-fission", name: "国内运营裂变包", total: 5000, used: 880, remaining: 4120, expiresAt: NOW + 6 * 86400000, expired: false, expiringSoon: false }], checkin: { day: TODAY, at: NOW - 4000000, action: "checkin", ok: true, already: true, streakDays: 12, message: "今日已签到" } },
@@ -2117,9 +2124,18 @@ export const mock = {
       case "proxy_account_remove_batch":
       case "proxy_account_note":
       case "proxy_account_toggle":
+      case "proxy_channel_cool_off":
       case "proxy_oauth_cancel":
       case "proxy_oauth_submit_callback":
         return { ok: true };
+      // 冷却策略的实际生效值：预览里恒等于上方 coolPolicy 默认值，
+      // 因此配置页那条「与后端现值不同」的告警在浏览器预览下不会出现（它是真机专用的）。
+      case "proxy_cool_policy":
+        return {
+          ok: true,
+          pool: { channelShareEnabled: true, channelRateThreshold: 2 },
+          classify: { rateScopesWholeAccount: false },
+        };
       // 明文导出（预览）：形状与主进程一致，凭据是占位明文
       case "proxy_account_export_plain":
         return {

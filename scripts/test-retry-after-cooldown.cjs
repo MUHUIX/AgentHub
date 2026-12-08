@@ -34,7 +34,10 @@ async function main() {
     const t0 = Date.now();
     const cls = classifyUpstream({ status: 429, message: "rate limited", retryAfterMs: 7200000 }, false);
     const t1 = Date.now();
-    ok(cls.kind === "rate" && cls.resetMs > 0, `归类 rate 且 resetMs>0（实际 ${cls.resetMs}）`);
+    // 没有主语的限流一律只记「账号×模型」：一个模型到顶不该把整个账号连坐掉。
+    // 本文件的主判据仍是 resetMs 的单位（绝对时刻 vs 裸时长），kind 这一档顺带钉住作用域。
+    ok(cls.kind === "model_rate" && cls.scope === "account-model" && cls.resetMs > 0,
+      `归类 model_rate / account-model 且 resetMs>0（实际 ${cls.kind} / ${cls.scope} / ${cls.resetMs}）`);
     ok(cls.resetMs >= t0 + 7200000 && cls.resetMs <= t1 + 7200000,
       `resetMs = now+7200s（实际偏移 ${cls.resetMs - t0}ms，期望 ≈7200000ms）`);
     // 回归钉子：旧实现返回裸时长 7200000 —— 比 1970 年之后的任何 now 都小，冷却立失效
@@ -56,7 +59,21 @@ async function main() {
   console.log("\n[3] 两者皆缺 → resetMs=0，交回 applyCool 的 softBackoff 兜底");
   {
     const cls = classifyUpstream({ status: 429, message: "too many requests" }, false);
-    ok(cls.kind === "rate" && cls.resetMs === 0, `resetMs=0（实际 ${cls.resetMs}）`);
+    ok(cls.kind === "model_rate" && cls.scope === "account-model" && cls.resetMs === 0,
+      `resetMs=0（实际 ${cls.kind} / ${cls.scope} / ${cls.resetMs}）`);
+  }
+
+  console.log("\n[3b] 账号级证据必须仍然升整号（收窄默认值不等于取消账号级）");
+  {
+    // 主语明确是这个账号的钱包：这种墙换模型也没用，只记组合会让该号被反复选中反复白撞
+    const wall = classifyUpstream({ status: 429, message: "账户余额不足，请充值后重试" }, false);
+    ok(wall.kind === "rate" && wall.scope === "account", `余额类 → rate/account（实际 ${wall.kind} / ${wall.scope}）`);
+    // 4008 是套餐/计划级限额，跨渠道共用同码
+    const plan = classifyUpstream({ status: 429, code: 4008, message: "plan quota exceeded" }, false);
+    ok(plan.kind === "rate" && plan.scope === "account", `4008 → rate/account（实际 ${plan.kind} / ${plan.scope}）`);
+    // 402 语义（含 planLimit 申报）本就是账号级，不受本次收窄影响
+    const credit = classifyUpstream({ status: 402 }, true);
+    ok(credit.kind === "credit" && credit.scope === "account", `402/planLimit → credit/account（实际 ${credit.kind} / ${credit.scope}）`);
   }
 
   console.log("\n[4] 消费端口径抽查：coolAccountMs 的 Math.max 不再吞掉冷却");

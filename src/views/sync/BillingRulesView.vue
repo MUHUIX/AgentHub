@@ -817,7 +817,7 @@ watch(() => app.activePage, (p) => {
                   <el-option value="CNY" label="CNY" /><el-option value="USD" label="USD" />
                 </el-select>
               </td>
-              <td><input class="f-input mini-input" type="date" v-model="draftRows[draftKey(u)].effectiveFrom" /></td>
+              <td><el-date-picker v-model="draftRows[draftKey(u)].effectiveFrom" type="date" value-format="YYYY-MM-DD" placeholder="日期" popper-class="glass-popper" size="small" style="width: 138px" /></td>
               <td class="op-cell">
                 <button v-if="activePriceByModel.has(u.modelId)" class="btn-outline sm" @click="extendRowPriceBack(u)">补生效日期</button>
                 <button class="btn-outline sm" @click="openMerge(u)">归并</button>
@@ -844,85 +844,75 @@ watch(() => app.activePage, (p) => {
       </div>
     </div>
 
-    <!-- 改价 / 新增 弹层。Teleport 到 body 后就没有 .sync-scope 祖先了，
-         而 .overlay / .modal 的定位与显隐全部写在 sync.css 的 .sync-scope 作用域下，
-         漏掉这个类不只是"不好看"：.modal 会退回 static，变成一个常驻 body 文档流里的普通块，
-         给整个文档凭空加几百像素高度，外壳从此可被滚动/推走。改价与历史两个 Teleport 都要带上它 -->
-    <Teleport to="body">
-      <div class="overlay sync-scope" :class="{ show: editModal.show }" @click="editModal.show = false"></div>
-      <div class="modal price-modal sync-scope" :class="{ show: editModal.show }">
-        <div class="m-head">
-          <h3>{{ editModal.isNew ? "新增模型价格" : "修改价格" }}
-            <span class="m-sub mono">{{ editModal.form.modelId }}</span>
-          </h3>
-          <button class="d-close" @click="editModal.show = false">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
-          </button>
+    <!-- 改价 / 新增弹窗：与全局设置弹窗、导入 / 归并弹窗同一套 el-dialog 玻璃样式（settings-dialog，
+         玻璃底 / 发丝边 / 幽灵关闭钮 / 弹簧进场全部继承 element.css 全局 .el-dialog，与「总览」DayModal 同一条曲线）。
+         class 里的 sync-scope 必须保留：弹窗内容用的 .m-hint / .form-field / .f-input / .tabs / .btn-cta
+         全部写在 sync.css 的 .sync-scope 作用域下，append-to-body 后漏掉它这些样式会整体失效 -->
+    <el-dialog v-model="editModal.show" class="settings-dialog sync-scope" width="560px" align-center append-to-body>
+      <template #header>
+        <div>
+          <div class="sd-title">{{ editModal.isNew ? "新增模型价格" : "修改价格" }}</div>
+          <div class="sd-sub mono" v-if="editModal.form.modelId">{{ editModal.form.modelId }}</div>
         </div>
-        <div class="m-body">
-          <div class="form-grid" style="grid-template-columns: 1fr 1fr">
-            <div class="form-field" v-if="editModal.isNew" style="grid-column: 1 / -1">
-              <label>模型 ID（与用量记录中的模型名一致）</label>
-              <input class="f-input mono" v-model="editModal.form.modelId" placeholder="如 glm-5.3" />
-            </div>
-            <div class="form-field">
-              <label>输入 /M</label><input class="f-input mono" type="number" step="0.01" min="0" v-model="editModal.form.inputPerM" />
-            </div>
-            <div class="form-field">
-              <label>输出 /M</label><input class="f-input mono" type="number" step="0.01" min="0" v-model="editModal.form.outputPerM" />
-            </div>
-            <div class="form-field">
-              <label>缓存读 /M</label><input class="f-input mono" type="number" step="0.01" min="0" v-model="editModal.form.cacheReadPerM" />
-            </div>
-            <div class="form-field">
-              <label>缓存写 /M</label><input class="f-input mono" type="number" step="0.01" min="0" v-model="editModal.form.cacheWritePerM" />
-            </div>
-            <div class="form-field">
-              <label>币种</label>
-              <el-select v-model="editModal.form.currency" class="f-el-select" popper-class="glass-popper" style="width: 100%">
-                <el-option value="CNY" label="CNY 人民币" /><el-option value="USD" label="USD 美元" />
-              </el-select>
-            </div>
-            <div class="form-field">
-              <label>生效日期（默认今天，可改到过去补录历史价）</label>
-              <input class="f-input" type="date" v-model="editModal.form.effectiveFrom" />
-            </div>
-          </div>
-          <p class="m-hint">保存后关闭现行价格段并生成新版本，旧版本永久保留；全部历史费用按新版本自动重算。</p>
-          <div class="modal-actions">
-            <button class="btn-outline" @click="editModal.show = false">取消</button>
-            <button class="btn btn-cta" @click="submitEdit">保存新版本</button>
-          </div>
+      </template>
+      <div class="form-grid" style="grid-template-columns: 1fr 1fr">
+        <div class="form-field" v-if="editModal.isNew" style="grid-column: 1 / -1">
+          <label>模型 ID（与用量记录中的模型名一致）</label>
+          <input class="f-input mono" v-model="editModal.form.modelId" placeholder="如 glm-5.3" />
+        </div>
+        <div class="form-field">
+          <label>输入 /M</label><input class="f-input mono" type="number" step="0.01" min="0" v-model="editModal.form.inputPerM" />
+        </div>
+        <div class="form-field">
+          <label>输出 /M</label><input class="f-input mono" type="number" step="0.01" min="0" v-model="editModal.form.outputPerM" />
+        </div>
+        <div class="form-field">
+          <label>缓存读 /M</label><input class="f-input mono" type="number" step="0.01" min="0" v-model="editModal.form.cacheReadPerM" />
+        </div>
+        <div class="form-field">
+          <label>缓存写 /M</label><input class="f-input mono" type="number" step="0.01" min="0" v-model="editModal.form.cacheWritePerM" />
+        </div>
+        <div class="form-field">
+          <label>币种</label>
+          <el-select v-model="editModal.form.currency" class="f-el-select" popper-class="glass-popper" style="width: 100%">
+            <el-option value="CNY" label="CNY 人民币" /><el-option value="USD" label="USD 美元" />
+          </el-select>
+        </div>
+        <div class="form-field">
+          <label>生效日期（默认今天，可改到过去补录历史价）</label>
+          <el-date-picker v-model="editModal.form.effectiveFrom" type="date" value-format="YYYY-MM-DD" placeholder="选择日期" popper-class="glass-popper" style="width: 100%" />
         </div>
       </div>
-    </Teleport>
+      <p class="m-hint">保存后关闭现行价格段并生成新版本，旧版本永久保留；全部历史费用按新版本自动重算。</p>
+      <div class="modal-actions">
+        <button class="btn-outline" @click="editModal.show = false">取消</button>
+        <button class="btn btn-cta" @click="submitEdit">保存新版本</button>
+      </div>
+    </el-dialog>
 
-    <!-- 价格历史抽屉 -->
-    <Teleport to="body">
-      <div class="overlay sync-scope" :class="{ show: historyModal.show }" @click="historyModal.show = false"></div>
-      <div class="drawer-panel" :class="{ show: historyModal.show }">
-        <div class="m-head">
-          <h3>价格历史 <span class="m-sub mono">{{ historyModal.modelId }}</span></h3>
-          <button class="d-close" @click="historyModal.show = false">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
-          </button>
+    <!-- 价格历史弹窗：与改价 / 导入 / 归并同款 el-dialog 玻璃外壳（居中弹出，与「总览」DayModal 同一条曲线） -->
+    <el-dialog v-model="historyModal.show" class="settings-dialog sync-scope" width="440px" align-center append-to-body>
+      <template #header>
+        <div>
+          <div class="sd-title">价格历史</div>
+          <div class="sd-sub mono" v-if="historyModal.modelId">{{ historyModal.modelId }}</div>
         </div>
-        <ul class="version-timeline">
-          <li v-for="(v, i) in historyModal.versions" :key="v.id" :class="{ now: i === 0 }">
-            <div class="vt-time">
-              <b>{{ effLabel(v.effectiveFrom) }}</b>
-              {{ v.effectiveTo ? "至 " + formatDateTime(v.effectiveTo) : "· 至今" }}
-              <span class="pill" :class="i === 0 ? 'blue' : ''" v-if="i === 0">现行</span>
-              <span class="pill" :class="srcPillClass(v.source)" style="margin-left: 4px">{{ sourceLabel[v.source] || v.source }}</span>
-              <span v-if="v.currency === 'USD'" class="pill ok" style="margin-left: 4px">USD</span>
-            </div>
-            <div class="vt-price mono">输入 {{ v.inputPerM.toFixed(2) }} · 输出 {{ v.outputPerM.toFixed(2) }} · 缓存读 {{ v.cacheReadPerM.toFixed(2) }}</div>
-            <div class="vt-by">由 {{ v.updatedBy || "未知设备" }} 于 {{ formatDateTime(v.updatedAt) }} 设置</div>
-          </li>
-          <li v-if="!historyModal.versions.length" style="border: none; color: var(--text-3)">暂无版本记录</li>
-        </ul>
-      </div>
-    </Teleport>
+      </template>
+      <ul class="version-timeline">
+        <li v-for="(v, i) in historyModal.versions" :key="v.id" :class="{ now: i === 0 }">
+          <div class="vt-time">
+            <b>{{ effLabel(v.effectiveFrom) }}</b>
+            {{ v.effectiveTo ? "至 " + formatDateTime(v.effectiveTo) : "· 至今" }}
+            <span class="pill" :class="i === 0 ? 'blue' : ''" v-if="i === 0">现行</span>
+            <span class="pill" :class="srcPillClass(v.source)" style="margin-left: 4px">{{ sourceLabel[v.source] || v.source }}</span>
+            <span v-if="v.currency === 'USD'" class="pill ok" style="margin-left: 4px">USD</span>
+          </div>
+          <div class="vt-price mono">输入 {{ v.inputPerM.toFixed(2) }} · 输出 {{ v.outputPerM.toFixed(2) }} · 缓存读 {{ v.cacheReadPerM.toFixed(2) }}</div>
+          <div class="vt-by">由 {{ v.updatedBy || "未知设备" }} 于 {{ formatDateTime(v.updatedAt) }} 设置</div>
+        </li>
+        <li v-if="!historyModal.versions.length" style="border: none; color: var(--text-3)">暂无版本记录</li>
+      </ul>
+    </el-dialog>
 
     <!-- 导入面板：与全局设置弹窗同一套 el-dialog 玻璃样式（settings-dialog）。
          class 里的 sync-scope 必须保留：弹窗内容用的 .m-hint / .form-field / .f-input / .tabs / .btn-cta
@@ -974,7 +964,7 @@ watch(() => app.activePage, (p) => {
         </p>
         <div class="form-field" style="max-width: 240px">
           <label>导入价格生效日期</label>
-          <input class="f-input" type="date" v-model="importModal.effectiveFrom" />
+          <el-date-picker v-model="importModal.effectiveFrom" type="date" value-format="YYYY-MM-DD" placeholder="选择日期" popper-class="glass-popper" style="width: 100%" />
         </div>
         <p class="m-hint">币种变化（如 CNY → USD）请在确认前留意是否符合该模型的实际计费币种。</p>
       </template>
@@ -1110,13 +1100,16 @@ td.op-cell { text-align: right; white-space: nowrap; }
 .cal-item { display: flex; gap: 9px; font-size: 12px; color: var(--text-2); line-height: 1.65; padding: 5px 0; }
 .cal-item svg { width: 14px; height: 14px; flex-shrink: 0; margin-top: 3px; color: var(--accent); }
 .cal-item b { color: var(--text); }
-.m-sub { font-size: 12px; color: var(--text-3); font-weight: 500; margin-left: 8px; }
-.price-modal { width: min(560px, 92vw); }
-/* 导入弹窗与全局设置弹窗同款 el-dialog：标题/副标题/宽度上限同值（源自 SettingsDialog） */
+/* 弹窗标题/副标题：与全局设置弹窗、导入 / 归并弹窗同款（sd-title/sd-sub 源自 SettingsDialog） */
 .sd-title { font-size: 15px; font-weight: 700; }
 .sd-sub { font-size: 11px; color: var(--text-3); margin-top: 2px; }
 .settings-dialog { max-width: calc(100vw - 48px); }
 .settings-dialog :deep(.el-dialog__body) { padding: 14px 16px 16px; }
+/* 日期选择器（el-date-picker）：scoped data-v 落不到 .el-date-editor 根，宽度靠模板内联 style；
+   这里穿透把输入框高度 / 字号对齐同排 .f-input / .mini-input（触发框底色、发丝边、聚焦光圈继承 element.css 全局规则） */
+.settings-dialog :deep(.el-date-editor .el-input__wrapper) { min-height: 32px; }
+.settings-dialog :deep(.el-date-editor .el-input__inner) { font-size: 12px; }
+.table-scroll :deep(.el-date-editor .el-input__wrapper) { min-height: 30px; }
 /* 价格表模型名下方的归并别名行 */
 .alias-line { display: flex; align-items: center; gap: 4px; font-size: 11px; color: var(--text-3); margin-top: 2px; }
 /* 自己已被归并的模型：这一行的价格不参与计费，用警示色而不是正文色，别让用户以为它还在生效 */
@@ -1134,10 +1127,8 @@ td.op-cell { text-align: right; white-space: nowrap; }
 .imp-row .ic.miss { color: var(--err); background: rgba(220, 38, 38, 0.1); }
 .imp-row .m { font-weight: 600; color: var(--text); }
 .imp-row .d { color: var(--text-3); font-size: 11.5px; margin-left: auto; }
-.drawer-panel { position: fixed; top: 0; right: -420px; width: 400px; height: 100vh; background: var(--surface); border-left: 1px solid var(--border); box-shadow: var(--shadow-lg); z-index: 60; transition: right .3s cubic-bezier(.16,1,.3,1); padding: 18px 20px; overflow-y: auto; }
-.drawer-panel.show { right: 0; }
-.drawer-panel .m-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 18px; }
-.version-timeline { list-style: none; }
+/* 价格历史列表：居中 el-dialog 内限高滚动（不再是从右滑出的抽屉） */
+.version-timeline { list-style: none; margin: 0; max-height: min(58vh, 460px); overflow-y: auto; padding-right: 4px; }
 .version-timeline li { position: relative; padding: 0 0 18px 18px; border-left: 2px solid var(--border-strong); margin-left: 6px; }
 .version-timeline li.now { border-left-color: var(--accent); }
 .version-timeline li::before { content: ""; position: absolute; left: -6px; top: 2px; width: 10px; height: 10px; border-radius: 50%; background: var(--surface); border: 2px solid var(--text-3); }

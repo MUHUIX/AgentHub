@@ -156,7 +156,7 @@ function createExtensionExecutor({ pool, poolService, onSuccess = () => {}, onFa
         try { await onSuccess(account.id, model); }
         catch { try { onDiagnostic({ code: "POOL_SUCCESS_RECORD_FAILED", invocationId }); } catch { /* Reporting cannot re-execute a model. */ } }
       }
-      return { ok: true, accountId: account.id, committed, events, replay, executionFacts: executionFacts(),
+      return { ok: true, accountId: account.id, accountName: account.name || "", committed, events, replay, executionFacts: executionFacts(),
         ms: Date.now() - startedAt, firstByteMs: firstContentAt ? firstContentAt - startedAt : 0 };
     } catch (cause) {
       // A permission/account mutation may race a pool callback and produce an

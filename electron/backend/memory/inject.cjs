@@ -292,10 +292,14 @@ function tomlManagedCommand(adapter) {
 }
 
 // ---------- DSH cordis.patch.yml（issue #170：DSH 不读 mcp.json，接入走 profile patch 层） ----------
-// patch 文件是顶层 YAML 数组，条目形如（与官方 patch 实样同构）：
+// patch 文件是顶层 YAML 数组，条目形如（与 loader 方言同构）：
 //   - insert:
-//       - resolve: '@deepseek-ai/dsh-mcp-client'
-//         config: { transport: stdio, serverName: ..., command: ..., args: [...] }
+//       - id: mcp-agenthub-memory
+//         name: '@deepseek-ai/dsh-mcp-client'
+//         config: { serverName: ..., transport: stdio, command: ..., args: [...] }
+// 行只认 id / name / config / disabled / inject / intercept / isolate：name 是插件包说明符，
+// 缺了 loader 就解析不出要挂哪个插件，整行静默跳过（2026-12-08 实测：先前写的 resolve: 属非法字段，
+// YAML 自证能过但 DSH 里连不出工具，排查代价极高，勿再改回 resolve）。
 // 只做文本级受控块操作（对齐 TOML 铁律：绝不全量解析用户 patch——它允许 !!js 表达式，
 // 通用 YAML 解析无法安全覆盖）；块内文本写入前用 js-yaml 单块解析自证（js-yaml 缺失则跳过）。
 
@@ -337,19 +341,26 @@ function cordisPatchFiles(adapter) {
     .filter((f) => fs.existsSync(f));
 }
 
+/** loader 行的稳定 id 与插件包说明符：缺 name 时 loader 解析不出要挂哪个插件，整行静默跳过 */
+const CORDIS_ROW_ID = "mcp-agenthub-memory";
+const CORDIS_ROW_NAME = "@deepseek-ai/dsh-mcp-client";
+
 function cordisBlock(command, args, env) {
   const argLines = (args || []).map((a) => `          - ${ymlString(a)}`).join("\n");
-  const envLines = Object.entries(env || {}).map(([k, v]) => `            ${k}: ${ymlString(v)}`).join("\n");
+  const envLines = Object.entries(env || {}).map(([k, v]) => `          ${k}: ${ymlString(v)}`).join("\n");
   return [
     CORDIS_BEGIN,
     "- insert:",
-    "    - resolve: '@deepseek-ai/dsh-mcp-client'",
+    `    - id: ${CORDIS_ROW_ID}`,
+    `      name: ${ymlString(CORDIS_ROW_NAME)}`,
     "      config:",
-    "        transport: stdio",
     `        serverName: ${SERVER_KEY}`,
+    "        transport: stdio",
     `        command: ${ymlString(command)}`,
     ...(argLines ? ["        args:", argLines] : []),
     ...(envLines ? ["        env:", envLines] : []),
+    // 宿主是改了名的 Electron，冷启动明显慢于原生 exe，握手时间给足
+    "        startupTimeoutMs: 60000",
     CORDIS_END,
   ].join("\n");
 }
@@ -362,7 +373,15 @@ function cordisBlockValid(block) {
     const body = block.split("\n").filter((l) => !l.startsWith(CORDIS_BEGIN) && !l.startsWith(CORDIS_END)).join("\n");
     const parsed = yaml.load(body);
     const item = parsed && parsed[0] && parsed[0].insert && parsed[0].insert[0];
-    return !!(item && item.resolve === "@deepseek-ai/dsh-mcp-client" && item.config && item.config.serverName === SERVER_KEY);
+    // 只认 loader 真正会读的字段；顺带把 resolve 当回归哨兵——它一旦回来，YAML 依旧能解析、
+    // DSH 里却连不出工具，只能靠这条断言拦住。
+    return !!(item
+      && item.id === CORDIS_ROW_ID
+      && item.name === CORDIS_ROW_NAME
+      && item.resolve === undefined
+      && item.config
+      && item.config.serverName === SERVER_KEY
+      && item.config.transport === "stdio");
   } catch {
     return false;
   }

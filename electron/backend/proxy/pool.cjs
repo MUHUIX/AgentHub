@@ -112,6 +112,22 @@ function coolExpired(coolUntil, now) {
   return coolUntil <= now;
 }
 
+/** 同一目标已有冷却时，新冷却该写多长——**只延不缩**。
+ *
+ *  为什么必须有这条：冷却到期那一刻对象会被立刻重新选中。若这一次写进去的时长比正在生效的
+ *  那条更短，等于把一次「上游说等到明早」的长墙缩成「一分钟后再撞一次」：
+ *  解封 → 白撞 → 落一条更短的冷却 → 再解封……每一轮都真打一次上游，并把上游的计数窗口续期。
+ *  整池轮转的渠道上，这个循环会把每个号都反复点名，界面上表现为"倒计时永远回不去零"。
+ *
+ *  唯一的例外是 opts.upstream = true —— 这条时长是**上游明说**的恢复时刻。上游真值优先于
+ *  我们自己退避猜出来的值，遵守它才是对的；拿猜测值去覆盖真值同样不对，所以猜值一律走 max。 */
+function mergeCoolUntil(existingUntil, freshUntil, now, opts) {
+  const fresh = Number(freshUntil) || 0;
+  if (opts && opts.upstream) return fresh;
+  const prev = Number(existingUntil) || 0;
+  return prev > now && prev > fresh ? prev : fresh;
+}
+
 /** 派生有效状态：cooling 到期自动回 online；exhausted 到次日 04:00 后给复活机会。
  *  只返回派生状态，不落库——落库时机由调用方 poolAccounts 统一收，避免双写 */
 function effectiveStatus(acc, now) {
@@ -162,6 +178,8 @@ function accountPlan(channel, strategy, excludeIds, maxInFlight, model) {
     strategy: strategy || agent?.poolStrategy || "optimal",
     costTier: agent?.costTier || "", excludeIds, maxInFlight, model,
     isModelCooled, inFlightCount, zeroBalanceUsable: zeroBalanceUsable(channel),
+    // 渠道×模型共享冷却是**整条渠道一个判定**，不进逐账号回调：池子里 10 个号问的是同一件事
+    channelModelCooled: model ? isChannelModelCooled(channel, model) : false,
   });
 }
 
@@ -173,9 +191,12 @@ function accountPlan(channel, strategy, excludeIds, maxInFlight, model) {
  *   · 「该账号模型冷却中」——模型×账号负缓存的时长是**猜的档位**（30s/60s/6h），
  *     上层显式要求再试一次时放行；
  *   · 「账号非在线状态」且状态恰为 `cooling`——只有这一种 status 是「等一会儿就好」，
- *     这正是三级选路兜底（`route-assist.bestEffort`）与 5xx 短冷却（10s）的载体。
- *  **绝不放行**：缺少凭据 / 余额耗尽 / 余额已过期 / disabled / relogin / exhausted ——
- *  前三条是「等了也没用」，后三条是「需要人介入」，强试只会白打一次上游并续期风控窗口。 */
+ *     这正是同账号原地重发与 5xx 短冷却（10s）的载体。
+ *  **绝不放行**：缺少凭据 / 余额耗尽 / 余额已过期 / disabled / relogin / exhausted /
+ *  该渠道此模型共享冷却 ——
+ *  前五条是「等了也没用」或「需要人介入」，强试只会白打一次上游并续期风控窗口；
+ *  最后一条更不该强试：那堵墙整条渠道共享，换号、违约重发都改变不了它，
+ *  唯一正确的处置是等，或干脆换渠道。 */
 function forcable(row) {
   if (!row || row.eligible) return false;
   // 判据走结构化码。若拿到的是不带 code 的旧行形态，再由中文文案反查一次码——
@@ -198,14 +219,16 @@ function forcable(row) {
  *  选号与执行之间有一个毫秒级窗口（账号刚被别的请求冷却 / 并发打满），
  *  上层不需要为此再写第二套兜底：这里回落的就是既有行为。
  *  `opts.forcePreferred`（v1.96 后补）：上层**明确声明这是对同一个号的刻意重试**
- *  （`bestEffort` 全池冷却时的强试、retry-policy 的同账号原地重发）时用 ——
- *  此前 preferred 只在 eligible 时才被采纳，而这两条链路的 preferred 恰恰就是
- *  「刚被判冷却」的那个号，于是强试永远落到 `rows.find(eligible)`=undefined，
- *  最终回 `no_account`：**兜底与原地重发都是死路径**（本参数就是为了把它们接通）。
+ *  （retry-policy 判定的同账号原地重发）时用 —— 此前 preferred 只在 eligible 时才被采纳，
+ *  而这条链路的 preferred 恰恰就是「刚被判冷却」的那个号，于是强试永远落到
+ *  `rows.find(eligible)`=undefined，最终回 `no_account`：**原地重发是条死路径**
+ *  （本参数就是为了把它接通）。
+ *  全池冷却时的违约强试已另行下线：那类重试见一次撞一次、并把上游窗口续一次，
+ *  正确出口是 429 带最早恢复时刻，见 localgw/server.cjs 循环出口那段。
  *  放行范围见 `forcable`（白名单制，非冷却/缺凭据类不参与）。
- *  `opts.allowSqueeze`（对应设置 routing.allowSqueeze，默认关）：借示例 Agent2API
- *  三级选路的第二级「全忙时按余量挤占」（upstream/rotate.rs）——没有任何可用号时，
- *  从「仅因并发已满被挡」的账号里挑超额最小的强塞一个，宁可多占一格也不直接 503。
+ *  `opts.allowSqueeze`（对应设置 routing.allowSqueeze，默认关）：「全忙时按余量挤占」——
+ *  没有任何可用号时，从「仅因并发已满被挡」的账号里挑超额最小的强塞一个，
+ *  宁可多占一格也不直接 503。
  *  只挤并发档：冷却/耗尽/无凭据是「等了也没用」的状态，不参与挤占。 */
 function pickAccountResult(channel, strategy, excludeIds, maxInFlight, model, preferredId, opts) {
   const squeeze = opts && opts.allowSqueeze === true;
@@ -297,30 +320,47 @@ function ensureModelCoolHydrated() {
 }
 
 /** 模型级冷却/负缓存：untilMs 之后自动豁免；定期清扫防内存膨胀。
- *  opts.backoff = 11102 指数退避（BlockModelBackoff）：命中次数递增，base→cap 封顶 */
+ *  opts.backoff = 指数退避：命中次数递增，base→cap 封顶
+ *  opts.upstream = 该时刻是上游明说的恢复时间，允许覆盖我们自己算的退避值（否则「只延不缩」）
+ *  opts.escalate = 这条错误属于限流族，参与「同渠道同模型多号连撞 → 升级渠道级」的计数
+ *  返回 `{ escalated, until }`：调用方据此写文案，并知道这堵墙是不是已经不归这个号了。 */
 function coolAccountModel(accId, model, untilMs, reason, opts) {
   ensureModelCoolHydrated();
   if (modelCool.size > 20000) {
-    const now = Date.now();
-    for (const [k, v] of modelCool) if (v.until <= now) modelCool.delete(k);
+    const sweep = Date.now();
+    for (const [k, v] of modelCool) if (v.until <= sweep) modelCool.delete(k);
   }
   const key = modelCoolKey(accId, model);
   const lowerModel = String(model).toLowerCase();
+  const now = Date.now();
+  const cur = modelCool.get(key);
+  let hits = 0;
+  let until;
   if (opts && opts.backoff) {
-    const now = Date.now();
-    const cur = modelCool.get(key);
-    const hits = cur && cur.until > now ? (cur.hits || 0) + 1 : 0;
+    hits = cur && cur.until > now ? (cur.hits || 0) + 1 : 0;
     const base = Number(opts.baseMs) > 0 ? Number(opts.baseMs) : untilMs;
     const cap = Number(opts.capMs) > 0 ? Number(opts.capMs) : base * 4;
-    const until = now + Math.min(base * Math.pow(2, hits), cap);
-    modelCool.set(key, { until, reason: reason || "", hits });
-    store.upsertModelCooldown(accId, lowerModel, until, reason);
-    return;
+    until = now + Math.min(base * Math.pow(2, hits), cap);
+  } else {
+    // 非退避分支接收的同样是外部/上层算出的绝对时刻，统一过天花板再与已生效的那条取长；
+    // 上面的 backoff 分支是自算增量（base·2^n 且已被 cap 封顶），不经此处，保持原样。
+    until = mergeCoolUntil(cur ? cur.until : 0, clampCoolUntil(untilMs, now), now, opts);
   }
-  // 非退避分支接收的同样是外部/上层算出的绝对时刻，统一过天花板；
-  // 上面的 backoff 分支是自算增量（base·2^n 且已被 cap 封顶），不经此处，保持原样。
-  modelCool.set(key, { until: clampCoolUntil(untilMs), reason: reason || "" });
-  store.upsertModelCooldown(accId, lowerModel, untilMs, reason);
+  modelCool.set(key, { until, reason: reason || "", hits });
+  // 内存与库写同一个值：写入侧夹过天花板的值必须原样落库，否则重启回灌的是没夹过的脏值，
+  // 判定期望与库里读数会分叉（读取侧虽有兜底，但不该让脏数据长期存活）。
+  try { store.upsertModelCooldown(accId, lowerModel, until, reason); } catch { /* 落库失败退化为纯内存 */ }
+  // 连撞升级。只有「限流族」参与：像「该号不支持这个模型」这类结论换一个号可能就成了，
+  // 多号同错也证不出"这条渠道的这堵墙与号无关"，计数只会误伤整池。
+  if (opts && opts.escalate) {
+    const live = store.getAccount(accId);
+    const channel = live ? live.channel : "";
+    if (channel && noteChannelRateHit(accId, channel, model, until, reason, opts)) {
+      const shared = channelCool.get(channelCoolKey(channel, model));
+      return { escalated: true, until: shared && shared.until > until ? shared.until : until };
+    }
+  }
+  return { escalated: false, until };
 }
 
 /** 该账号此模型是否在负缓存中 */
@@ -339,6 +379,145 @@ function isModelCooled(accId, model) {
   return true;
 }
 
+// ===== 渠道×模型冷却（整条渠道共享的一堵墙，键里没有账号）=====
+// 与上一节的分工必须分清，二者罚的不是同一件事：
+//   · model_cooldowns 罚「这个号 + 这个模型」—— 上游按号记的限额，换号有意义；
+//   · 本节记「这条渠道的这个模型对谁都不行」—— 上游按渠道记的额度墙，**换号没有意义**。
+//
+// 判据不靠猜文案。同一个 (渠道, 模型) 上先后有 channelRateThreshold 个**不同的号**撞上同一类
+// 限流，就已经证明换号换不掉这堵墙。继续按账号记的代价是确定的：整池号在同一条墙上逐个撞死，
+// 每个号各背一次冷却、各白打一次上游，而界面上看上去像"全池同时故障"。
+// 升级到渠道级后一次记全，撞过的那个号保留它自己的账号×模型冷却（那个号确实被记了名），
+// 其余没撞过的号完全不沾。
+//
+// 为什么这层必须持久化（与 model_cooldowns 同一理由）：渠道级墙通常以「日」为单位重置，
+// 纯内存态一重启就丢，重启后第一个请求就会把这堵墙重新撞一遍并把一个号拖进冷却。
+const channelCool = new Map(); // `${channel}∥${model小写}` → { until, reason }
+const channelRateHits = new Map(); // `${channel}∥${model小写}` → Set(accId)：仅用于上面的升级判据
+
+function channelCoolKey(channel, model) {
+  return `${channel}∥${model}`.toLowerCase();
+}
+
+/** 惰性从库恢复未过期的渠道级冷却（首次访问时一次）；库不可用时纯内存降级 */
+let channelCoolHydrated = false;
+function ensureChannelCoolHydrated() {
+  if (channelCoolHydrated) return;
+  channelCoolHydrated = true;
+  try {
+    for (const row of store.listChannelModelCooldowns()) {
+      channelCool.set(channelCoolKey(row.channel, row.model), { until: row.until, reason: row.reason || "" });
+    }
+  } catch { /* 库不可用：降级为纯内存 */ }
+}
+
+/** 这条渠道的这个模型此刻是否整体受限 */
+function isChannelModelCooled(channel, model) {
+  if (!channel || !model) return false;
+  ensureChannelCoolHydrated();
+  const key = channelCoolKey(channel, model);
+  const hit = channelCool.get(key);
+  if (!hit) return false;
+  // 与账号级/模型级同一判据：存量异常远值按已到期处理并顺手回收，否则这条渠道永不放行
+  if (coolExpired(hit.until, Date.now())) {
+    channelCool.delete(key);
+    try { store.deleteChannelModelCooldowns(channel, String(model).toLowerCase()); } catch { /* 清库失败不影响判定 */ }
+    return false;
+  }
+  return true;
+}
+
+/** 这条渠道这个模型的共享冷却到期时刻（未受限回 0）。
+ *  与 isChannelModelCooled 分开是为了让「报最早恢复时刻」这类调用方拿到的是**时刻**而不是布尔——
+ *  只回真/假的话，调用方就只能在"等"与"立刻再撞一次"之间二选一。 */
+function channelCoolUntil(channel, model, now = Date.now()) {
+  if (!channel || !model) return 0;
+  ensureChannelCoolHydrated();
+  const hit = channelCool.get(channelCoolKey(channel, model));
+  if (!hit || coolExpired(hit.until, now)) return 0;
+  return hit.until;
+}
+
+/** 记一条渠道×模型共享冷却。时长与账号级一样过天花板，并与已生效的那条「只延不缩」。
+ *  返回写入后的到期时刻（0 = 没写成），调用方拿它去覆盖自己刚给单个号记的那条。 */
+function coolChannelModel(channel, model, untilMs, reason, opts) {
+  if (!channel || !model) return 0;
+  ensureChannelCoolHydrated();
+  if (channelCool.size > 2000) {
+    const sweep = Date.now();
+    for (const [k, v] of channelCool) if (v.until <= sweep) channelCool.delete(k);
+  }
+  const key = channelCoolKey(channel, model);
+  const now = Date.now();
+  const prev = channelCool.get(key);
+  const until = mergeCoolUntil(prev ? prev.until : 0, clampCoolUntil(untilMs, now), now, opts);
+  const msg = truncateText(typeof reason === "string" ? reason : "", 400);
+  channelCool.set(key, { until, reason: msg });
+  channelRateHits.delete(key); // 已经升级到渠道级，连击计数就没用了，留着只会让下一次重复记账
+  try { store.upsertChannelModelCooldown(channel, String(model).toLowerCase(), until, msg); } catch { /* 落库失败退化为纯内存 */ }
+  // 渠道级冷却改变的是"整条渠道对这个模型的可用性"，不是某个账号的积分——前端只会因
+  // credits 事件刷新号池卡片，不补发状态事件就要等下一次额度刷新才看得见（与派生复活同一动机）
+  try { events.emit({ type: "status" }); } catch { /* 事件失败不影响记账本身 */ }
+  return until;
+}
+
+/** 撞墙计次：同一个 (渠道, 模型) 上出现第 channelRateThreshold 个**不同**的号时升级为渠道级冷却。
+ *  由 coolAccountModel 在 opts.escalate 为真时调用（也就是这条错误属于限流族，而不是"该号不支持此模型"）。
+ *  返回 true = 本次已升级为渠道级，调用方据此把刚给单个号记的那条对齐到同一个恢复时刻。 */
+function noteChannelRateHit(accId, channel, model, untilMs, reason, opts) {
+  if (!channel || !model) return false;
+  // 关掉共享冷却 = 完全退回"各号各账"：不计数、不升级，其余号照常在同一条墙上白撞。
+  // 判据只在这一处生效，其余渠道级代码（判定/展示/解除）保持原样，关掉后它们自然为空。
+  if (!channelShareEnabled) return false;
+  ensureChannelCoolHydrated();
+  const key = channelCoolKey(channel, model);
+  if (isChannelModelCooled(channel, model)) return true; // 已经在渠道级里了，不必再数
+  let hits = channelRateHits.get(key);
+  if (!hits) { hits = new Set(); channelRateHits.set(key, hits); }
+  hits.add(String(accId));
+  if (hits.size < channelRateThreshold) return false;
+  const until = coolChannelModel(channel, model, untilMs, reason, opts);
+  // 升级后把"未到期"的整池判定立刻生效，其余号在本次请求的下一轮选号时就会被挡在渠道外
+  if (until) channelRateHits.delete(key);
+  return true;
+}
+
+/** 渠道级共享冷却列表（号池页展示 + 手动解除入口判断） */
+function channelModelCool(channel) {
+  ensureChannelCoolHydrated();
+  const now = Date.now();
+  const out = [];
+  for (const [k, v] of channelCool) {
+    if (coolExpired(v.until, now)) continue;
+    const at = k.indexOf("∥");
+    if (at < 0) continue;
+    const chan = k.slice(0, at);
+    if (channel && chan !== String(channel).toLowerCase()) continue;
+    out.push({ channel: chan, model: k.slice(at + 1), until: v.until, reason: v.reason || "" });
+  }
+  return out.sort((a, b) => a.until - b.until);
+}
+
+/** 手动解除渠道×模型共享冷却（号池页那个「解冷却」只对账号，渠道级需要单独出口）。
+ *  与账号级同一纪律：这是唯一写入口，不在读取侧自动改写。 */
+function releaseChannelCool(channel, model) {
+  if (!channel) return { ok: false, message: "缺少渠道" };
+  ensureChannelCoolHydrated();
+  const lower = model ? String(model).toLowerCase() : "";
+  const prefix = `${String(channel).toLowerCase()}∥`;
+  let released = 0;
+  for (const k of [...channelCool.keys()]) {
+    if (!k.startsWith(prefix)) continue;
+    if (lower && k.slice(prefix.length) !== lower) continue;
+    channelCool.delete(k);
+    channelRateHits.delete(k);
+    released++;
+  }
+  if (!released) return { ok: false, message: "该渠道当前没有共享冷却" };
+  try { store.deleteChannelModelCooldowns(channel, lower || null); } catch { /* 内存已清，库残留行会随下次过期清理回收 */ }
+  return { ok: true, releasedModels: released };
+}
+
 /** 错误分类冷却：402→exhausted 至次日 04:00；429→60s；5xx→10min；401→relogin */
 function coolAccount(id, kind, detail) {
   const now = Date.now();
@@ -347,15 +526,21 @@ function coolAccount(id, kind, detail) {
   // 原样透传给 store.updateAccount 会 String({}) 成 "[object Object]"，直接显示在号池详情与
   // 操作日志的冷却原因里。归一后非法形态回落各分支的默认文案。
   const why = typeof detail === "string" && detail.trim() ? detail : "";
+  // 本函数各分支的时长都是**固定档位**（60s / 10min / 2h / 次日 04:00），不是上游给的恢复时刻，
+  // 所以一律走「只延不缩」：一条 60s 的限流绝不能把正在生效的 13 小时长墙截断成 60 秒。
+  const keep = (fresh) => {
+    const live = store.getAccount(id);
+    return live && live.status === "cooling" ? mergeCoolUntil(live.cool_until, fresh, now) : fresh;
+  };
   switch (kind) {
     case "credit": // 402 积分耗尽
-      store.updateAccount(id, { status: "exhausted", coolUntil: nextDay4AM(), coolReason: why || "积分耗尽" });
+      store.updateAccount(id, { status: "exhausted", coolUntil: keep(nextDay4AM()), coolReason: why || "积分耗尽" });
       break;
     case "rate": // 429 限流
-      store.updateAccount(id, { status: "cooling", coolUntil: now + 60000, coolReason: why || "上游限流" });
+      store.updateAccount(id, { status: "cooling", coolUntil: keep(now + 60000), coolReason: why || "上游限流" });
       break;
     case "server": // 5xx / 网络异常
-      store.updateAccount(id, { status: "cooling", coolUntil: now + 600000, coolReason: why || "上游异常" });
+      store.updateAccount(id, { status: "cooling", coolUntil: keep(now + 600000), coolReason: why || "上游异常" });
       break;
     case "relogin": // 401 刷新失败
       store.updateAccount(id, { status: "relogin", coolUntil: 0, coolReason: why || "凭证失效，需重新登录" });
@@ -364,16 +549,18 @@ function coolAccount(id, kind, detail) {
       // 档位不能取默认的 60s——风控状态不会自己好，1 分钟后被重新选中又是一次白撞；
       // 也不能学 relogin 直接判死：实测该状态与账号本身无关（目录/计费端点照常 200），
       // 换会话后可能就恢复了。2h 是「别把整池拖下水」与「别误判成永久失效」的折中
-      store.updateAccount(id, { status: "cooling", coolUntil: now + 2 * 3600000, coolReason: why || "账号被上游风控拦截" });
+      store.updateAccount(id, { status: "cooling", coolUntil: keep(now + 2 * 3600000), coolReason: why || "账号被上游风控拦截" });
       break;
     default:
-      store.updateAccount(id, { status: "cooling", coolUntil: now + 60000, coolReason: why });
+      store.updateAccount(id, { status: "cooling", coolUntil: keep(now + 60000), coolReason: why });
   }
 }
 
 /** 按绝对时刻冷却（429 对齐上游重置墙钟 / Retry-After / 指数退避等场景需要精确 until）。
  *  opts.soft = true 时给 detail 追加「(软限流 #N，退避 Xs)」说明（审查整改 O18：
- *  否则 oplog/详情里只能看到 429 文案，看不出是哪次退避、第几次连续） */
+ *  否则 oplog/详情里只能看到 429 文案，看不出是哪次退避、第几次连续）。
+ *  opts.upstream = true 表示这个时刻是上游明说的恢复时间，允许覆盖我们自己猜的退避值；
+ *  不传时按「只延不缩」合并（见 mergeCoolUntil 的取舍说明）。 */
 function coolAccountMs(id, untilMs, detail, opts) {
   // 与 coolAccount 同一道归一：非字符串 detail（如调用方写 `x || {}`）不得变成 "[object Object]"
   let msg = typeof detail === "string" ? detail : "";
@@ -389,7 +576,12 @@ function coolAccountMs(id, untilMs, detail, opts) {
     // 从而掩盖了一处真实存在的数据异常（上游字段或渠道换算的 bug）。
     msg = `${msg}${msg ? " " : ""}(上游恢复时间超出上限，已夹到 ${Math.round(COOL_CEILING_MS / 86400000)} 天)`;
   }
-  store.updateAccount(id, { status: "cooling", coolUntil: clampCoolUntil(untilMs, now), coolReason: truncateText(msg, 400) });
+  const clamped = clampCoolUntil(untilMs, now);
+  const live = store.getAccount(id);
+  const until = live && live.status === "cooling" ? mergeCoolUntil(live.cool_until, clamped, now, opts) : clamped;
+  if (until > clamped) msg = `${msg}${msg ? " " : ""}(与更早的一条冷却取长，不缩短已生效的等待)`;
+  // 合并结果再过一次天花板：库里存量的脏值（早于夹取上线时写入的）不该借"取长"把脏值带回来
+  store.updateAccount(id, { status: "cooling", coolUntil: clampCoolUntil(until, now), coolReason: truncateText(msg, 400) });
 }
 
 // ===== 并发租约 / 防惊群 / 软限流指数 / 会话判定计数（内存态） =====
@@ -416,8 +608,15 @@ let softCapMs = 2 * 3600000;
 let breakerThreshold = 3;
 let breakerBaseMs = 30 * 60000;
 let breakerCapMs = 6 * 3600000;
+/** 连撞升级门槛：同渠道同模型上累积到几个**不同**的号撞限流才认定这是渠道级共享墙。
+ *  取 2 是因为再高就必然多白撞一轮，取 1 则会把"单个号自己的限额"误判成整条渠道的墙——
+ *  后者会让一个恰好到顶的号把其余好号一起关在门外，代价比多撞一次大得多。 */
+let channelRateThreshold = 2;
+/** 渠道×模型共享冷却总开关。关掉即退回"每个号各自记账"的旧口径：
+ *  判定更保守（绝不因别人的墙受牵连），代价是多号在同一条墙上白撞。 */
+let channelShareEnabled = true;
 
-/** 熔断/软退避档位注入（纯 setter，不写配置；非法值忽略） */
+/** 熔断/软退避档位注入（纯 setter，不写配置；非法值忽略）。只管"等多久"。 */
 function setCooldownTunables(t) {
   if (!t || typeof t !== "object") return;
   const num = (v, lo, hi) => { const n = Number(v); return Number.isFinite(n) && n >= lo && n <= hi ? n : null; };
@@ -426,6 +625,21 @@ function setCooldownTunables(t) {
   const bt = num(t.breakerThreshold, 1, 20); if (bt) breakerThreshold = Math.round(bt);
   const bb = num(t.breakerBaseMs, 60000, 7200000); if (bb) breakerBaseMs = bb;
   const bc = num(t.breakerCapMs, 300000, 86400000); if (bc) breakerCapMs = bc;
+}
+
+/** 冷却作用域策略注入（配置页可改，保存即热生效）。与上面分开是因为语义不同：
+ *  那边改"等多久"，这边改"记在谁头上"。
+ *  只认显式布尔与区间内数字，缺字段保持现值——半截的配置对象不该把策略悄悄重置回默认。 */
+function setCoolPolicy(p) {
+  if (!p || typeof p !== "object") return;
+  if (typeof p.channelShareEnabled === "boolean") channelShareEnabled = p.channelShareEnabled;
+  const n = Number(p.channelRateThreshold);
+  if (Number.isFinite(n) && n >= 1 && n <= 10) channelRateThreshold = Math.round(n);
+}
+
+/** 当前生效的作用域策略（只读快照：配置页回显与自测钉判据用） */
+function coolPolicyView() {
+  return { channelShareEnabled, channelRateThreshold };
 }
 
 function softBackoffMs(id) {
@@ -450,7 +664,11 @@ function noteServerError(id) {
   return Date.now() + Math.min(breakerBaseMs * Math.pow(2, Math.min(n - breakerThreshold, 3)), breakerCapMs);
 }
 
-/** 成功收尾：清软限流 streak / 凭证失效计数 / 熔断计数 / 该账号该模型的负缓存（NoteSuccess 语义） */
+/** 成功收尾：清软限流 streak / 凭证失效计数 / 熔断计数 / 该账号该模型的负缓存（NoteSuccess 语义）。
+ *  渠道×模型共享冷却也在这里一并证伪：既然这个号刚刚把这条渠道的这个模型跑通了，
+ *  「整条渠道该模型都对谁都不行」这条判定就已经不成立，留着它只会把其余好号白白关在外面。
+ *  （代价是最坏情况再撞一次、重新落一条正确的共享冷却——比留一条已经错了的记录好。）
+ *  刻意放在 probe 之外由调用方决定：探活/测速的成功不能拿来解除真实故障的冷却。 */
 function noteSuccess(id, model) {
   if (id == null) return;
   softStreaks.delete(id);
@@ -459,6 +677,14 @@ function noteSuccess(id, model) {
   if (model) {
     modelCool.delete(modelCoolKey(id, model));
     store.deleteModelCooldowns(id, String(model).toLowerCase());
+    // 渠道级表通常只有几条甚至为空，先挡掉空表再查库，健康路径零额外开销
+    if (channelCool.size) {
+      const live = store.getAccount(id);
+      if (live && live.channel && isChannelModelCooled(live.channel, model)) {
+        releaseChannelCool(live.channel, model);
+        try { events.emit({ type: "status" }); } catch { /* 事件失败不影响收尾 */ }
+      }
+    }
   }
 }
 
@@ -545,6 +771,12 @@ function poolSummary(channel) {
     channel,
     // -1 = 无限额度哨兵：不进总量（不是负数也不是真余额）
     totalCredits: online.reduce((s, a) => s + (a.credits > 0 ? a.credits : 0), 0),
+    // 全状态余额合计（含 cooling / exhausted / relogin / disabled）。
+    // 为什么必须另开一个数而不改 totalCredits：totalCredits 是 cost-first 路由的打分入参，
+    // 语义就是"现在能用的量"；把它改成全量会让冷却中的号重新参与排序、把流量推回刚撞过墙的号。
+    // 但界面上只给它，就会出现"总余额 0 积分"与逐行「该号还有 877 分」同屏矛盾 —— 用户据此
+    // 判定"号被跑光了"，而真相只是"当日频率墙"。两个数都出，各自标注口径，矛盾自然消失。
+    pooledCredits: accs.reduce((s, a) => s + (a.credits > 0 ? a.credits : 0), 0),
     // 池内存在 -1 无限账号：cost-first 路由排序把它按超大余额参与（现状 totalCredits 不含 -1，
     // 全无限账号的渠道打分恒为 1 会垫底，付费反而排在免费后面）
     unlimited: online.some((a) => a.credits === -1),
@@ -561,8 +793,10 @@ function poolSummary(channel) {
 module.exports = {
   effectiveStatus, deriveAccountCredits, decoratePackageStates, setExpiringSoonDays, expiringSoonMs, poolAccounts, accountPlan, pickAccount, pickAccountWithReason, pickAccountResult, forcable, coolAccount, coolAccountMs,
   coolAccountModel, isModelCooled, accountModelCool, poolSummary, nextDay4AM,
+  // 渠道×模型共享冷却（整条渠道一个判定）：记账、判定、列表与手动出口
+  coolChannelModel, isChannelModelCooled, channelCoolUntil, channelModelCool, releaseChannelCool,
   // 冷却天花板的三个判据对外可见：自测要直接钉住它们，且视图层若需展示"已夹取"也无需另算一份
-  COOL_CEILING_MS, clampCoolUntil, coolExpired,
+  COOL_CEILING_MS, clampCoolUntil, coolExpired, mergeCoolUntil,
   acquireAccount, releaseAccount, inFlightCount, softBackoffMs, noteSessionDead, noteServerError, noteSuccess,
-  releaseCool, updateStatus, zeroBalanceUsable, setCooldownTunables,
+  releaseCool, updateStatus, zeroBalanceUsable, setCooldownTunables, setCoolPolicy, coolPolicyView,
 };

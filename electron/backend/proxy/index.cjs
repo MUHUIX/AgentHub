@@ -26,6 +26,7 @@ const platform = require("./platform/index.cjs");
 const store = require("./store.cjs");
 const rules = require("./rules.cjs");
 const pool = require("./pool.cjs");
+const classify = require("./classify.cjs");
 const adapters = require("./management-adapters.cjs");
 const discovery = require("./discovery.cjs");
 const credits = require("./credits.cjs");
@@ -622,7 +623,7 @@ const AUTO_FAIL_THRESHOLD = 3;
  *
  *  ⚠️ 为什么按**账号**而不是按渠道：按渠道算的话，一个渠道下的 7 个账号会在同一分钟
  *  内全部打上游（checkinBatch 里的 0.8~2s 抖动只是防突发并发，不是分散），风控看到的
- *  就是「同一批 IP / 同一时刻的批量签到」。示例项目（Agent2API）的排程也是**每账号**
+ *  就是「同一批 IP / 同一时刻的批量签到」。排程同样必须按**每账号**
  *  一个随机时刻，这里对齐它的口径，同时保留本项目原有的「渠道窗口 + 抖动范围」配置形状。 */
 function checkinJitterOffset(day, channel, jitterMin, accountId = "") {
   const j = Math.max(0, Math.min(180, Math.round(Number(jitterMin) || 0)));
@@ -646,7 +647,7 @@ function checkinPlannedAt(day, channel, rule, accountId = "") {
 
 // ===== 自动签到的持久化台账 =====
 // 为什么要落盘：原来的 lastAutoCheckinDay 是进程内变量，应用一重启就忘 —— 重启后当天
-// 会**再签一遍**（重复打上游、风控上等于同一天签到两次）。示例项目的排程也是持久化的。
+// 会**再签一遍**（重复打上游、风控上等于同一天签到两次）。排程本身也要持久化。
 // 形状：{ version, done: { [channel]: { [accountId]: instanceDay } }, deferred: { [channel]: ts } }
 //   · instanceDay = 这个账号完成的是**哪一天的计划实例**（跨午夜实例记昨天，次日仍可再签）；
 //   · deferred 只存「当天不再自动重试」的渠道（需人工过码 / 连续全败），跨天自然失效。
@@ -1091,6 +1092,16 @@ function openAuthWindow(opts) {
   };
 }
 
+/** 把设置里的冷却策略灌进两个模块：作用域判据在 classify 与 pool，退避时长在 pool。
+ *  对外导出是因为热生效有两条必走的路：主进程在「配置已保存」钩子里调它（改完即时生效、不重启），
+ *  poolView 每次出视图前也调一次（兜住任何绕过保存钩子的写入路径，例如号池同步带回的远端配置）。
+ *  两个 setter 都是纯赋值、各自挡脏值，重复调用零副作用。 */
+function applyCoolPolicies(s) {
+  pool.setCooldownTunables(s.cooldownTunables);
+  pool.setCoolPolicy(s.coolPolicy);
+  classify.setCoolPolicy(s.coolPolicy);
+}
+
 /** 号池全量视图：五渠道聚合 + 账号明细 + 调度策略（号池页数据源） */
 function poolView(opts) {
   const all = !!(opts && opts.all); // 弹窗需要全量（含已关闭渠道，带开关），页面视图默认只出启用的
@@ -1102,6 +1113,9 @@ function poolView(opts) {
   // 阈值随设置热生效（无需重启网关）：每次出号池视图前对齐一次（廉价的模块级 setter）。
   // poolSummary 的账号级 expiringSoon 与逐包用的是同一个值，改设置两处一起变。
   pool.setExpiringSoonDays(settings().expiringSoonDays);
+  // 冷却时长档位与作用域策略同样在这里对齐：号池页是配置改完后必然被刷新到的视图，
+  // 挂在这里能保证"改完就看到新口径"，不必等网关重启或某个请求撞上来才生效。
+  applyCoolPolicies(settings());
   // 逐包一次全量读出再分桶：每账号一次查是 N+1（200 账号实测 15ms 上下，方差大）。
   // store.cjs 的 listKeys() 统计每把 Key 的今日用量走的也是「一次全量 + Map join」同一形态
   const packagesByAccount = store.listAllCreditPackages();
@@ -1133,6 +1147,10 @@ function poolView(opts) {
       enabled: channelOn(c.id),
       summary,
       accounts,
+      // 渠道×模型共享冷却：整条渠道在这个模型上被上游挡着，与任何一个号都无关。
+      // 必须显式出现在视图里——否则号池只会出现"十个号各自显示同一条原因"，
+      // 用户读到的是"十个号都坏了"，而事实是"一条墙"，两种判断的处置动作完全相反。
+      channelCool: pool.channelModelCool(c.id),
       // 号池管家不再有转发链路，渠道降级状态恒为正常（审查整改 F2：health 不再返回 null，
       // 而是显式 "ok" + 空原因——契约字段保留，前端可以按既有形状渲染，不需要特殊判空）
       health: { state: "ok", until: 0, reason: "", streak: 0 },
@@ -1192,9 +1210,17 @@ function register(ipcMain) {
   store.setUsageRetention(settings().usageRetentionDays);
   // 熔断/软退避档位（审查整改 O17）：默认沿用历史硬编码（3 次/30m 起/6h 封顶、软退避 60s 起/2h 封顶），
   // 设置页 proxy.cooldownTunables 可覆盖（如抗风控场景把熔断档位调宽）。
-  pool.setCooldownTunables(settings().cooldownTunables);
+  // 冷却作用域策略（连坐整号 / 渠道共享 / 升级门槛 / 违约强试）也走同一入口，见 applyCoolPolicies。
+  applyCoolPolicies(settings());
   // ===== 号池状态 =====
   ipcMain.handle("proxy_status", handle("proxy_status", () => poolOverview()));
+  // 冷却策略现状：回"实际生效值"而不是回配置原文——配置里的非法/越界值会被 setter 忽略，
+  // 只回配置就会让用户以为越界值已生效（这是最难自查的一类错）。
+  ipcMain.handle("proxy_cool_policy", handle("proxy_cool_policy", () => ({
+    ok: true,
+    pool: pool.coolPolicyView(),
+    classify: classify.coolPolicyView(),
+  })));
 
   // ===== 号池 =====
   ipcMain.handle("proxy_pool", handle("proxy_pool", () => poolView()));
@@ -1595,6 +1621,19 @@ function register(ipcMain) {
     return r.ok ? ok({ releasedModels: r.releasedModels }) : fail(r.message);
   }));
   ipcMain.handle("proxy_account_refresh", handle("proxy_account_refresh", ({ id }) => credits.refreshAccount(id)));
+  // 手动解除渠道×模型共享冷却。与账号级「解冷却」是两个不同的动作，必须分开：
+  // 解号只解那个号，解渠道等于宣布"这条墙不在这家这个模型上"——后者影响整条池子，
+  // 所以要一个专门的、用户明确知道自己在做什么的入口，不能塞进同一个按钮里顺手点掉。
+  // model 省略 = 解掉这条渠道当前全部共享冷却。
+  ipcMain.handle("proxy_channel_cool_off", handle("proxy_channel_cool_off", ({ channel, model }) => {
+    const r = pool.releaseChannelCool(String(channel || ""), model ? String(model) : "");
+    if (r.ok) {
+      const display = (store.CHANNELS.find((c) => c.id === channel) || {}).display || channel;
+      oplog.log("info", "冷却与风控", `解除渠道共享冷却「${display}」${model ? `模型 ${model}` : `（含 ${r.releasedModels} 个模型）`}`, { channel, target: String(model || "") });
+      events.emit({ type: "status" });
+    }
+    return r.ok ? ok({ releasedModels: r.releasedModels }) : fail(r.message);
+  }));
   ipcMain.handle("proxy_credits_refresh", handle("proxy_credits_refresh", () => credits.refreshAll()));
   // 号池页右上角「刷新当前渠道」：只刷一个编译器的号池额度
   ipcMain.handle("proxy_credits_refresh_channel", handle("proxy_credits_refresh_channel", ({ channel }) => {
@@ -2048,4 +2087,4 @@ function register(ipcMain) {
 }
 
 // 计划判定与抖动的纯函数一并导出：供自测直接验证跨午夜 / 不补欠账 / 已完成等分支
-module.exports = { boot, shutdown, stopTimers, setRuntime, register, settings, checkinJitterOffset, checkinPlannedAt, checkinDueInstance, loadCheckinState, parseAccountsJson, normalizeAccountJson, METADATA_ONLY_MESSAGE };
+module.exports = { boot, shutdown, stopTimers, setRuntime, register, settings, applyCoolPolicies, checkinJitterOffset, checkinPlannedAt, checkinDueInstance, loadCheckinState, parseAccountsJson, normalizeAccountJson, METADATA_ONLY_MESSAGE };

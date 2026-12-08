@@ -1026,6 +1026,10 @@ if (!gotLock) {
       // 设置面板整份保存后 pet 段可能被改（开关 / 尺寸 / 置顶 / 采样）：
       // 重读并应用到桌宠窗口，改完即时生效，不需要重启
       try { pet.reloadConfig(); } catch (e) { __crashLog("pet-reload-failed", __describe(e)); }
+      // 冷却档位与作用域策略同理要热生效：配置页改完"限流是否连坐整号 / 渠道共享冷却 /
+      // 升级门槛 / 违约强试"之后，下一个请求就该按新口径记账。漏掉这一步的话，
+      // 用户会以为开关坏了（要等号池页恰好被刷新到才生效，而那时可能已经又白撞了几轮）。
+      try { proxy.applyCoolPolicies(config.loadConfig().proxy || {}); } catch (e) { __crashLog("cool-policy-reload-failed", __describe(e)); }
     });
     app.on("activate", () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();

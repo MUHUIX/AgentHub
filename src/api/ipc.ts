@@ -352,6 +352,16 @@ export const proxyAccountNote = (id: string, note: string) =>
 /** 手动解除冷却：cooling 账号立即回 online，releasedModels = 同时豁免的模型级负缓存条数 */
 export const proxyAccountCoolOff = (id: string) =>
   call<{ ok: boolean; message?: string; releasedModels?: number }>("proxy_account_cool_off", { id });
+/** 手动解除渠道×模型共享冷却（整条渠道在该模型上被上游挡着）。
+ *  model 省略 = 解掉这条渠道当前全部共享冷却。
+ *  与账号级「解冷却」是两个不同动作：解号只解那个号，解渠道等于宣布"这堵墙不在这一家
+ *  这个模型上"，后者影响整条池子，所以必须走独立入口，不能被顺手点掉。 */
+export const proxyChannelCoolOff = (channel: ProxyChannelId, model?: string) =>
+  call<{ ok: boolean; message?: string; releasedModels?: number }>("proxy_channel_cool_off", { channel, model });
+/** 冷却策略的**实际生效值**（不是配置原文）：越界值会被后端逐条忽略保留现值，
+ *  配置页拿它做回显，才能把"你填的数没生效"这件事说出来。浏览器预览下会失败，调用方需容错。 */
+export const proxyCoolPolicy = () =>
+  call<{ ok: boolean; pool?: { channelShareEnabled: boolean; channelRateThreshold: number }; classify?: { rateScopesWholeAccount: boolean } }>("proxy_cool_policy", {});
 // 单账号上游刷新：主进程 httpJson 60s 硬上限，超过 45s 默认看门狗，豁免
 export const proxyAccountRefresh = (id: string) =>
   call<{ ok?: boolean; id?: string; credits?: number; expiresAt?: number; message?: string }>("proxy_account_refresh", { id }, 0);

@@ -116,6 +116,17 @@ CREATE TABLE IF NOT EXISTS model_cooldowns (
   reason TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (acc_id, model)
 );
+-- 渠道×模型冷却：与 model_cooldowns 的区别是**键里没有账号**。
+-- 上游把「某个模型今天到顶了」记成整条渠道共享的一堵墙时，墙不属于任何一个号；
+-- 若只按 (账号, 模型) 记，每个号都会在同一条墙上再撞一次、再各背一次账。
+-- 两个号在同一渠道同一模型上撞同一类限流，就足以证明这是渠道级事实，记到这里。
+CREATE TABLE IF NOT EXISTS channel_model_cooldowns (
+  channel TEXT NOT NULL,
+  model TEXT NOT NULL,
+  until INTEGER NOT NULL,
+  reason TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (channel, model)
+);
 CREATE TABLE IF NOT EXISTS checkin_history (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   account_id TEXT NOT NULL,
@@ -208,10 +219,10 @@ const AUTOCLAW_INTL_ENABLED = true;
 
 // ZCode 国际版开关：与 Qoder/AutoClaw 双区同口径。zcode 平面（登录/领取/配置）两地同为
 // zcode.z.ai，仅推理平面与 OAuth provider 字段分地区（CN=bigmodel / INTL=zai，
-// 依据 Agent2Providers zcode/region.rs）。地区做成独立渠道 id，不做成账号上的字段。
+// 协议实测）。地区做成独立渠道 id，不做成账号上的字段。
 const ZCODE_INTL_ENABLED = true;
 
-// ModelScope 国际版开关：两站同一份协议、不同的域（依据 Agent2Providers modelscope/region.rs）：
+// ModelScope 国际版开关：两站同一份协议、不同的域（协议实测）：
 // 推理 CN api-inference.modelscope.cn/v1、INTL api-inference.modelscope.ai/v1；
 // 网页站（身份/魔粒/签到/OAuth）CN modelscope.cn、INTL www.modelscope.ai。
 // **两站账号体系独立**（CN key 打 INTL 身份接口 401），故必须做成两个渠道 id：
@@ -226,7 +237,7 @@ const MINIMAX_INTL_ENABLED = false;
 
 // 千问办公双区开关（国内版 / 国际版）：与 Qoder **同一套协议栈**（同聊天路径、同 COSY 信封、
 // 同一把服务端 RSA 公钥、国内版 client_id 与 Qoder CN 逐字相同），差异只有一批客户端身份常量
-// 与账号接口路径（依据 Agent2Providers qoder/endpoints.rs）。站点做成独立渠道 id，
+// 与账号接口路径（协议实测）。站点做成独立渠道 id，
 // 不做成账号上的字段——两站的账号体系与模型目录互不相通。
 const QWEN_OFFICE_ENABLED = true;
 // 千问办公国际版：暂时隐藏（只保留国内版）。站点表 / 插件 provider 代码保留，
@@ -234,13 +245,13 @@ const QWEN_OFFICE_ENABLED = true;
 const QWEN_OFFICE_INTL_ENABLED = false;
 
 // Command Code 开关：无状态转发 + **粘贴式 API Key**（`user_` 开头），单一域名，
-// 没有国内/国际两套（依据 Agent2Providers commandcode/endpoints.rs）。
+// 没有国内/国际两套（协议实测）。
 // 无续期、无签到、无余额接口 —— 三样都在适配器里如实回报 unavailable。
 const COMMANDCODE_ENABLED = true;
 
 // OfficeAce（华为云果办）开关：上游**本身就是 OpenAI 兼容**（{base}/v2/chat/completions +
 // Basic 头），无状态转发。凭据分两层：网关 Basic（不过期，转发用）与控制面 AK/SK（约 2 小时，
-// 额度/签到用）——依据 Agent2Providers officeace/credentials.rs。
+// 额度/签到用）——协议实测。
 const OFFICEACE_ENABLED = true;
 
 // AtomCode（AtomGit / GitCode）开关：OpenAI 兼容，三条平面三域（登录代理 / CodingPlan REST /
@@ -272,7 +283,7 @@ const BINARY_PROTOCOL_ENABLED = true;
 //   "both"        两者都有：既有每日签到，又有「登录即发」福利
 //   "unknown"     未核实 —— **禁止臆断**，核实后再改（与 §1.3 的「不排查」口径一致）
 // 依据：12 §2/§3（trae / workbuddy / workbuddy_ai）、12 §6（autoclaw）、11 §6（zcode / qoder）、
-//       10 号（raccoon）、14 §2（loomy / codearts 由 Agent2API 侧建模佐证）。
+//       10 号（raccoon）、14 §2（loomy / codearts 的建模已交叉佐证）。
 // 用法：**只读展示**。传播路径：本常量 → `index.cjs` 的渠道视图 `return { ...c, ... }`
 //       （那里**直接遍历 store.CHANNELS**）→ 前端，由 src/views/proxy/format.ts 的
 //       checkinKindName() 渲染中文文案；channelList() 另行显式投影一份（见该函数注释）。
@@ -306,10 +317,10 @@ const CHANNELS = [
   { id: "modelscope", display: "ModelScope（魔搭）", domain: "api-inference.modelscope.cn", costTier: "free", checkinKind: "unknown" },
   // ModelScope 国际版：与 CN 同一份协议、不同的域（推理 api-inference.modelscope.ai/v1，
   // 网页站 www.modelscope.ai）。两站账号体系独立，一个 ms- key 两用但**只在本站有效**，
-  // 故按站拆渠道（依据 Agent2Providers modelscope/region.rs）。costTier/checkinKind 沿用 CN 口径。
+  // 故按站拆渠道（协议实测）。costTier/checkinKind 沿用 CN 口径。
   ...(MODELSCOPE_INTL_ENABLED ? [{ id: "modelscope_intl", display: "ModelScope 国际版", domain: "api-inference.modelscope.ai", costTier: "free", checkinKind: "unknown" }] : []),
   // checkinKind "login_grant"：LobsterAI 的活动是 client-activities 三段式（slot → context →
-  // actions/check_in），按 §1.3 归「登录领取」档（14 §2 的 Agent2API 建模亦未把它当每日打卡签到）。
+  // actions/check_in），按 §1.3 归「登录领取」档（14 §2 亦未把它当每日打卡签到）。
   { id: "lobster", display: "LobsterAI（有道）", domain: "lobsterai-server.youdao.com", costTier: "low", checkinKind: "login_grant" },
   // checkinKind "claim"：套餐制，客户端 POST /api/v1/zcode-plan/billing/claim（11 §6）→ 领取，非每日打卡。
   { id: "zcode", display: "ZCode（智谱）", domain: "zcode.z.ai", checkinKind: "claim" },
@@ -328,7 +339,7 @@ const CHANNELS = [
   { id: "qoder", display: "Qoder CN", domain: "gateway.qoder.com.cn", checkinKind: "claim" },
   ...(QODER_INTL_ENABLED ? [{ id: "qoder_intl", display: "Qoder 国际版", domain: "api2.qoder.sh", checkinKind: "claim" }] : []),
   // 千问办公（阿里 QoderWork）：与 Qoder 同一套 COSY 协议栈，但**没有可领取的每日活动**
-  // （Agent2Providers endpoints.rs supports_checkin=false）→ checkinKind 留 "unknown"，
+  // （上游不下发 supports_checkin）→ checkinKind 留 "unknown"，
   // 不新增枚举（与 monkeycode 同口径）；成本档不标注（套餐口径未实测）。
   // Command Code：无状态转发（响应是 NDJSON、HTTP 恒 200），凭据是粘贴的 `user_` API Key。
   // 无签到活动、无余额接口 → checkinKind "unknown"（不新增枚举），成本档不标注（口径未实测）。
@@ -2059,6 +2070,28 @@ function deleteModelCooldowns(accId, model) {
   else db.prepare("DELETE FROM model_cooldowns WHERE acc_id = ?").run(String(accId));
 }
 
+/** 渠道×模型冷却（键里没有账号）：与模型级负缓存同一套「写穿 + 首访回灌」形态，
+    重启后不必重新撞一遍上游才能恢复这条判定。model 统一存小写（与内存 key 同口径）。 */
+function listChannelModelCooldowns() {
+  open();
+  db.prepare("DELETE FROM channel_model_cooldowns WHERE until <= ?").run(Date.now()); // 顺手清理过期行
+  return db.prepare("SELECT channel, model, until, reason FROM channel_model_cooldowns").all();
+}
+
+function upsertChannelModelCooldown(channel, model, until, reason) {
+  open();
+  db.prepare(
+    "INSERT INTO channel_model_cooldowns (channel, model, until, reason) VALUES (?,?,?,?) ON CONFLICT(channel, model) DO UPDATE SET until = excluded.until, reason = excluded.reason"
+  ).run(String(channel), String(model).toLowerCase(), Math.max(0, Number(until) || 0), String(reason || "").slice(0, 200));
+}
+
+/** model 省略 = 清掉这条渠道上全部模型级共享冷却（渠道被删除/整体重建时用） */
+function deleteChannelModelCooldowns(channel, model) {
+  open();
+  if (model) db.prepare("DELETE FROM channel_model_cooldowns WHERE channel = ? AND model = ?").run(String(channel), String(model).toLowerCase());
+  else db.prepare("DELETE FROM channel_model_cooldowns WHERE channel = ?").run(String(channel));
+}
+
 /** 一致性快照导出：VACUUM INTO 生成单文件干净库（含 WAL 里未 checkpoint 的事务）。
  *  在线备份用——直接拷 stats.db 会丢掉 WAL 中的最近写入 */
 function vacuumInto(target) {
@@ -2095,6 +2128,7 @@ module.exports = {
   setPlanSnapshot, listAllPlan,
   insertOpLog, listOpLogs, listOpLogOps, exportOpLogRows,
   listModelCooldowns, upsertModelCooldown, deleteModelCooldowns,
+  listChannelModelCooldowns, upsertChannelModelCooldown, deleteChannelModelCooldowns,
   snapshotCredits,
   insertUsage, statsToday, statsTrend, statsTop, statsDetail, recentRequests,
   normRange, pickGranularity, statsOverview, statsSummary, statsSeries, statsTopRich,

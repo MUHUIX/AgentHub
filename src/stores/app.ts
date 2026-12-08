@@ -105,6 +105,22 @@ const defaultConfig: AppConfig = {
     channelFailoverMax: 3,
     channelCooldownMs: 120000,
     channelCooldownCapMs: 900000,
+    // 冷却退避时长档位（"等多久"）与后端 pool.cjs 的模块级默认逐字对齐；越界值后端忽略保留现值
+    cooldownTunables: {
+      softBaseMs: 60000,
+      softCapMs: 7200000,
+      breakerThreshold: 3,
+      breakerBaseMs: 1800000,
+      breakerCapMs: 21600000,
+    },
+    // 冷却作用域策略（"记在谁头上"）。默认值就是"限流默认只冻结该号该模型"这一收敛方向，
+    // 每一项的含义与代价写在配置页的问号提示里，这里只留一行口径说明。
+    coolPolicy: {
+      rateScopesWholeAccount: false,
+      channelShareEnabled: true,
+      channelRateThreshold: 2,
+      poolWideRetryEnabled: false,
+    },
     channelEnabled: {},
     ccSwitchModel: "",
   },

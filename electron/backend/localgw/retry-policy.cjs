@@ -12,8 +12,8 @@
 //
 // ── 为什么要有这一层 ──────────────────────────────────────────
 // 转发循环（localgw/server.cjs）原来只有「失败 → 记账 → 换号/换渠道」一条路：一次 TCP 抖动
-// 就直接消耗一次渠道尝试，并可能把整条渠道 `excluded.add()` 掉。示例反代网关 Agent2API 在
-// `upstream/provider_loop.rs` 里把这件事拆成了**两层独立预算**：
+// 就直接消耗一次渠道尝试，并可能把整条渠道 `excluded.add()` 掉。本项目的正确形状是把它拆成
+// 两层互不抵扣的独立预算——
 //     原地重发（`send_with_retry`，默认 3 次）  先在这个账号上多看一眼
 //     换号顺延（`take_switch`，默认 32 次）     重发用尽才换人
 // 判据「哪个码该退多久」是 provider 私有知识（留在适配器），**循环**归编排层。本模块就是
@@ -30,7 +30,7 @@
 // 旧实现注释（server.cjs:1192-1194）：多号池同时撞 429 时，固定延时会让同一批账号在
 // **同一毫秒**醒来、再一起打上去——上游看到的正是「整齐划一的机器节奏」。抖动把这一批
 // 打散到 0.85~1.15 倍区间，成本为零（平均延时不变）。这是**反识别**手段，不是玄学调参。
-// 示例项目自己反而没有 jitter（靠 strikes 翻倍 + Retry-After 对齐），此处保留本项目口径。
+// jitter 不是装饰：固定延时会让同一批账号在同一毫秒醒来、再一起打回那个刚恢复的上游。
 //
 // ── 与 failureAction（route-assist.cjs:73）的分工 ─────────────
 // failureAction 回答「这次失败给账号记什么状态」（退避 / 垫底 / 不记）；
@@ -75,7 +75,7 @@ const JITTER_RATIO = 0.15;                   // ±15%
 const TRANSIENT_CODES = new Set(["server", "network"]);
 
 /** 证书/TLS 类故障的特征串：这类失败是**配置错误**不是网络抖动，重发只会白等。
- *  对齐示例项目 `upstream/request.rs:240` 的 `certificate_error → network_failure=false`
+ *  判据即 `certificate_error → network_failure=false`
  *  （把配错根证书当成抖动去疯狂重试，是排查时最费时间的一类假象）。 */
 const TLS_FAULT_MARKERS = [
   /unable to verify the first certificate/i,
@@ -193,6 +193,10 @@ function normalizeCode(errCode) {
  *   · egress     —— 出口不通：换出口才有意义，同号同出口重发必然同错（由出口健康层处理）
  *   · service    —— 宿主/插件链路自身：插件未就绪、来源换代、跨边界通道断开
  *   · invocation —— 本次调用自身：请求体超限等，与账号无关，罚号纯属误伤
+ *  注意 `account-model` **不在**此列：它是"这个号 + 这个模型"的账，换一个号确实可能不同，
+ *  仍值得换号与记账。整条渠道共享的墙也不靠错误作用域表达——那条事实由选号侧
+ *  （proxy/pool.cjs 的渠道×模型冷却直接把全渠道该模型的候选清空）来挡，比在错误分类里
+ *  多发明一档更可靠：作用域只有四个合法取值，插件与宿主之间不得私自扩档。
  */
 const NON_ACCOUNT_SCOPES = Object.freeze(new Set(["egress", "service", "invocation"]));
 function isNonAccountScope(scope) { return NON_ACCOUNT_SCOPES.has(scope); }

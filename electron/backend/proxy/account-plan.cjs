@@ -23,11 +23,12 @@ const BLOCK_CODES = Object.freeze({
   "本轮已尝试": "tried_this_round",
   "余额耗尽": "no_balance",
   "余额已过期": "balance_expired",
+  "该渠道此模型共享冷却中": "channel_model_cooled",
   "该账号模型冷却中": "model_cooled",
   "账号并发已满": "concurrency",
 });
 
-function plan(accounts, { strategy = "optimal", costTier = "", excludeIds = [], model = "", isModelCooled = () => false, inFlightCount = () => 0, zeroBalanceUsable = false, maxInFlight = 0, now = Date.now() } = {}) {
+function plan(accounts, { strategy = "optimal", costTier = "", excludeIds = [], model = "", isModelCooled = () => false, inFlightCount = () => 0, zeroBalanceUsable = false, maxInFlight = 0, channelModelCooled = false, now = Date.now() } = {}) {
   const excluded = new Set(excludeIds);
   const rows = accounts.map((a) => {
     const group = bucket(a, costTier, now);
@@ -40,6 +41,10 @@ function plan(accounts, { strategy = "optimal", costTier = "", excludeIds = [], 
     else if (excluded.has(a.id)) reason = "本轮已尝试";
     else if ((a.creditsKnown || a.creditsAt > 0) && a.credits === 0 && !zeroBalanceUsable) reason = "余额耗尽";
     else if (a.expiresAt > 0 && a.expiresAt <= now) reason = "余额已过期";
+    // 渠道级判定排在账号级模型冷却之前：它是"整条渠道这个模型都对谁都不行"，
+    // 与这个号此刻的自身状态无关。排在后面会让 10 个号各自显示"在线可用"，
+    // 而实际每个都会被上游挡在同一堵墙上——界面上的"可用"就成了假信号。
+    else if (model && channelModelCooled) reason = "该渠道此模型共享冷却中";
     else if (model && isModelCooled(a.id, model)) reason = "该账号模型冷却中";
     else if (limit > 0 && inFlight >= limit) reason = "账号并发已满";
     return { account: a, eligible: !reason, reason, code: reason ? (BLOCK_CODES[reason] || "other") : "", bucket: group.label, rank: group.rank, inFlight, limit };

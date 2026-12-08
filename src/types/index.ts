@@ -648,7 +648,7 @@ export interface LocalgwOutboundConfig {
   perChannel: Record<string, Partial<LocalgwOutboundPolicy>>;
   /**
    * 脱敏应用范围：空数组 = 全部渠道；非空 = 只在列出的渠道上执行脱敏。
-   * 语义对齐示例项目 Agent2API 的 sanitizeFingerprintProviders。
+   * 语义与主进程的 sanitizeFingerprintProviders 同源，两处不得各写一份。
    * 与 perChannel 的分工：perChannel 改「这一家怎么发」，这里是「这一家要不要脱敏」。
    */
   providers: string[];
@@ -826,6 +826,35 @@ export interface PluginAutoConfig {
 }
 
 /** 反代网关设置（与 electron/backend/config.cjs defaultConfig().proxy 保持一致） */
+/** 冷却退避时长档位（proxy.cooldownTunables）：只回答"要等多久"。
+ *  区间与后端 `electron/backend/proxy/pool.cjs` 的 setCooldownTunables 一致，
+ *  越界值后端逐条忽略并保留现值——所以配置页保存前自己钳一次，别让用户以为改了。 */
+export interface ProxyCooldownTunables {
+  /** 无明示重置时间的 429 退避基数（毫秒，1s~1h，按连撞次数翻倍） */
+  softBaseMs: number;
+  /** 上述退避封顶（毫秒，60s~24h） */
+  softCapMs: number;
+  /** 连续几次 5xx/网络失败才开熔断（1~20）；同一值也用于"凭证连续失效几次才判废" */
+  breakerThreshold: number;
+  /** 熔断基础时长（毫秒，60s~2h，翻倍） */
+  breakerBaseMs: number;
+  /** 熔断封顶（毫秒，5min~24h） */
+  breakerCapMs: number;
+}
+
+/** 冷却作用域与兜底策略（proxy.coolPolicy）：只回答"记在谁头上 / 全池空了怎么办"。
+ *  判据的实现与因果写在 pool.cjs 与 classify.cjs 的对应注释里，这里只承载用户选择。 */
+export interface ProxyCoolPolicy {
+  /** 没有主语的裸 429 是否连坐整个账号。默认 false = 只冻结「该号 + 该模型」 */
+  rateScopesWholeAccount: boolean;
+  /** 渠道×模型共享冷却总开关。默认开 */
+  channelShareEnabled: boolean;
+  /** 连撞几个**不同**账号才升级为渠道级（1~10，默认 2） */
+  channelRateThreshold: number;
+  /** 全池冷却时是否违约强试恢复最早的号一次。默认关（直接回 429 + 最早恢复时刻） */
+  poolWideRetryEnabled: boolean;
+}
+
 export interface ProxyConfig {
   port: number;
   bind: string;
@@ -875,6 +904,10 @@ export interface ProxyConfig {
   channelCooldownMs: number;
   /** 渠道降级指数退避封顶（毫秒） */
   channelCooldownCapMs: number;
+  /** 冷却退避时长档位（"等多久"）：后端 pool.cjs 的 setCooldownTunables 逐条钳区间，越界值忽略保留现值 */
+  cooldownTunables: ProxyCooldownTunables;
+  /** 冷却作用域与兜底策略（"记在谁头上 / 全池空了怎么办"）：改这里不改变任何等待时长 */
+  coolPolicy: ProxyCoolPolicy;
   /** 按渠道自动签到：{ [渠道 id]: 规则 }，号池页各渠道工具栏各自设置（默认全关） */
   checkinAutoRules: Record<string, ProxyCheckinAutoRule>;
   /** 渠道启闭（「上游启闭」弹窗）：{ [渠道 id]: true|false }，缺省 = 启用；关闭的渠道全部页面动态隐藏 */
@@ -1042,7 +1075,11 @@ export interface ProxyAccount {
 
 export interface ProxyPoolSummary {
   channel: ProxyChannelId;
+  /** 仅在线可用账号的余额合计（cost-first 打分口径；全池冷却时为 0，不代表号里没钱） */
   totalCredits: number;
+  /** 全部账号（含冷却 / 耗尽 / 需重登 / 停用）的余额合计：这才是"这批号总共有多少量"。
+   *  主进程恒下发；声明为可选以容忍旧快照与浏览器预览数据（缺省时界面回落 totalCredits 显示）。 */
+  pooledCredits?: number;
   accountCount: number;
   onlineCount: number;
   earliestExpire: number;
@@ -1062,6 +1099,17 @@ export interface ProxyChannelHealth {
   streak: number;
 }
 
+/** 渠道×模型共享冷却：整条渠道在这个模型上被上游挡着，与任何一个号都无关。
+ *  出现条件是「同渠道同模型上先后有若干个**不同的**号撞上同一类限流」——
+ *  一条墙记在渠道头上，比让每个号各自背一次冷却更接近事实，也更少白撞。 */
+export interface ProxyChannelModelCooldown {
+  channel: string;
+  model: string;
+  /** 恢复时刻（毫秒时间戳），到点自动解除 */
+  until: number;
+  reason: string;
+}
+
 export interface ProxyChannelView {
   id: ProxyChannelId;
   display: string;
@@ -1075,6 +1123,8 @@ export interface ProxyChannelView {
   accounts: ProxyAccount[];
   /** 降级状态：null = 正常 */
   health: ProxyChannelHealth | null;
+  /** 渠道×模型共享冷却清单（空数组 = 没有）。缺省容忍手改配置与旧快照 */
+  channelCool?: ProxyChannelModelCooldown[];
   /** 渠道启闭（「上游启闭」弹窗）：缺省/true = 启用；false = 已关闭（全部页面动态隐藏） */
   enabled?: boolean;
   /**

@@ -14,17 +14,35 @@
 "use strict";
 const keysStore = require("./keys-store.cjs");
 
-/** 落账：把一次成功请求写进用量统计 + 累加密钥计数
- *  row: { apiKeyId, channel, model, ms, promptTokens, completionTokens }
- *  row 为 undefined / null 时直接返回：本函数在请求尾部无条件调用，不能因为调用方漏传而炸。 */
+/** 落账：把一次成功请求写进用量统计 + 累加密钥计数 + 累加账号的今日消耗
+ *  row: { apiKeyId, channel, model, ms, promptTokens, completionTokens, accountId }
+ *  row 为 undefined / null 时直接返回：本函数在请求尾部无条件调用，不能因为调用方漏传而炸。
+ *
+ *  accountId 这一维必须落：号池页每行的「今日 N 次 · N」读的是 accounts.today_*，
+ *  而数据面迁到本地网关后这里一直没带账号，于是排障时最想知道的"到底是哪个号把日额烧穿的"
+ *  在界面上永远是 0 —— 统计缺位比统计难看危害大得多（用户会据此判定"这些号今天没被用过"）。 */
 function afterRequest(row) {
   if (!row || typeof row !== "object") return;
+  const tokens = (row.promptTokens || 0) + (row.completionTokens || 0);
   // 1) 密钥计数（本地网关自己的表）
   try {
     if (row.apiKeyId) keysStore.touch(row.apiKeyId, row.promptTokens, row.completionTokens);
   } catch { /* 静默 */ }
+  // 2) 账号的今日消耗与请求流水（号池存储层，与 #1 是两个库两张口径，不可互相推算）
+  try {
+    if (row.accountId) {
+      const store = require("../proxy/store.cjs");
+      store.bumpAccountUsage(row.accountId, tokens);
+      store.insertUsage({
+        ts: Date.now(), reqId: row.reqId || "", keyId: row.apiKeyId || "", keyName: "",
+        channel: row.channel || "", accountId: row.accountId, accountName: row.accountName || "",
+        model: row.model || "", promptTokens: row.promptTokens || 0, completionTokens: row.completionTokens || 0,
+        latencyMs: row.ms || 0, status: 200, error: "",
+      });
+    }
+  } catch { /* 静默：统计丢一条远好过让已成功的请求失败 */ }
 
-  // 2) 用量统计模块：通过 app:event 广播让渲染层与 sync store 感知
+  // 3) 用量统计模块：通过 app:event 广播让渲染层与 sync store 感知
   //    真实落库由 sync 侧的 usage hook 完成（接线时注入），本期只广播事件
   try {
     broadcast(row);

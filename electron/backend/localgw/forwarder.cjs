@@ -77,29 +77,71 @@ function humanizePause(policy, signal) {
   });
 }
 
+/** 失败记账的三档落点。
+ *
+ *  **作用域（scope）决定记在谁头上，类别（kind）只决定记多久** —— 这两件事必须分开。
+ *  原实现只按 kind 硬写名单，于是「上游回了一个没有主语的裸 429」和「上游说这个账号没钱了」
+ *  会走进同一支 `coolAccountMs`，把一个模型的日额墙记成整个账号的账：该号其余模型一起被关到
+ *  次日，并且 failover 接着把下一个号在同一条墙上再撞一次、再记一次，整池号就这样被逐个点名。
+ *  现在作用域由 `proxy/classify.cjs` 单点判定（含插件扩展点），这里只照办，不再自行放大。
+ *
+ *  opts.upstream：恢复时刻来自上游明示时，允许覆盖我们自己退避算出的值；反之「只延不缩」。 */
 function applyFailure(accountId, model, cls, message) {
   const now = Date.now();
   const reason = typeof message === "string" ? message.slice(0, 200) : "";
   const reset = Number(cls.resetMs);
-  if (["credit", "relogin", "account_blocked"].includes(cls.kind)) pool.coolAccount(accountId, cls.kind, reason);
-  else if (cls.kind === "rate") {
-    const until = reset > now ? Math.min(reset, now + 86400000) : now + pool.softBackoffMs(accountId);
-    pool.coolAccountMs(accountId, until, reason);
-  } else if (cls.kind === "server") {
+  const upstream = reset > now;
+  const policy = require("../proxy/classify.cjs");
+  // 缺 scope 的旧分类（第三方适配器可能还没补这个字段）按 kind 回落同一张映射表，
+  // 绝不回落成"整号"——那等于把刚收窄的方向又放开。
+  let scope = cls.scope || policy.KIND_SCOPE[cls.kind] || "account-model";
+  let kind = cls.kind;
+  // 配置页「限流连坐整个账号」是一次有意的策略上调：只在这里放宽一次，
+  // 标准链与插件链因此共用同一个开关，不可能出现"号池页改了、插件链没改"的分叉。
+  // 只认限流两类——模型不支持 / 配置错 / 未找到不是"量到顶"，放宽只会把一个正常号白白关掉。
+  if (scope === "account-model" && (kind === "model_rate" || kind === "rate")
+    && policy.coolPolicyView().rateScopesWholeAccount) {
+    scope = "account";
+    kind = "rate";
+  }
+  if (scope === "invocation") return; // 与账号无关：请求超限 / 参数错 / 单纯慢，一个字节都不记
+
+  if (scope === "account-model") {
+    const fallback = kind === "model_rate" || kind === "rate"
+      ? pool.softBackoffMs(accountId)
+      : kind === "not_found" ? 60000 : 300000;
+    const until = upstream ? Math.min(reset, now + 86400000) : now + fallback;
+    // 只有「限流族」参与连撞升级：不支持此模型 / 模型配置错换一个号可能就通了，
+    // 多号同错也证不出"这是渠道级共享墙"，让它们计数只会误封一条正常渠道。
+    pool.coolAccountModel(accountId, model, until, reason, {
+      upstream,
+      escalate: kind === "model_rate" || kind === "rate",
+    });
+    return;
+  }
+
+  // 账号级
+  if (["credit", "relogin", "account_blocked"].includes(kind)) pool.coolAccount(accountId, kind, reason);
+  else if (kind === "rate") {
+    const until = upstream ? Math.min(reset, now + 86400000) : now + pool.softBackoffMs(accountId);
+    pool.coolAccountMs(accountId, until, reason, { upstream });
+  } else if (kind === "server") {
     pool.coolAccountMs(accountId, pool.noteServerError(accountId) || now + 10000, reason);
-  } else if (["model_blocked", "model_config", "model_rate", "not_found"].includes(cls.kind)) {
-    const fallback = cls.kind === "model_rate" ? pool.softBackoffMs(accountId) : cls.kind === "not_found" ? 60000 : 300000;
-    pool.coolAccountModel(accountId, model, reset > now ? Math.min(reset, now + 86400000) : now + fallback, reason);
   }
 }
 
+/** 插件链的失败记账：插件是渠道私有知识的唯一持有者，作用域与类别都由它申报，
+ *  宿主只做机械映射，不在此处二次放大或收窄（可申报的作用域只有 account 与 account-model
+ *  两档会走到这里，见 extensions/provider-protocol.cjs 的 scope 白名单）。
+ *  account-model 会带 escalate 进「同渠道同模型连撞不同账号 → 升级渠道级共享冷却」的计数，
+ *  所以渠道级这层事实不需要插件申报，宿主自己数得出来。 */
 function applyExtensionFailure(accountId, model, error) {
   const scoped = error?.scope;
   if (!["account", "account-model"].includes(scoped)) return;
   const kind = scoped === "account-model"
     ? error.category === "rate" ? "model_rate" : error.status === 404 ? "not_found" : "model_blocked"
     : ({ auth: "relogin", quota: "credit", rate: "rate", account: "account_blocked", upstream: "server" })[error.category];
-  if (kind) applyFailure(accountId, model, { kind, resetMs: error.retryAfterMs > 0 ? Date.now() + error.retryAfterMs : 0 }, "模型执行服务报告账号限制");
+  if (kind) applyFailure(accountId, model, { kind, scope: scoped, resetMs: error.retryAfterMs > 0 ? Date.now() + error.retryAfterMs : 0 }, "模型执行服务报告账号限制");
 }
 
 async function forward(req, channel, realModel, modelRequested, ctx = {}, timeoutMs, onEvent = () => {}, signal) {

@@ -7,12 +7,36 @@ const { createAttemptLedger } = require("../../extensions/attempt-ledger.cjs");
 const lgwConfig = require("../config.cjs");
 const { randomUUID } = require("node:crypto");
 
+/** 通用错误分类模块（只借它的「账号级措辞」判据，与 proxy 侧共用同一份词表）。
+ *  刻意惰性 require：classify.cjs 顶层拉起整条渠道适配器链（数 MB），
+ *  标准执行器在健康路径上不该为它付这笔加载成本，只有真出错那一次才需要。 */
+let upstreamErrorPolicy;
+function errorPolicy() {
+  if (upstreamErrorPolicy === undefined) {
+    try { upstreamErrorPolicy = require("../../proxy/classify.cjs"); }
+    catch { upstreamErrorPolicy = null; } // 分类模块不可用时按"最窄作用域"处理，绝不误罚整号
+  }
+  return upstreamErrorPolicy;
+}
+
 function classify(error) {
   const status = Number(error?.status) || 502;
   if (error?.netproxy) return { kind: "egress", status, scope: "service", switchable: true };
   if (error?.firstByteTimeout || error?.idleTimeout) return { kind: "slow", status: 504, scope: "invocation", switchable: true };
   const kind = status === 402 ? "credit" : status === 401 ? "relogin" : status === 429 ? "rate" : status === 404 ? "not_found" : status >= 500 ? "server" : "fatal";
-  return { kind, status, scope: status === 404 ? "account-model" : [401, 402, 429].includes(status) || status >= 500 ? "account" : "invocation",
+  // 裸 429 的默认作用域是「账号×模型」，不是整号：上游表达"这个模型今天的量到顶了"用的往往
+  // 是没有主语的「使用量已超出限制」，一次报错无从断定墙记在号上还是记在这个模型上。
+  // 只有账号/钱包/订阅级措辞（判据与通用分类共用同一份）或明确是套餐级的业务码才升到整号。
+  // 猜错的代价不对称：按账号记 = 该号其余模型一起被关到次日 + 下一个号在同一条墙上再撞一次；
+  // 按组合记 = 最坏多试一个模型，然后由「同渠道同模型连撞不同账号」升级成渠道级共享冷却。
+  const accountLevel = status === 402 || status === 401
+    || (Number(error?.code) || 0) === 4008
+    || (status === 429 && (!!errorPolicy()?.coolPolicyView?.().rateScopesWholeAccount
+      || !!errorPolicy()?.isAccountLevelWall?.(error?.message)));
+  const scope = status === 404 ? "account-model"
+    : status === 429 ? (accountLevel ? "account" : "account-model")
+    : accountLevel || status >= 500 ? "account" : "invocation";
+  return { kind, status, scope,
     switchable: status !== 400 && status !== 413, resetMs: error?.retryAfterMs > 0 ? Date.now() + error.retryAfterMs : 0 };
 }
 
@@ -84,7 +108,7 @@ async function executeStandard({ provider, pool, store, model, input, signal, on
       try { pool.noteSuccess(account.id, model); }
       catch { /* A failed statistic must not rerun or fail an executed model. */ }
     }
-    return { ok: true, accountId: account.id, committed, events, ms: Date.now() - started, firstByteMs: firstAt - started };
+    return { ok: true, accountId: account.id, accountName: account.name || "", committed, events, ms: Date.now() - started, firstByteMs: firstAt - started };
   } catch (error) {
     const cancelled = signal?.aborted;
     const reason = classify(error);

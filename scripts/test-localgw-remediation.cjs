@@ -131,7 +131,12 @@ async function main() {
   check("同渠换号且 Retry-After 生效", () => {
     assert.equal(retry.status, 200); assert.equal(calls.length, 2); assert.match(calls[0].token, /fixture_a/); assert.match(calls[1].token, /fixture_a/);
     assert.notEqual(calls[0].token, calls[1].token); assert.match(retry.text, /SUCCESS/); assert.doesNotMatch(retry.text, /error/);
-    assert.ok(store.listAccounts().some((a) => a.coolUntil > Date.now() + 1000));
+    // 上游这条 429 没有主语（正文只有 "rate limited"），无从断定墙记在这个号上还是记在
+    // 这个模型上，因此只记「账号×模型」：换号顺延照旧成立（上面两条断言就是它），
+    // 但该号对其他模型仍然可用 —— 本条断言钉的就是这个作用域边界。
+    assert.ok(store.listAccounts().some((a) => pool.isModelCooled(a.id, "wire")), "撞限流的号已对该模型记一次账");
+    assert.ok(store.listAccounts().every((a) => !(a.status === "cooling" && Number(a.cool_until) > Date.now())),
+      "没有主语的 429 不把整个账号连坐进冷却");
   });
   reset(); mode = "fail-a";
   const crossChannel = await post();
