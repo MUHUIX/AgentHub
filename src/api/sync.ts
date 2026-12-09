@@ -14,7 +14,7 @@ import type {
   SyncConfig, Summary, DeviceMeta, DeviceBreakdown, SyncLog, SyncProgress, SourceHealth, SourceInfo, UsageRecord, TotalMode, AggregateRow,
   PriceEntry, PriceRow, UnpricedModel, ImportPreview, ImportPreviewItem, ModelAlias,
   PricingSourceStatus,
-  DataDirInfo, SetDataDirResult, BackupInfo,
+  DataDirInfo, SetDataDirResult, BackupInfo, DoubaoWatch,
 } from "../types/sync";
 import { mock } from "./sync-mock";
 import { isWebTransport } from "./caps";
@@ -64,6 +64,8 @@ export const testWebdav = (cfg: SyncConfig["webdav"]) => call<{ ok: boolean; mes
 export const listSources = () => call<SourceInfo[]>("list_sources");
 export const detectSource = (source: string) => call<{ ok: boolean; path: string | null; deviceId: string | null }>("detect_source", { source });
 export const healthSource = () => call<SourceHealth[]>("health_source");
+// 豆包监听状态（总览页选中豆包时的监听卡数据源）
+export const doubaoWatchStatus = () => call<DoubaoWatch>("doubao_watch_status");
 
 // ===== 汇总查询 =====
 export const getSummary = (mode: TotalMode, deviceId?: string | null, source?: string | null) => call<Summary>("get_summary", { mode, deviceId, source });

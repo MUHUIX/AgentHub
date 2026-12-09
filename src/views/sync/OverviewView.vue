@@ -9,7 +9,7 @@
   ============================================================
 -->
 <script setup lang="ts">
-import { onMounted, ref, watch, computed } from "vue";
+import { onMounted, onBeforeUnmount, ref, watch, computed } from "vue";
 import { useSyncStore } from "../../stores/sync";
 import { useAppStore } from "../../stores/app";
 import { useUsageStore } from "../../stores/usage";
@@ -96,6 +96,75 @@ const totalPoints = computed(() => usage.summary?.credits ?? 0);
 const todayPoints = computed(() => usage.summary?.todayCredits ?? 0);
 const hasTotalPoints = computed(() => showPoints.value && totalPoints.value > 0);
 const hasTodayPoints = computed(() => showPoints.value && todayPoints.value > 0);
+
+// ===== 豆包工作：监听状态（选中豆包时替换两张缓存命中率卡）=====
+const isDoubao = computed(() => app.activeSource === "doubao");
+const dw = computed(() => app.doubaoWatch);
+// 每 5 秒心跳，让"X 秒前"活动计时走动（仅豆包页）
+const nowTick = ref(Date.now());
+let doubaoTimer: ReturnType<typeof setInterval> | null = null;
+function relTime(ms: number | undefined): string {
+  if (!ms) return "—";
+  const s = Math.max(0, Math.round((nowTick.value - ms) / 1000));
+  if (s < 60) return `${s} 秒前`;
+  if (s < 3600) return `${Math.round(s / 60)} 分钟前`;
+  if (s < 86400) return `${Math.round(s / 3600)} 小时前`;
+  return `${Math.round(s / 86400)} 天前`;
+}
+// 监听状态字：🟢活跃 / 🟢空闲 / 🟡未活动 / ⚪未安装 / 🔴异常
+const doubaoStateWord = computed(() => {
+  const w = dw.value;
+  if (!w) return "检测中…";
+  if (!w.installed) return w.reason === "error" ? "监听异常" : "未检测到";
+  if (w.activeNow) return "监听中·活跃";
+  if (w.hasSessions) return "监听中·空闲";
+  return "就绪·待会话";
+});
+const doubaoStateColor = computed(() => {
+  const w = dw.value;
+  if (!w) return "muted";
+  if (!w.installed) return w.reason === "error" ? "bad" : "muted";
+  if (w.activeNow) return "good";
+  if (w.hasSessions) return "good";
+  return "warn";
+});
+// 卡1（原总计缓存命中率位）：监听状态 + 会话/记录/活跃
+const doubaoFoot = computed(() => {
+  const w = dw.value;
+  if (!w) return "正在读取豆包本地数据…";
+  if (!w.installed) return w.reason === "error" ? (w.message || "数据结构变化，记录可能不全") : "未检测到豆包工作 · 装好后自动识别";
+  if (!w.hasSessions) return "已连接 · 尚无 Agent 会话，发起任务后自动记录";
+  return `会话 ${w.sessionCount} 个 · 记录 ${w.recordCount} 条 · 活跃于 ${relTime(w.lastActivityMs)}`;
+});
+// 卡2（原今日缓存命中率位）：当前模型（推断）+ 点数不可得说明
+const doubaoModelText = computed(() => {
+  const w = dw.value;
+  if (!w || !w.installed) return "—";
+  if (!w.hasSessions) return "—";
+  if (w.modelAuto || !w.modelKey) {
+    if (w.lastModel && w.lastModel.modelId) return `${w.lastModel.modelId}（沿用上次）`;
+    return "自动选路";
+  }
+  return w.modelKey;
+});
+const doubaoTodayFoot = computed(() => {
+  const w = dw.value;
+  if (!w || !w.installed) return "点数需连接账号 · 本渠道不读取";
+  if (w.modelAuto || !w.modelKey) return "模型为本地推断 · 自动选路时不指定";
+  return "模型为发送瞬间推断 · token 为估算";
+});
+watch(isDoubao, (on) => {
+  if (on) {
+    nowTick.value = Date.now();
+    app.refreshDoubaoWatch(true);
+    if (doubaoTimer) clearInterval(doubaoTimer);
+    doubaoTimer = setInterval(() => { nowTick.value = Date.now(); app.refreshDoubaoWatch(); }, 5000);
+  } else if (doubaoTimer) {
+    clearInterval(doubaoTimer); doubaoTimer = null;
+  }
+}, { immediate: true });
+onBeforeUnmount(() => { if (doubaoTimer) clearInterval(doubaoTimer); });
+
 
 onMounted(() => {
   if (activeSourceEnabled.value) usage.loadOverview();
@@ -192,6 +261,20 @@ function showSettings() {
               <span v-if="hasTodayPoints" class="k-points" title="Qoder 额度点（Credits）">{{ formatCredits(todayPoints) }}点</span>
             </div>
           </div>
+          <!-- 豆包源：缓存命中率无意义（本地恒不可得），替换为「监听状态」两张卡 -->
+          <template v-if="isDoubao">
+            <div class="kpi"><i class="k-line-glow"></i>
+              <div class="k-label"><span class="kdot" :class="'kdot-' + doubaoStateColor"></span>豆包监听状态</div>
+              <div class="k-value" :class="'kstate-' + doubaoStateColor">{{ doubaoStateWord }}</div>
+              <div class="k-foot">{{ doubaoFoot }}</div>
+            </div>
+            <div class="kpi"><i class="k-line-glow"></i>
+              <div class="k-label"><span class="kdot"></span>当前模型（本地推断）</div>
+              <div class="k-value mono" style="font-size:18px">{{ doubaoModelText }}</div>
+              <div class="k-foot">{{ doubaoTodayFoot }}</div>
+            </div>
+          </template>
+          <template v-else>
           <div class="kpi kpi-link" title="查看模型用量排行榜" @click="openRank('all')"><i class="k-line-glow"></i>
             <div class="k-label"><span class="kdot"></span>总计缓存命中率</div>
             <div class="k-value mono">
@@ -217,6 +300,7 @@ function showSettings() {
               <template v-else>今日无 token 明细</template>
             </div>
           </div>
+          </template>
           <div class="kpi kpi-link" title="查看模型用量排行榜" @click="openRank('all')"><i class="k-line-glow"></i>
             <div class="k-label"><span class="kdot"></span>总计调用次数</div>
             <div class="k-value mono">{{ hasRecords ? (anim.records || 0).toLocaleString("en-US") : "-" }}</div>
@@ -268,3 +352,15 @@ function showSettings() {
     </div>
   </div>
 </template>
+
+<style scoped>
+/* 豆包监听状态色（复用项目既有 good/warn/bad/muted 语义） */
+.kpi .k-value.kstate-good { color: var(--ag-good, #22a06b); font-size: 18px; }
+.kpi .k-value.kstate-warn { color: var(--ag-warn, #d98324); font-size: 18px; }
+.kpi .k-value.kstate-bad { color: var(--ag-bad, #d9534f); font-size: 18px; }
+.kpi .k-value.kstate-muted { color: var(--ag-text-3, #9aa0a6); font-size: 18px; }
+.kpi .kdot-good { background: var(--ag-good, #22a06b); box-shadow: 0 0 0 3px rgba(34,160,107,.15); }
+.kpi .kdot-warn { background: var(--ag-warn, #d98324); box-shadow: 0 0 0 3px rgba(217,131,36,.15); }
+.kpi .kdot-bad { background: var(--ag-bad, #d9534f); box-shadow: 0 0 0 3px rgba(217,83,79,.15); }
+.kpi .kdot-muted { background: var(--ag-text-3, #9aa0a6); }
+</style>

@@ -100,6 +100,14 @@ const usageTimingSummary = computed(() =>
   ].join(" · "),
 );
 
+// ===== 豆包工作·本地监听可调项（缺省回退内置默认，避免旧配置无该段报错）=====
+const doubaoEnabled = computed(() => !!cfg.sources.find((x) => x.source === "doubao")?.enabled);
+const doubaoCfg = computed(() => Object.assign({ base: 34000, watchEnabled: true, watchIntervalSec: 30 }, cfg.doubao || {}));
+function setDoubao<K extends keyof NonNullable<typeof cfg.doubao>>(k: K, v: NonNullable<typeof cfg.doubao>[K]) {
+  cfg.doubao = Object.assign({ base: 34000, watchEnabled: true, watchIntervalSec: 30 }, cfg.doubao || {}, { [k]: v });
+  autoSave();
+}
+
 // ===== 工具栏切换项（两级：组 + 子项，显隐 + 两级排序） =====
 /** 顶层条目（含隐藏项与全部组成员，供设置页两级列表渲染） */
 const topItems = computed(() => app.topItems(true));
@@ -462,6 +470,35 @@ async function resetCache() {
         <div class="switch-row"><div class="s-left"><div class="s-title">导出 JSON</div><div class="s-desc">导出统一用量模型原始数据</div></div><button class="btn-outline" @click="exportData('json')">导出</button></div>
         <div v-if="exportResult" class="switch-row"><div class="s-left"><div class="s-desc" :style="{ color: exportResult.ok ? 'var(--ok)' : 'var(--err)', wordBreak: 'break-all' }">{{ exportResult.message }}</div></div></div>
         <div class="switch-row" style="padding-bottom:2px"><div class="s-left"><div class="s-title">清空本地缓存</div><div class="s-desc">删除本地明细与同步记账，WebDAV 数据不动，下次同步自动重拉</div></div><div style="display:flex;align-items:center;gap:10px"><span v-if="resetResult" class="hint" :style="{ color: resetResult.ok ? 'var(--ok)' : 'var(--err)' }">{{ resetResult.message }}</span><button class="btn-outline" @click="resetCache">清空</button></div></div>
+      </div>
+    </div>
+
+    <!-- 豆包工作·本地监听（独立于 tab 链，仅「数据源」页且启用豆包时显示；纯本地零账号） -->
+    <div class="card" v-if="tab === 'sources' && doubaoEnabled">
+      <div class="setting-group" style="margin-bottom: 0">
+        <div class="sg-title">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+          豆包工作 · 本地监听
+          <QMark text="豆包渠道不联网、不读账号 Cookie，只监听本机豆包工作写下的会话轨迹文件，实时估算 token 调用量并推断当前模型。因豆包本地不落官方 token/点数，token 为估算值、命中率与点数不可得。" />
+        </div>
+        <div class="switch-row">
+          <div class="s-left">
+            <div class="s-title">实时监听</div>
+            <div class="s-desc">开启后常驻轮询会话目录，豆包跑任务时秒级刷新；关闭则仅在同步时增量补采（更省资源，不丢数据）</div>
+          </div>
+          <el-tooltip :content="doubaoCfg.watchEnabled ? '停用实时监听' : '启用实时监听'" placement="top">
+            <div class="switch" :class="{ on: doubaoCfg.watchEnabled }" role="switch" :aria-checked="doubaoCfg.watchEnabled" @click="setDoubao('watchEnabled', !doubaoCfg.watchEnabled)"></div>
+          </el-tooltip>
+        </div>
+        <div class="switch-row" v-if="doubaoCfg.watchEnabled">
+          <div class="s-left">
+            <div class="s-title">轮询间隔</div>
+            <div class="s-desc">豆包运行期建议 ≥30 秒，避免高频磁盘 IO</div>
+          </div>
+          <input type="number" min="5" max="600" step="5" class="cfg-num" :value="doubaoCfg.watchIntervalSec"
+            @change="setDoubao('watchIntervalSec', Math.max(5, Math.min(600, Number(($event.target as HTMLInputElement).value) || 30)))" />
+        </div>
+        <div class="s-desc" style="margin-top: 6px; opacity: .8">说明：token 为估算（±30~50%）；模型在「自动选路」时本地无法确定，会沿用上次手动选择的模型或标注「自动」。</div>
       </div>
     </div>
   </div>

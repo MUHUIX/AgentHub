@@ -125,6 +125,50 @@ function registerSync(ctx) {
     return { ok: src.validate(dir), path: dir, deviceId: src.getDeviceId(dir) };
   });
 
+  // 豆包监听状态（总览页选中豆包时，用两张"监听状态卡"替换缓存命中率卡）
+  // 纯本地：读 .sessions 目录 + Preferences 模型信号 + 已入库汇总，零网络零凭据
+  ipcMain.handle("doubao_watch_status", () => {
+    try {
+      const src = adapter.byId("doubao");
+      if (!src) return { installed: false, reason: "adapter-missing" };
+      const cfg = config.loadConfig();
+      const sourceCfg = (cfg.sources || []).find((item) => item.source === "doubao");
+      const dir = (sourceCfg && sourceCfg.dataDir) || src.detect();
+      if (!dir) return { installed: false, reason: "not-installed", watchEnabled: !!(cfg.doubao && cfg.doubao.watchEnabled) };
+      // 扫会话文件算活跃度（不读正文）
+      let sessionCount = 0, lastActivityMs = 0;
+      try {
+        for (const { tf } of src.listTrajectories(dir)) {
+          sessionCount++;
+          try { const mt = fs.statSync(tf).mtimeMs; if (mt > lastActivityMs) lastActivityMs = mt; } catch { /* 单文件读不到跳过 */ }
+        }
+      } catch { /* 目录读失败按 0 处理 */ }
+      const now = Date.now();
+      // 已入库聚合
+      let summary = null;
+      try { summary = db.getSummary("all", null, "doubao"); } catch { summary = null; }
+      let lastModel = null;
+      try { const raw = db.getMeta("doubao_sessions_index"); if (raw) lastModel = (JSON.parse(raw) || {}).lastModel || null; } catch { /* 无索引 */ }
+      const modelNow = (() => { try { const k = src.readCurrentModelKey(dir); return k === "auto" || !k ? { key: "", auto: true } : { key: k, auto: false }; } catch { return { key: "", auto: false }; } })();
+      return {
+        installed: true,
+        hasSessions: sessionCount > 0,
+        sessionCount,
+        lastActivityMs,
+        activeNow: lastActivityMs > 0 && now - lastActivityMs < 90000,
+        modelKey: modelNow.key,
+        modelAuto: modelNow.auto,
+        lastModel: lastModel && lastModel.modelId ? lastModel : null,
+        recordCount: summary ? summary.recordCount : 0,
+        totalTokens: summary ? summary.totalTokens : 0,
+        todayTokens: summary ? summary.todayTokens : 0,
+        watchEnabled: !!(cfg.doubao && cfg.doubao.watchEnabled !== false),
+      };
+    } catch (e) {
+      return { installed: false, reason: "error", message: String((e && e.message) || e).slice(0, 160) };
+    }
+  });
+
   ipcMain.handle("health_source", () => {
     const cfg = config.loadConfig();
     const localId = db.getLocalDeviceId();

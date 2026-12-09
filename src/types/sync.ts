@@ -240,6 +240,35 @@ export interface SyncConfig {
   schedule: ScheduleConfig;
   totalMode: TotalMode; // 总量口径
   billing: BillingConfig; // 计费设置
+  /** 豆包工作渠道（纯本地监听）可调项，缺失时用后端默认 */
+  doubao?: DoubaoConfig;
+}
+
+/** 豆包工作渠道配置：纯本地监听，零账号依赖 */
+export interface DoubaoConfig {
+  /** 每轮固定开销估算基线（仅口径说明用，当前不入库） */
+  base: number;
+  /** 是否启用常驻轮询实时监听（关=仅同步时增量） */
+  watchEnabled: boolean;
+  /** 监听轮询间隔秒 */
+  watchIntervalSec: number;
+}
+
+/** 豆包监听状态（后端 doubao_watch_status 下发，总览页选中豆包时渲染监听卡） */
+export interface DoubaoWatch {
+  installed: boolean;
+  reason?: string;
+  hasSessions?: boolean;
+  sessionCount?: number;
+  lastActivityMs?: number;
+  activeNow?: boolean;
+  modelKey?: string;
+  modelAuto?: boolean;
+  lastModel?: { modelId: string; at: number } | null;
+  recordCount?: number;
+  totalTokens?: number;
+  todayTokens?: number;
+  watchEnabled?: boolean;
 }
 
 /** 计费设置 */

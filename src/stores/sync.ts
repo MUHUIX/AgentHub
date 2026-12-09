@@ -53,14 +53,17 @@ const defaultConfig: SyncConfig = {
     { source: "grok", enabled: false, dataDir: null },
     { source: "autoclaw", enabled: true, dataDir: null },
     { source: "loomy", enabled: true, dataDir: null },
+    { source: "minimax", enabled: true, dataDir: null },
+    { source: "doubao", enabled: true, dataDir: null },
   ],
   sourceVisibility: {
-    order: ["zcode", "codex", "dsh", "workbuddy", "workbuddy-ai", "reasonix", "codebuddy", "qoder", "qoder-cn", "antigravity", "antigravity-ide", "antigravity-legacy", "trae", "trae-cn", "trae-solo", "trae-solo-cn", "opensquilla", "grok", "autoclaw", "loomy"],
+    order: ["zcode", "codex", "dsh", "workbuddy", "workbuddy-ai", "reasonix", "codebuddy", "qoder", "qoder-cn", "antigravity", "antigravity-ide", "antigravity-legacy", "trae", "trae-cn", "trae-solo", "trae-solo-cn", "opensquilla", "grok", "autoclaw", "loomy", "minimax", "doubao"],
     hidden: [],
     initialized: false,
   },
   schedule: { hourly: false, hourlyInterval: 1, daily: false, dailyTime: "23:30", autoStart: false, minimizeToTray: true, notifyOnSuccess: false },
   totalMode: "full",
+  doubao: { base: 34000, watchEnabled: true, watchIntervalSec: 30 },
   billing: {
     enabled: false,
     displayCurrency: "CNY" as const,
@@ -89,6 +92,9 @@ export const useSyncStore = defineStore("sync", {
     syncDialogOpen: false,
     syncStartError: "",
     dataDir: "",
+    /** 豆包监听状态（仅选中豆包源时拉取；null=未加载/非豆包源） */
+    doubaoWatch: null as import("../types/sync").DoubaoWatch | null,
+    doubaoWatchAt: 0,
   }),
   getters: {
     // 主题归框架统一管理；图表等组件仍读这里，委托框架 store（浅色返回 false）
@@ -239,6 +245,17 @@ export const useSyncStore = defineStore("sync", {
     },
     setActiveSource(source: string) {
       this.activeSource = source;
+      if (source === "doubao") this.refreshDoubaoWatch();
+    },
+    /** 拉取豆包监听状态（总览页选中豆包时调用；带 5 秒节流缓存） */
+    async refreshDoubaoWatch(force = false) {
+      if (!force && Date.now() - this.doubaoWatchAt < 5000) return;
+      try {
+        this.doubaoWatch = await api.doubaoWatchStatus();
+        this.doubaoWatchAt = Date.now();
+      } catch {
+        this.doubaoWatch = { installed: false, reason: "unreachable" };
+      }
     },
     /** 切换顶栏项的显示/隐藏（隐藏 ≠ 停用同步） */
     async setSourceVisible(source: string, visible: boolean) {

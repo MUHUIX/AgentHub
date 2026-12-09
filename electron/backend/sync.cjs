@@ -320,6 +320,7 @@ async function startRestore(zipPath) {
 
 const CODEX_ARCHIVE_INDEX_KEY = "codex_archived_index";
 const DSH_SESSIONS_INDEX_KEY = "dsh_sessions_index";
+const DOUBAO_SESSIONS_INDEX_KEY = "doubao_sessions_index";
 
 async function collectLocal(cfg, opts = {}) {
   const quiet = !!opts.quiet;
@@ -384,6 +385,12 @@ async function collectLocal(cfg, opts = {}) {
     await collectDshSessions(cfg, deviceId, deviceName);
   }
 
+  // 豆包工作会话流水：纯本地监听 trajectory.jsonl 估算 token/调用数 + 推断模型（完全不依赖账号）。
+  // 与 dsh 同款「字节偏移增量 + 幂等 id」，独立于通用锚点循环（doubao.extract 返回空，不重复计数）。
+  if (activeSources.includes("doubao")) {
+    await collectDoubaoSessions(cfg, deviceId, deviceName);
+  }
+
   return { deviceId, deviceName, deviceSources };
 }
 
@@ -444,6 +451,38 @@ async function collectDshSessions(cfg, deviceId, deviceName) {
     db.setMeta(DSH_SESSIONS_INDEX_KEY, JSON.stringify({ v: 1, files }));
   } catch (e) {
     log("extract", "error", "DeepSeek Harness 会话流水扫描失败，已跳过", e.message);
+  }
+}
+
+/** 豆包会话流水增量入库：纯本地读 trajectory.jsonl（零账号），按字节偏移增量、幂等 id 去重。失败仅记日志不阻断本轮。 */
+async function collectDoubaoSessions(cfg, deviceId, deviceName) {
+  const src = adapter.byId("doubao");
+  if (!src || !src.extractSessions) return;
+  const sourceCfg = (cfg.sources || []).find((item) => item.source === "doubao");
+  const dir = sourceCfg?.dataDir || src.detect();
+  if (!dir || !src.validate(dir)) return;
+  try {
+    let index = null;
+    try {
+      const raw = db.getMeta(DOUBAO_SESSIONS_INDEX_KEY);
+      if (raw) index = JSON.parse(raw);
+    } catch {
+      index = null; // 清单损坏按未处理对待，重扫全量（幂等无害）
+    }
+    const doubaoCfg = (cfg && cfg.doubao) || {};
+    const { records, settledFiles, index: newIdx } = await src.extractSessions(dir, deviceId, deviceName, index, { base: doubaoCfg.base });
+    if (records.length) {
+      db.insertRecords(records);
+      log("extract", "info", `豆包会话流水入库：${records.length} 条记录（估算）`);
+    }
+    // 清单：settledFiles 覆盖本轮成功文件；未列出的（消失/未消费）自然移除；lastModel 记忆持久化
+    db.setMeta(DOUBAO_SESSIONS_INDEX_KEY, JSON.stringify({
+      v: 1,
+      files: Object.fromEntries(settledFiles.entries()),
+      lastModel: newIdx && newIdx.lastModel ? newIdx.lastModel : null,
+    }));
+  } catch (e) {
+    log("extract", "error", "豆包会话流水扫描失败，已跳过", e.message);
   }
 }
 
@@ -881,6 +920,47 @@ async function runLocal(cfg) {
   }
 }
 
+/**
+ * 豆包实时监听增量（路径A）：只跑豆包，不打包、不上传、不碰其它源。
+ * 由 usage-scheduler 的豆包轮询器在检测到会话文件增长时调用；无新内容则静默返回。
+ * 返回 { ok, changed, records }；changed=是否新增入库（决定是否广播刷新）。
+ */
+async function ingestDoubao() {
+  // 与完整同步/本地统计/恢复互斥：任一进行中就让位（下一拍轮询再试），避免并发写库
+  if (state.running || state.restoring || localBusy) return { ok: false, changed: false, records: 0, busy: true };
+  try {
+    const config = require("./sync-config.cjs");
+    const cfg = config.loadConfig();
+    if (!enabledSourceIds(cfg).includes("doubao")) return { ok: true, changed: false, records: 0, disabled: true };
+    const src = adapter.byId("doubao");
+    const sourceCfg = (cfg.sources || []).find((item) => item.source === "doubao");
+    const dir = (sourceCfg && sourceCfg.dataDir) || src.detect();
+    if (!dir || !src.validate(dir)) return { ok: true, changed: false, records: 0 };
+    const deviceId = ensureLocalDeviceId(cfg);
+    const deviceName = cfg.deviceName || "这台电脑";
+    let index = null;
+    try { const raw = db.getMeta(DOUBAO_SESSIONS_INDEX_KEY); if (raw) index = JSON.parse(raw); } catch { index = null; }
+    const doubaoCfg = (cfg.doubao) || {};
+    const { records, settledFiles, index: newIdx } = await src.extractSessions(dir, deviceId, deviceName, index, { base: doubaoCfg.base });
+    let changed = false;
+    if (records.length) {
+      db.insertRecords(records);
+      changed = true;
+      log("extract", "info", `豆包实时监听入库：${records.length} 条记录（估算）`);
+    }
+    db.setMeta(DOUBAO_SESSIONS_INDEX_KEY, JSON.stringify({
+      v: 1,
+      files: Object.fromEntries(settledFiles.entries()),
+      lastModel: newIdx && newIdx.lastModel ? newIdx.lastModel : null,
+    }));
+    if (changed) broadcastUsageSynced("usage-local-synced");
+    return { ok: true, changed, records: records.length };
+  } catch (e) {
+    log("extract", "error", "豆包实时监听失败，已跳过本轮", e.message);
+    return { ok: false, changed: false, records: 0, error: e.message };
+  }
+}
+
 /** 远程同步（每小时节奏）：仅上传 + 拉取合并（含价格表/设备元数据），走进度状态机与完成通知 */
 async function runRemote(cfg) {
   if (state.restoring) throw new Error("正在恢复备份，请稍后再同步");
@@ -965,4 +1045,4 @@ function progress() {
   };
 }
 
-module.exports = { run, runLocal, runRemote, isBusy, cancel, progress, startRestore, setOnFinish, ensureLocalDeviceId, enabledSourceIds, RESCAN_WINDOW_MS, DEVICES_DIR, DATA_DIR };
+module.exports = { run, runLocal, runRemote, isBusy, cancel, progress, startRestore, setOnFinish, ensureLocalDeviceId, enabledSourceIds, ingestDoubao, RESCAN_WINDOW_MS, DEVICES_DIR, DATA_DIR };

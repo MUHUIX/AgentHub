@@ -274,11 +274,14 @@ function defaultConfig() {
       // MiniMax Code：运行时库 ~/.minimax/v2/sqlite/runtime-state.sqlite 的逐次 token 账本。
       // 默认启用——装了就采，没装则 detect() 返回 null、同步自动跳过（与 loomy 同款判定）。
       { source: "minimax", enabled: true, dataDir: null },
+      // 豆包工作：纯本地监听 .sessions 会话轨迹估算 token/调用数、推断模型，完全不依赖账号。
+      // 默认启用——装了就记，没装 detect 返回 null 自动跳过。真实点数/官方 token 本地不可得。
+      { source: "doubao", enabled: true, dataDir: null },
     ],
     // 工具栏切换项显隐与排序：默认全部显示，顺序即下方 order。
     // initialized=false 表示首次启动尚未自动探测，loadConfig 会据本机数据源自动开启。
     sourceVisibility: {
-      order: ["zcode", "raccoon", "mimo", "codex", "dsh", "workbuddy", "workbuddy-ai", "reasonix", "codebuddy", "qoder", "qoder-cn", "antigravity", "antigravity-ide", "antigravity-legacy", "trae", "trae-cn", "trae-solo", "trae-solo-cn", "opensquilla", "grok", "autoclaw", "loomy", "minimax"],
+      order: ["zcode", "raccoon", "mimo", "codex", "dsh", "workbuddy", "workbuddy-ai", "reasonix", "codebuddy", "qoder", "qoder-cn", "antigravity", "antigravity-ide", "antigravity-legacy", "trae", "trae-cn", "trae-solo", "trae-solo-cn", "opensquilla", "grok", "autoclaw", "loomy", "minimax", "doubao"],
       hidden: [],
       initialized: false,
     },
@@ -293,6 +296,15 @@ function defaultConfig() {
     },
     totalMode: "full",
     theme: "light",
+    // 豆包工作渠道（纯本地监听）可调项：
+    //   base            每轮固定开销估算基线（system+tools+skills 重发，本地拿不到全文，仅用于口径说明，当前不入库以防爆量）
+    //   watchEnabled    是否启用常驻轮询实时监听（关=仅同步时增量，更省资源）
+    //   watchIntervalSec 监听轮询间隔秒（豆包运行期建议 ≥30s，避免高频 IO）
+    doubao: {
+      base: 34000,
+      watchEnabled: true,
+      watchIntervalSec: 30,
+    },
     // 软件更新：仅「自动检测新版本」开关（默认开）；检测频率为代码内常量（启动后 60 秒 + 每小时）
     update: {
       autoCheck: true,

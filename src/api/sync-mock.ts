@@ -174,7 +174,9 @@ const mock = {
             { id: "qoder-cn", name: "Qoder CN", enabled: false, visible: true },
             { id: "antigravity", name: "Antigravity", enabled: false, visible: true },
             { id: "antigravity-ide", name: "Antigravity IDE", enabled: false, visible: true },
+            { id: "doubao", name: "豆包工作", enabled: true, visible: true },
           ]); break;
+          case "doubao_watch_status": resolve({ installed: false, reason: "mock" }); break;
           case "detect_source": {
             const mockDirs: Record<string, string> = {
               antigravity: "C:\\Users\\YOUR_NAME\\.gemini\\antigravity",

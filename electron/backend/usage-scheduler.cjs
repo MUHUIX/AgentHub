@@ -12,6 +12,7 @@
 // 节奏设计：本地统计缓存每 30min 入库（含 Codex 归档会话补充），WebDAV 上传拉取每 hourlyInterval 小时一次
 // （上传携带本机数据库全量状态，天然包含两次半小时统计的结果，无需专门的「增量合并传输」机制）
 "use strict";
+const fs = require("node:fs");
 const sync = require("./sync.cjs");
 const db = require("./db.cjs");
 
@@ -25,6 +26,45 @@ let lastLocalAt = 0;
 let lastRemoteAt = 0;
 let lastDailyAt = ""; // "YYYY-MM-DD"
 let paused = false;
+
+// ===== 豆包实时监听轮询器（独立于 hourly/daily 调度，只要豆包启用+监听开就跑）=====
+let doubaoTimer = null;
+let doubaoLastCheck = 0;
+let doubaoFingerprint = "";       // 会话文件「总量+最新mtime」指纹，未变则不触发入库
+/** 廉价指纹：只 stat 豆包会话文件求 size 和 + 最大 mtime，不读正文 */
+function computeDoubaoFingerprint() {
+  try {
+    const adapter = require("./sync-adapter.cjs");
+    const src = adapter.byId("doubao");
+    if (!src || !src.detect || !src.listTrajectories) return "";
+    const dir = src.detect();
+    if (!dir) return "";
+    let sum = 0, maxM = 0, n = 0;
+    for (const { tf } of src.listTrajectories(dir)) {
+      try { const st = fs.statSync(tf); sum += st.size; if (st.mtimeMs > maxM) maxM = st.mtimeMs; n++; } catch { /* 单文件读不到跳过 */ }
+    }
+    return `${n}:${sum}:${maxM}`;
+  } catch { return ""; }
+}
+function doubaoTick() {
+  try {
+    if (paused) return;
+    if (sync.isBusy()) return; // 完整同步/本地统计/恢复中先让位
+    const cfg = getConfig();
+    const enabled = sync.enabledSourceIds(cfg).includes("doubao");
+    const dc = (cfg.doubao) || {};
+    if (!enabled || dc.watchEnabled === false) return;
+    const throttle = Math.max(15, Math.min(600, Number(dc.watchIntervalSec) || 30)) * 1000;
+    const now = Date.now();
+    if (now - doubaoLastCheck < throttle) return;
+    doubaoLastCheck = now;
+    const fp = computeDoubaoFingerprint();
+    if (!fp) return;
+    if (fp === doubaoFingerprint) return; // 无增长，静默
+    doubaoFingerprint = fp;
+    sync.ingestDoubao().catch(() => { /* ingestDoubao 内部已兜底记日志 */ });
+  } catch { /* 轮询异常静默，下拍重试 */ }
+}
 
 /** 触发时间持久化到 meta 表：重启后不重置，避免启动即同步/当天 daily 重复补跑 */
 function rememberLast(kind, value) {
@@ -158,7 +198,6 @@ function tick() {
 
 function start() {
   if (timer) return;
-  // 恢复上次触发时间：重启后接着原节奏调度，而不是立刻补跑
   try {
     const l = Number(db.getMeta("sched_last_local"));
     if (Number.isFinite(l) && l > 0) lastLocalAt = l;
@@ -170,12 +209,18 @@ function start() {
     /* 读取失败按默认值（首次启动视为从未触发） */
   }
   timer = setInterval(tick, 60 * 1000);
+  // 豆包实时监听：15s 基础轮询（实际入库节流由 doubaoTick 内 watchIntervalSec 控制）
+  if (!doubaoTimer) doubaoTimer = setInterval(doubaoTick, 15 * 1000);
 }
 
 function stop() {
   if (timer) {
     clearInterval(timer);
     timer = null;
+  }
+  if (doubaoTimer) {
+    clearInterval(doubaoTimer);
+    doubaoTimer = null;
   }
 }
 
