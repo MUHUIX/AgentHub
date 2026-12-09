@@ -20,5 +20,6 @@ module.exports = makeDoubaoAdapter({
   dotDir: ".doubao",                 // 工作区前缀
   appFolders: ["Doubao"],            // %LOCALAPPDATA%\Doubao\User Data\Default
   envDir: "DOUBAO_DATA_DIR",
+  procName: "Doubao.exe",
   defaultModel: "doubao/auto",
 });

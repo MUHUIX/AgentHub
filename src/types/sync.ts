@@ -264,6 +264,7 @@ export interface DoubaoWatch {
   sessionCount?: number;
   lastActivityMs?: number;
   activeNow?: boolean;
+  procRunning?: boolean;
   modelKey?: string;
   modelAuto?: boolean;
   lastModel?: { modelId: string; at: number } | null;

@@ -128,6 +128,17 @@ function registerSync(ctx) {
   // 豆包家族监听状态（总览页选中豆包/豆包工作时，用两张"监听状态卡"替换缓存命中率卡）
   // 纯本地：读各自 .sessions 目录 + Preferences 模型信号 + 已入库汇总，零网络零凭据
   // args.source = "doubao" | "doubao-work"
+  // 进程探测缓存（tasklist 约 150ms，6 秒缓存一次，避免每次 5s 轮询卡主进程）
+  let _procCache = { at: 0, text: "" };
+  function procRunning(procName) {
+    if (!procName) return false;
+    const now = Date.now();
+    if (now - _procCache.at > 6000) {
+      try { _procCache.text = require("node:child_process").execSync("tasklist /NH /FO CSV", { encoding: "utf8", windowsHide: true, maxBuffer: 4e6 }); } catch { _procCache.text = ""; }
+      _procCache.at = now;
+    }
+    return _procCache.text.toLowerCase().includes(String(procName).toLowerCase());
+  }
   ipcMain.handle("doubao_watch_status", (_e, args) => {
     const sourceId = (args && args.source) || "doubao";
     try {
@@ -136,6 +147,7 @@ function registerSync(ctx) {
       const cfg = config.loadConfig();
       const sourceCfg = (cfg.sources || []).find((item) => item.source === sourceId);
       const dir = (sourceCfg && sourceCfg.dataDir) || src.detect();
+      const procOn = procRunning(src.procName);
       if (!dir) return { installed: false, reason: "not-installed", watchEnabled: !!(cfg.doubao && cfg.doubao.watchEnabled) };
       // 扫会话文件算活跃度（不读正文）
       let sessionCount = 0, lastActivityMs = 0;
@@ -158,6 +170,7 @@ function registerSync(ctx) {
         sessionCount,
         lastActivityMs,
         activeNow: lastActivityMs > 0 && now - lastActivityMs < 90000,
+        procRunning: procOn,
         modelKey: modelNow.key,
         modelAuto: modelNow.auto,
         lastModel: lastModel && lastModel.modelId ? lastModel : null,

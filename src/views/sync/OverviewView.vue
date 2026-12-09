@@ -112,21 +112,22 @@ function relTime(ms: number | undefined): string {
   if (s < 86400) return `${Math.round(s / 3600)} 小时前`;
   return `${Math.round(s / 86400)} 天前`;
 }
-// 监听状态字：🟢活跃 / 🟢空闲 / 🟡未活动 / ⚪未安装 / 🔴异常
+// 监听状态字：🟢活跃 / 🟢空闲(运行中) / 🟡未运行 / ⚪未安装 / 🔴异常
 const doubaoStateWord = computed(() => {
   const w = dw.value;
   if (!w) return "检测中…";
   if (!w.installed) return w.reason === "error" ? "监听异常" : "未检测到";
   if (w.activeNow) return "监听中·活跃";
-  if (w.hasSessions) return "监听中·空闲";
+  if (w.procRunning) return "监听中·空闲";   // 豆包进程在跑，只是这一会儿没写新行
+  if (w.hasSessions) return "已就绪·豆包未运行"; // 装过、有历史，但当前进程没开
   return "就绪·待会话";
 });
 const doubaoStateColor = computed(() => {
   const w = dw.value;
   if (!w) return "muted";
   if (!w.installed) return w.reason === "error" ? "bad" : "muted";
-  if (w.activeNow) return "good";
-  if (w.hasSessions) return "good";
+  if (w.activeNow || w.procRunning) return "good";
+  if (w.hasSessions) return "warn";
   return "warn";
 });
 // 卡1（原总计缓存命中率位）：监听状态 + 会话/记录/活跃

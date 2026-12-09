@@ -30,6 +30,7 @@ function makeDoubaoAdapter(spec) {
   const appFolders = spec.appFolders;               // ["Doubao"] / ["DoubaoWork"]
   const envDir = spec.envDir;                       // "DOUBAO_DATA_DIR" / "DOUBAOWORK_DATA_DIR"
   const defaultModel = spec.defaultModel;           // "doubao/auto" / "doubao-work/auto"
+  const procName = spec.procName;                   // "Doubao.exe" / "DoubaoWork.exe"（供 watch_status 判进程是否在跑）
 
   function dataDirCandidates() {
     const arr = [];
@@ -173,7 +174,7 @@ function makeDoubaoAdapter(spec) {
   function relHash(rel) { try { return crypto.createHash("sha1").update(rel).digest("hex").slice(0, 10); } catch { return "h"; } }
 
   async function extractSessions(dir, deviceId, deviceName, index, opts) {
-    void opts;
+    const base = Math.max(0, Number(opts && opts.base) || DEFAULT_BASE);
     const prev = (index && index.files) || {};
     const workIdx = { files: Object.assign({}, prev), lastModel: (index && index.lastModel) || null };
     const out = [];
@@ -181,13 +182,15 @@ function makeDoubaoAdapter(spec) {
     for (const { conv, agent, tf, af } of listTrajectories(dir)) {
       let st; try { st = fs.statSync(tf); } catch { continue; }
       const rel = path.relative(sessionsRoot(dir), tf).replace(/\\/g, "/");
-      const cur = workIdx.files[rel] || [0, 0, 0, 0, 0];   // [bytes, offset, linesSeen, turnCursor, pendingInput]
+      // 索引项 [bytes, offset, linesSeen, turnCursor, runCum]
+      //   runCum = 截至上次消费、该会话累计的上下文 token（用于跨批续算"每轮全量输入"）
+      const cur = workIdx.files[rel] || [0, 0, 0, 0, 0];
       const rotated = st.size < cur[0];
       const startOffset = rotated ? 0 : cur[1];
       const { objs, newOffset } = tailLines(tf, startOffset);
       const turns = parseTurns(af);
       const model = inferModel(dir, workIdx, st.mtimeMs);
-      let pendingInput = rotated ? 0 : (cur[4] || 0);   // 跨批续接：上一批末尾未消费的 tool/user 上下文
+      let run = rotated ? 0 : (cur[4] || 0);           // 累计上下文（含历史重发），跨批续接
       let turnCursor = rotated ? 0 : (cur[3] || 0);
       for (const o of objs) {
         const role = o && o.role;
@@ -196,22 +199,23 @@ function makeDoubaoAdapter(spec) {
           turnCursor++;
           const ts = turns.length ? turns[Math.min(turnCursor - 1, turns.length - 1)] : Math.round(st.mtimeMs);
           const startedAt = Number.isFinite(ts) && ts > 0 ? Math.round(ts) : Math.round(st.mtimeMs);
-          const argTok = estTokens(Array.isArray(o.tool_calls) ? o.tool_calls.map((x) => { try { return JSON.stringify((x && x.function && x.function.arguments) || (x && x.arguments) || ""); } catch { return ""; } }).join("") : "");
+          // 本轮发给模型的输入 = 固定开销 + 截至本轮的全部上下文（与 qoder/dsh/minimax 的"每轮全量输入"口径一致）
+          const inputTok = Math.max(0, Math.round(base + run));
           out.push({
             id: `${deviceId}:${ID}:${conv}:${agent}:${relHash(rel)}:${turnCursor}`,
             deviceId, deviceName, source: ID, providerId: PROVIDER,
             modelId: model.modelId, taskType: "agent", sessionId: conv, agent,
             mode: "local-estimate",
-            inputTokens: pendingInput + argTok, outputTokens: t,
+            inputTokens: inputTok, outputTokens: t,
             reasoningTokens: 0, cacheCreationTokens: 0, cacheReadTokens: 0,
             credits: null, startedAt, status: "success",
           });
-          pendingInput = 0;
+          run += t;                                     // 助手产出并入后续轮的上下文
         } else {
-          pendingInput += t;
+          run += t;                                     // user 提问 / tool 返回都累加进上下文
         }
       }
-      workIdx.files[rel] = [st.size, newOffset, (cur[2] || 0) + objs.length, turnCursor, pendingInput];
+      workIdx.files[rel] = [st.size, newOffset, (cur[2] || 0) + objs.length, turnCursor, run];
       settledFiles.set(rel, workIdx.files[rel]);
       // 逐文件让出 event loop：首扫全量（可能十几 MB / 数千行）不长时间冻结 Electron 主进程，
       // 每段只同步解析一个会话文件（数十 ms）后即让位给窗口/IPC。
@@ -223,7 +227,7 @@ function makeDoubaoAdapter(spec) {
   function extract() { return []; }
 
   return {
-    id: ID, name: NAME, providerId: PROVIDER, dotDir, appFolders, defaultModel,
+    id: ID, name: NAME, providerId: PROVIDER, dotDir, appFolders, procName, defaultModel,
     detect, validate, getDeviceId, extract, extractSessions, buildSessionsIndex,
     sessionsRoot, listTrajectories, readModelDir, readCurrentModelKey, inferModel,
     DEFAULT_BASE,

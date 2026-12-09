@@ -322,6 +322,12 @@ const CODEX_ARCHIVE_INDEX_KEY = "codex_archived_index";
 const DSH_SESSIONS_INDEX_KEY = "dsh_sessions_index";
 // 豆包家族按源分索引键（doubao / doubao-work 各一份增量清单）
 const doubaoIndexKey = (sourceId) => `${sourceId}_sessions_index`;
+// 索引版本：v1=净内容口径(旧)，v2=每轮全量输入口径(与 qoder/dsh/minimax 对齐)。
+// 版本不符时按空清单处理 → 全量重扫，靠幂等 id（INSERT OR REPLACE）把历史旧值改写成新口径。
+const DOUBAO_INDEX_V = 2;
+function loadDoubaoIndex(indexKey) {
+  try { const raw = db.getMeta(indexKey); if (!raw) return null; const j = JSON.parse(raw); return (j && j.v === DOUBAO_INDEX_V) ? j : null; } catch { return null; }
+}
 // in-flight 标志：逐文件让出后一轮 ingest 可持续数百 ms，挡住同源并发 ingest（幂等之外的双保险）
 const doubaoInflight = new Set();
 
@@ -467,22 +473,16 @@ async function collectDoubaoSessions(cfg, deviceId, deviceName, sourceId) {
   const dir = sourceCfg?.dataDir || src.detect();
   if (!dir || !src.validate(dir)) return;
   try {
-    let index = null;
-    try {
-      const raw = db.getMeta(indexKey);
-      if (raw) index = JSON.parse(raw);
-    } catch {
-      index = null; // 清单损坏按未处理对待，重扫全量（幂等无害）
-    }
+    const index = loadDoubaoIndex(indexKey); // 版本不符 → null → 全量重扫
     const doubaoCfg = (cfg && cfg.doubao) || {};
     const { records, settledFiles, index: newIdx } = await src.extractSessions(dir, deviceId, deviceName, index, { base: doubaoCfg.base });
     if (records.length) {
       db.insertRecords(records);
-      log("extract", "info", `${src.name} 会话流水入库：${records.length} 条记录（估算）`);
+      log("extract", "info", `${src.name} 会话流水入库：${records.length} 条记录（估算·每轮全量口径）`);
     }
     // 清单：settledFiles 覆盖本轮成功文件；未列出的（消失/未消费）自然移除；lastModel 记忆持久化
     db.setMeta(indexKey, JSON.stringify({
-      v: 1,
+      v: DOUBAO_INDEX_V,
       files: Object.fromEntries(settledFiles.entries()),
       lastModel: newIdx && newIdx.lastModel ? newIdx.lastModel : null,
     }));
@@ -949,18 +949,17 @@ async function ingestDoubao(sourceId) {
     const deviceId = ensureLocalDeviceId(cfg);
     const deviceName = cfg.deviceName || "这台电脑";
     const indexKey = doubaoIndexKey(sourceId);
-    let index = null;
-    try { const raw = db.getMeta(indexKey); if (raw) index = JSON.parse(raw); } catch { index = null; }
+    const index = loadDoubaoIndex(indexKey); // 版本不符 → null → 全量重扫（把旧净口径记录改写成全量口径）
     const doubaoCfg = (cfg.doubao) || {};
     const { records, settledFiles, index: newIdx } = await src.extractSessions(dir, deviceId, deviceName, index, { base: doubaoCfg.base });
     let changed = false;
     if (records.length) {
       db.insertRecords(records);
       changed = true;
-      log("extract", "info", `${src.name} 实时监听入库：${records.length} 条记录（估算）`);
+      log("extract", "info", `${src.name} 实时监听入库：${records.length} 条记录（估算·每轮全量口径）`);
     }
     db.setMeta(indexKey, JSON.stringify({
-      v: 1,
+      v: DOUBAO_INDEX_V,
       files: Object.fromEntries(settledFiles.entries()),
       lastModel: newIdx && newIdx.lastModel ? newIdx.lastModel : null,
     }));
