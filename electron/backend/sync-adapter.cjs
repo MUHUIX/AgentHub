@@ -35,8 +35,9 @@ const autoclaw = require("./adapter-autoclaw.cjs");
 const loomy = require("./adapter-loomy.cjs");
 const minimax = require("./adapter-minimax.cjs");
 const doubao = require("./adapter-doubao.cjs");
+const doubaoWork = require("./adapter-doubao-work.cjs");
 
-const sources = [zcode, raccoon, mimo, codex, dsh, workbuddy, workbuddyAi, reasonix, codebuddy, qoder, qoderCn, antigravity, antigravityIde, antigravityLegacy, trae, traeCn, traeSolo, traeSoloCn, opensquilla, grok, autoclaw, loomy, minimax, doubao];
+const sources = [zcode, raccoon, mimo, codex, dsh, workbuddy, workbuddyAi, reasonix, codebuddy, qoder, qoderCn, antigravity, antigravityIde, antigravityLegacy, trae, traeCn, traeSolo, traeSoloCn, opensquilla, grok, autoclaw, loomy, minimax, doubao, doubaoWork];
 
 function byId(id) {
   return sources.find((s) => s.id === id);

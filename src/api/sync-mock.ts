@@ -174,7 +174,8 @@ const mock = {
             { id: "qoder-cn", name: "Qoder CN", enabled: false, visible: true },
             { id: "antigravity", name: "Antigravity", enabled: false, visible: true },
             { id: "antigravity-ide", name: "Antigravity IDE", enabled: false, visible: true },
-            { id: "doubao", name: "豆包工作", enabled: true, visible: true },
+            { id: "doubao", name: "豆包", enabled: true, visible: true },
+            { id: "doubao-work", name: "豆包工作", enabled: true, visible: true },
           ]); break;
           case "doubao_watch_status": resolve({ installed: false, reason: "mock" }); break;
           case "detect_source": {

@@ -274,14 +274,16 @@ function defaultConfig() {
       // MiniMax Code：运行时库 ~/.minimax/v2/sqlite/runtime-state.sqlite 的逐次 token 账本。
       // 默认启用——装了就采，没装则 detect() 返回 null、同步自动跳过（与 loomy 同款判定）。
       { source: "minimax", enabled: true, dataDir: null },
-      // 豆包工作：纯本地监听 .sessions 会话轨迹估算 token/调用数、推断模型，完全不依赖账号。
+      // 豆包（Doubao，C 端助手）：纯本地监听 .sessions 会话轨迹估算 token/调用数、推断模型，完全不依赖账号。
       // 默认启用——装了就记，没装 detect 返回 null 自动跳过。真实点数/官方 token 本地不可得。
       { source: "doubao", enabled: true, dataDir: null },
+      // 豆包工作（DoubaoWork 办公版，与「豆包」是两个独立软件、各自渠道）：同为纯本地监听。
+      { source: "doubao-work", enabled: true, dataDir: null },
     ],
     // 工具栏切换项显隐与排序：默认全部显示，顺序即下方 order。
     // initialized=false 表示首次启动尚未自动探测，loadConfig 会据本机数据源自动开启。
     sourceVisibility: {
-      order: ["zcode", "raccoon", "mimo", "codex", "dsh", "workbuddy", "workbuddy-ai", "reasonix", "codebuddy", "qoder", "qoder-cn", "antigravity", "antigravity-ide", "antigravity-legacy", "trae", "trae-cn", "trae-solo", "trae-solo-cn", "opensquilla", "grok", "autoclaw", "loomy", "minimax", "doubao"],
+      order: ["zcode", "raccoon", "mimo", "codex", "dsh", "workbuddy", "workbuddy-ai", "reasonix", "codebuddy", "qoder", "qoder-cn", "antigravity", "antigravity-ide", "antigravity-legacy", "trae", "trae-cn", "trae-solo", "trae-solo-cn", "opensquilla", "grok", "autoclaw", "loomy", "minimax", "doubao", "doubao-work"],
       hidden: [],
       initialized: false,
     },

@@ -27,18 +27,16 @@ let lastRemoteAt = 0;
 let lastDailyAt = ""; // "YYYY-MM-DD"
 let paused = false;
 
-// ===== 豆包实时监听轮询器（独立于 hourly/daily 调度，只要豆包启用+监听开就跑）=====
+// ===== 豆包家族实时监听轮询器（独立于 hourly/daily 调度，只要豆包/豆包工作启用+监听开就跑）=====
 let doubaoTimer = null;
 let doubaoLastCheck = 0;
-let doubaoFingerprint = "";       // 会话文件「总量+最新mtime」指纹，未变则不触发入库
-/** 廉价指纹：只 stat 豆包会话文件求 size 和 + 最大 mtime，不读正文 */
-function computeDoubaoFingerprint() {
+const doubaoFingerprints = {};     // sourceId → 指纹，变了才触发该源入库
+const DOUBAO_SOURCES = ["doubao", "doubao-work"];
+/** 廉价指纹：只 stat 该源会话文件求 size 和 + 最大 mtime，不读正文 */
+function computeDoubaoFingerprint(src) {
   try {
-    const adapter = require("./sync-adapter.cjs");
-    const src = adapter.byId("doubao");
-    if (!src || !src.detect || !src.listTrajectories) return "";
     const dir = src.detect();
-    if (!dir) return "";
+    if (!dir || !src.listTrajectories) return "";
     let sum = 0, maxM = 0, n = 0;
     for (const { tf } of src.listTrajectories(dir)) {
       try { const st = fs.statSync(tf); sum += st.size; if (st.mtimeMs > maxM) maxM = st.mtimeMs; n++; } catch { /* 单文件读不到跳过 */ }
@@ -51,18 +49,24 @@ function doubaoTick() {
     if (paused) return;
     if (sync.isBusy()) return; // 完整同步/本地统计/恢复中先让位
     const cfg = getConfig();
-    const enabled = sync.enabledSourceIds(cfg).includes("doubao");
     const dc = (cfg.doubao) || {};
-    if (!enabled || dc.watchEnabled === false) return;
+    if (dc.watchEnabled === false) return;
     const throttle = Math.max(15, Math.min(600, Number(dc.watchIntervalSec) || 30)) * 1000;
     const now = Date.now();
     if (now - doubaoLastCheck < throttle) return;
     doubaoLastCheck = now;
-    const fp = computeDoubaoFingerprint();
-    if (!fp) return;
-    if (fp === doubaoFingerprint) return; // 无增长，静默
-    doubaoFingerprint = fp;
-    sync.ingestDoubao().catch(() => { /* ingestDoubao 内部已兜底记日志 */ });
+    const active = sync.enabledSourceIds(cfg);
+    for (const sourceId of DOUBAO_SOURCES) {
+      if (!active.includes(sourceId)) continue;
+      const adapter = require("./sync-adapter.cjs");
+      const src = adapter.byId(sourceId);
+      if (!src) continue;
+      const fp = computeDoubaoFingerprint(src);
+      if (!fp) continue;
+      if (fp === (doubaoFingerprints[sourceId] || "")) continue; // 无增长，静默
+      doubaoFingerprints[sourceId] = fp;
+      sync.ingestDoubao(sourceId).catch(() => { /* ingestDoubao 内部已兜底记日志 */ });
+    }
   } catch { /* 轮询异常静默，下拍重试 */ }
 }
 

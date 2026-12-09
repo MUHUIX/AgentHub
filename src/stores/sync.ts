@@ -55,9 +55,10 @@ const defaultConfig: SyncConfig = {
     { source: "loomy", enabled: true, dataDir: null },
     { source: "minimax", enabled: true, dataDir: null },
     { source: "doubao", enabled: true, dataDir: null },
+    { source: "doubao-work", enabled: true, dataDir: null },
   ],
   sourceVisibility: {
-    order: ["zcode", "codex", "dsh", "workbuddy", "workbuddy-ai", "reasonix", "codebuddy", "qoder", "qoder-cn", "antigravity", "antigravity-ide", "antigravity-legacy", "trae", "trae-cn", "trae-solo", "trae-solo-cn", "opensquilla", "grok", "autoclaw", "loomy", "minimax", "doubao"],
+    order: ["zcode", "codex", "dsh", "workbuddy", "workbuddy-ai", "reasonix", "codebuddy", "qoder", "qoder-cn", "antigravity", "antigravity-ide", "antigravity-legacy", "trae", "trae-cn", "trae-solo", "trae-solo-cn", "opensquilla", "grok", "autoclaw", "loomy", "minimax", "doubao", "doubao-work"],
     hidden: [],
     initialized: false,
   },
@@ -79,6 +80,9 @@ const defaultConfig: SyncConfig = {
 
 /** 「全部」汇总视图的虚拟源 id：查询时由 querySource 归一化为 null（后端 null = 不按源过滤） */
 export const ALL_SOURCES = "all";
+
+/** 豆包家族源 id（「豆包」与「豆包工作」是两个独立软件，总览页都走监听状态卡） */
+export const DOUBAO_SOURCES = ["doubao", "doubao-work"];
 
 export const useSyncStore = defineStore("sync", {
   state: () => ({
@@ -245,13 +249,14 @@ export const useSyncStore = defineStore("sync", {
     },
     setActiveSource(source: string) {
       this.activeSource = source;
-      if (source === "doubao") this.refreshDoubaoWatch();
+      if (DOUBAO_SOURCES.includes(source)) this.refreshDoubaoWatch(true);
     },
-    /** 拉取豆包监听状态（总览页选中豆包时调用；带 5 秒节流缓存） */
+    /** 拉取豆包家族监听状态（按当前源；带 5 秒节流缓存） */
     async refreshDoubaoWatch(force = false) {
+      if (!DOUBAO_SOURCES.includes(this.activeSource)) { this.doubaoWatch = null; return; }
       if (!force && Date.now() - this.doubaoWatchAt < 5000) return;
       try {
-        this.doubaoWatch = await api.doubaoWatchStatus();
+        this.doubaoWatch = await api.doubaoWatchStatus(this.activeSource);
         this.doubaoWatchAt = Date.now();
       } catch {
         this.doubaoWatch = { installed: false, reason: "unreachable" };

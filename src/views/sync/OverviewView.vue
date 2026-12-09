@@ -11,6 +11,7 @@
 <script setup lang="ts">
 import { onMounted, onBeforeUnmount, ref, watch, computed } from "vue";
 import { useSyncStore } from "../../stores/sync";
+import { DOUBAO_SOURCES } from "../../stores/sync";
 import { useAppStore } from "../../stores/app";
 import { useUsageStore } from "../../stores/usage";
 import { formatToken, formatCredits } from "../../composables/useFormat";
@@ -97,8 +98,8 @@ const todayPoints = computed(() => usage.summary?.todayCredits ?? 0);
 const hasTotalPoints = computed(() => showPoints.value && totalPoints.value > 0);
 const hasTodayPoints = computed(() => showPoints.value && todayPoints.value > 0);
 
-// ===== 豆包工作：监听状态（选中豆包时替换两张缓存命中率卡）=====
-const isDoubao = computed(() => app.activeSource === "doubao");
+// ===== 豆包家族（豆包 / 豆包工作）：监听状态（选中时替换两张缓存命中率卡）=====
+const isDoubao = computed(() => DOUBAO_SOURCES.includes(app.activeSource));
 const dw = computed(() => app.doubaoWatch);
 // 每 5 秒心跳，让"X 秒前"活动计时走动（仅豆包页）
 const nowTick = ref(Date.now());
@@ -132,7 +133,7 @@ const doubaoStateColor = computed(() => {
 const doubaoFoot = computed(() => {
   const w = dw.value;
   if (!w) return "正在读取豆包本地数据…";
-  if (!w.installed) return w.reason === "error" ? (w.message || "数据结构变化，记录可能不全") : "未检测到豆包工作 · 装好后自动识别";
+  if (!w.installed) return w.reason === "error" ? (w.message || "数据结构变化，记录可能不全") : `未检测到${activeSourceName.value} · 装好后自动识别`;
   if (!w.hasSessions) return "已连接 · 尚无 Agent 会话，发起任务后自动记录";
   return `会话 ${w.sessionCount} 个 · 记录 ${w.recordCount} 条 · 活跃于 ${relTime(w.lastActivityMs)}`;
 });
@@ -163,6 +164,8 @@ watch(isDoubao, (on) => {
     clearInterval(doubaoTimer); doubaoTimer = null;
   }
 }, { immediate: true });
+// 两个豆包源之间切换时 isDoubao 不变，需按 activeSource 变化重拉对应源状态
+watch(() => app.activeSource, (src) => { if (DOUBAO_SOURCES.includes(src)) app.refreshDoubaoWatch(true); });
 onBeforeUnmount(() => { if (doubaoTimer) clearInterval(doubaoTimer); });
 
 
@@ -264,7 +267,7 @@ function showSettings() {
           <!-- 豆包源：缓存命中率无意义（本地恒不可得），替换为「监听状态」两张卡 -->
           <template v-if="isDoubao">
             <div class="kpi"><i class="k-line-glow"></i>
-              <div class="k-label"><span class="kdot" :class="'kdot-' + doubaoStateColor"></span>豆包监听状态</div>
+              <div class="k-label"><span class="kdot" :class="'kdot-' + doubaoStateColor"></span>{{ activeSourceName }}监听状态</div>
               <div class="k-value" :class="'kstate-' + doubaoStateColor">{{ doubaoStateWord }}</div>
               <div class="k-foot">{{ doubaoFoot }}</div>
             </div>

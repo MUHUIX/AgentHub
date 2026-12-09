@@ -125,14 +125,16 @@ function registerSync(ctx) {
     return { ok: src.validate(dir), path: dir, deviceId: src.getDeviceId(dir) };
   });
 
-  // 豆包监听状态（总览页选中豆包时，用两张"监听状态卡"替换缓存命中率卡）
-  // 纯本地：读 .sessions 目录 + Preferences 模型信号 + 已入库汇总，零网络零凭据
-  ipcMain.handle("doubao_watch_status", () => {
+  // 豆包家族监听状态（总览页选中豆包/豆包工作时，用两张"监听状态卡"替换缓存命中率卡）
+  // 纯本地：读各自 .sessions 目录 + Preferences 模型信号 + 已入库汇总，零网络零凭据
+  // args.source = "doubao" | "doubao-work"
+  ipcMain.handle("doubao_watch_status", (_e, args) => {
+    const sourceId = (args && args.source) || "doubao";
     try {
-      const src = adapter.byId("doubao");
+      const src = adapter.byId(sourceId);
       if (!src) return { installed: false, reason: "adapter-missing" };
       const cfg = config.loadConfig();
-      const sourceCfg = (cfg.sources || []).find((item) => item.source === "doubao");
+      const sourceCfg = (cfg.sources || []).find((item) => item.source === sourceId);
       const dir = (sourceCfg && sourceCfg.dataDir) || src.detect();
       if (!dir) return { installed: false, reason: "not-installed", watchEnabled: !!(cfg.doubao && cfg.doubao.watchEnabled) };
       // 扫会话文件算活跃度（不读正文）
@@ -146,9 +148,9 @@ function registerSync(ctx) {
       const now = Date.now();
       // 已入库聚合
       let summary = null;
-      try { summary = db.getSummary("all", null, "doubao"); } catch { summary = null; }
+      try { summary = db.getSummary("all", null, sourceId); } catch { summary = null; }
       let lastModel = null;
-      try { const raw = db.getMeta("doubao_sessions_index"); if (raw) lastModel = (JSON.parse(raw) || {}).lastModel || null; } catch { /* 无索引 */ }
+      try { const raw = db.getMeta(`${sourceId}_sessions_index`); if (raw) lastModel = (JSON.parse(raw) || {}).lastModel || null; } catch { /* 无索引 */ }
       const modelNow = (() => { try { const k = src.readCurrentModelKey(dir); return k === "auto" || !k ? { key: "", auto: true } : { key: k, auto: false }; } catch { return { key: "", auto: false }; } })();
       return {
         installed: true,

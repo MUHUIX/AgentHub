@@ -100,8 +100,8 @@ const usageTimingSummary = computed(() =>
   ].join(" · "),
 );
 
-// ===== 豆包工作·本地监听可调项（缺省回退内置默认，避免旧配置无该段报错）=====
-const doubaoEnabled = computed(() => !!cfg.sources.find((x) => x.source === "doubao")?.enabled);
+// ===== 豆包家族（豆包 / 豆包工作）本地监听可调项（缺省回退内置默认，避免旧配置无该段报错）=====
+const doubaoEnabled = computed(() => !!cfg.sources.find((x) => x.source === "doubao" || x.source === "doubao-work")?.enabled);
 const doubaoCfg = computed(() => Object.assign({ base: 34000, watchEnabled: true, watchIntervalSec: 30 }, cfg.doubao || {}));
 function setDoubao<K extends keyof NonNullable<typeof cfg.doubao>>(k: K, v: NonNullable<typeof cfg.doubao>[K]) {
   cfg.doubao = Object.assign({ base: 34000, watchEnabled: true, watchIntervalSec: 30 }, cfg.doubao || {}, { [k]: v });
@@ -478,8 +478,8 @@ async function resetCache() {
       <div class="setting-group" style="margin-bottom: 0">
         <div class="sg-title">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
-          豆包工作 · 本地监听
-          <QMark text="豆包渠道不联网、不读账号 Cookie，只监听本机豆包工作写下的会话轨迹文件，实时估算 token 调用量并推断当前模型。因豆包本地不落官方 token/点数，token 为估算值、命中率与点数不可得。" />
+          豆包 / 豆包工作 · 本地监听
+          <QMark text="两个独立软件（豆包=C端助手，豆包工作=办公版）各自的渠道，均不联网、不读账号 Cookie，只监听各自写下的会话轨迹文件，实时估算 token 调用量并推断当前模型。因本地不落官方 token/点数，token 为估算值、命中率与点数不可得。" />
         </div>
         <div class="switch-row">
           <div class="s-left">
@@ -495,10 +495,11 @@ async function resetCache() {
             <div class="s-title">轮询间隔</div>
             <div class="s-desc">豆包运行期建议 ≥30 秒，避免高频磁盘 IO</div>
           </div>
-          <input type="number" min="5" max="600" step="5" class="cfg-num" :value="doubaoCfg.watchIntervalSec"
+          <input type="number" min="5" max="600" step="5" class="f-input" style="width: 90px" :value="doubaoCfg.watchIntervalSec"
             @change="setDoubao('watchIntervalSec', Math.max(5, Math.min(600, Number(($event.target as HTMLInputElement).value) || 30)))" />
         </div>
-        <div class="s-desc" style="margin-top: 6px; opacity: .8">说明：token 为估算（±30~50%）；模型在「自动选路」时本地无法确定，会沿用上次手动选择的模型或标注「自动」。</div>
+        <div class="s-desc" style="margin-top: 6px; opacity: .8">说明：token 为估算，统计的是会话「净内容」——不含每轮重发的历史与 system/工具定义等固定开销，因此是模型实际收到上下文的<strong>保守下界（偏低、不会虚高）</strong>；字符↔token 的换算系数（尤其中文一个字算几个 token）另有一定不确定度。豆包点数与缓存命中率本地不可得。</div>
+        <div class="s-desc" style="margin-top: 4px; opacity: .8">模型：豆包本地不记录「每个会话用了哪个模型」，仅在你能看到「当前选中模型」时推断；「自动选路」下无法确定具体模型，会沿用上次你手动选过的，或标注「自动」。</div>
       </div>
     </div>
   </div>
