@@ -64,7 +64,7 @@ const defaultConfig: SyncConfig = {
   },
   schedule: { hourly: false, hourlyInterval: 1, daily: false, dailyTime: "23:30", autoStart: false, minimizeToTray: true, notifyOnSuccess: false },
   totalMode: "full",
-  doubao: { base: 34000, watchEnabled: true, watchIntervalSec: 30 },
+  doubao: { base: 34000, watchEnabled: true, watchIntervalSec: 20 },
   billing: {
     enabled: false,
     displayCurrency: "CNY" as const,

@@ -305,7 +305,7 @@ function defaultConfig() {
     doubao: {
       base: 34000,
       watchEnabled: true,
-      watchIntervalSec: 30,
+      watchIntervalSec: 20,
     },
     // 软件更新：仅「自动检测新版本」开关（默认开）；检测频率为代码内常量（启动后 60 秒 + 每小时）
     update: {

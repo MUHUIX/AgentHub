@@ -322,6 +322,8 @@ const CODEX_ARCHIVE_INDEX_KEY = "codex_archived_index";
 const DSH_SESSIONS_INDEX_KEY = "dsh_sessions_index";
 // 豆包家族按源分索引键（doubao / doubao-work 各一份增量清单）
 const doubaoIndexKey = (sourceId) => `${sourceId}_sessions_index`;
+// in-flight 标志：逐文件让出后一轮 ingest 可持续数百 ms，挡住同源并发 ingest（幂等之外的双保险）
+const doubaoInflight = new Set();
 
 async function collectLocal(cfg, opts = {}) {
   const quiet = !!opts.quiet;
@@ -932,6 +934,9 @@ async function ingestDoubao(sourceId) {
   sourceId = sourceId || "doubao";
   // 与完整同步/本地统计/恢复互斥：任一进行中就让位（下一拍轮询再试），避免并发写库
   if (state.running || state.restoring || localBusy) return { ok: false, changed: false, records: 0, busy: true };
+  // 逐文件让出后一轮 ingest 可能持续数百 ms，期间 doubaoTick 可能再次进入；用 in-flight 标志挡住重叠
+  if (doubaoInflight.has(sourceId)) return { ok: true, changed: false, records: 0, inflight: true };
+  doubaoInflight.add(sourceId);
   try {
     const config = require("./sync-config.cjs");
     const cfg = config.loadConfig();
@@ -964,6 +969,8 @@ async function ingestDoubao(sourceId) {
   } catch (e) {
     log("extract", "error", `${sourceId} 实时监听失败，已跳过本轮`, e.message);
     return { ok: false, changed: false, records: 0, error: e.message };
+  } finally {
+    doubaoInflight.delete(sourceId);
   }
 }
 

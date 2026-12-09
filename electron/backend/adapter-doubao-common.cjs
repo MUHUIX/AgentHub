@@ -172,7 +172,7 @@ function makeDoubaoAdapter(spec) {
   }
   function relHash(rel) { try { return crypto.createHash("sha1").update(rel).digest("hex").slice(0, 10); } catch { return "h"; } }
 
-  function extractSessions(dir, deviceId, deviceName, index, opts) {
+  async function extractSessions(dir, deviceId, deviceName, index, opts) {
     void opts;
     const prev = (index && index.files) || {};
     const workIdx = { files: Object.assign({}, prev), lastModel: (index && index.lastModel) || null };
@@ -181,13 +181,13 @@ function makeDoubaoAdapter(spec) {
     for (const { conv, agent, tf, af } of listTrajectories(dir)) {
       let st; try { st = fs.statSync(tf); } catch { continue; }
       const rel = path.relative(sessionsRoot(dir), tf).replace(/\\/g, "/");
-      const cur = workIdx.files[rel] || [0, 0, 0, 0];
+      const cur = workIdx.files[rel] || [0, 0, 0, 0, 0];   // [bytes, offset, linesSeen, turnCursor, pendingInput]
       const rotated = st.size < cur[0];
       const startOffset = rotated ? 0 : cur[1];
       const { objs, newOffset } = tailLines(tf, startOffset);
       const turns = parseTurns(af);
       const model = inferModel(dir, workIdx, st.mtimeMs);
-      let pendingInput = 0;
+      let pendingInput = rotated ? 0 : (cur[4] || 0);   // 跨批续接：上一批末尾未消费的 tool/user 上下文
       let turnCursor = rotated ? 0 : (cur[3] || 0);
       for (const o of objs) {
         const role = o && o.role;
@@ -211,8 +211,11 @@ function makeDoubaoAdapter(spec) {
           pendingInput += t;
         }
       }
-      workIdx.files[rel] = [st.size, newOffset, (cur[2] || 0) + objs.length, turnCursor];
+      workIdx.files[rel] = [st.size, newOffset, (cur[2] || 0) + objs.length, turnCursor, pendingInput];
       settledFiles.set(rel, workIdx.files[rel]);
+      // 逐文件让出 event loop：首扫全量（可能十几 MB / 数千行）不长时间冻结 Electron 主进程，
+      // 每段只同步解析一个会话文件（数十 ms）后即让位给窗口/IPC。
+      await new Promise((r) => setImmediate(r));
     }
     return { records: out, settledFiles, index: workIdx };
   }

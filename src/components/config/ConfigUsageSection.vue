@@ -102,9 +102,9 @@ const usageTimingSummary = computed(() =>
 
 // ===== 豆包家族（豆包 / 豆包工作）本地监听可调项（缺省回退内置默认，避免旧配置无该段报错）=====
 const doubaoEnabled = computed(() => !!cfg.sources.find((x) => x.source === "doubao" || x.source === "doubao-work")?.enabled);
-const doubaoCfg = computed(() => Object.assign({ base: 34000, watchEnabled: true, watchIntervalSec: 30 }, cfg.doubao || {}));
+const doubaoCfg = computed(() => Object.assign({ base: 34000, watchEnabled: true, watchIntervalSec: 20 }, cfg.doubao || {}));
 function setDoubao<K extends keyof NonNullable<typeof cfg.doubao>>(k: K, v: NonNullable<typeof cfg.doubao>[K]) {
-  cfg.doubao = Object.assign({ base: 34000, watchEnabled: true, watchIntervalSec: 30 }, cfg.doubao || {}, { [k]: v });
+  cfg.doubao = Object.assign({ base: 34000, watchEnabled: true, watchIntervalSec: 20 }, cfg.doubao || {}, { [k]: v });
   autoSave();
 }
 
