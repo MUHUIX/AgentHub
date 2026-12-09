@@ -258,6 +258,8 @@ export interface DoubaoConfig {
 export interface DoubaoWatch {
   installed: boolean;
   reason?: string;
+  /** reason=error 时后端下发的简短错误说明（已脱敏截断） */
+  message?: string;
   hasSessions?: boolean;
   sessionCount?: number;
   lastActivityMs?: number;
