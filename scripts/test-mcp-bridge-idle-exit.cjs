@@ -82,6 +82,28 @@ function waitExit(child, ms) {
     const still = await waitExit(c.child, 1500);
     ok(still.exited === false, "AGENTHUB_BRIDGE_IDLE_EXIT_MS=0 时看门狗关闭，桥不退出");
     c.child.kill();
+
+    // ④ stdin 关闭（宿主结束对端管道）：桥应立即退出，不等 runtime 超时
+    //    ——这是 DSH 等宿主会话退出后桥成孤儿常驻的正解；Windows 镜像进程收不到
+    //    stdin end 的极端情况由看门狗周期兜底（见 ⑤）
+    writeRuntime();
+    const d = startBridge({ AGENTHUB_BRIDGE_IDLE_EXIT_MS: "60000", AGENTHUB_BRIDGE_IDLE_CHECK_MS: "5000" });
+    await sleep(300); // 先确认活着（排除 spawn 即死的假绿）
+    ok(d.child.exitCode === null && !d.child.killed, "④ 前置：stdin 未关时桥在跑");
+    d.child.stdin.end(); // 模拟宿主关闭 stdin
+    const std = await waitExit(d.child, 5000);
+    ok(std.exited === true, "stdin 关闭后桥自行退出");
+    ok(std.code === 0, `stdin 关闭退出码为 0（实得 ${std.code}）`);
+
+    // ⑤ stdin 写端被外部进程关闭：桥收到 end → 退出，且即便看门狗处于极长阈值也能退
+    //    （覆盖「runtime 文件还在、看门狗永不触发」的原孤儿常驻场景）
+    writeRuntime();
+    const e2 = startBridge({ AGENTHUB_BRIDGE_IDLE_EXIT_MS: "600000", AGENTHUB_BRIDGE_IDLE_CHECK_MS: "1000" });
+    await sleep(200);
+    // 用 OS 级手段关闭子进程 stdin 读端：先 kill 我们这边的写端管道，再等
+    try { e2.child.stdin.destroy(); } catch { /* 已断开 */ }
+    const ext = await waitExit(e2.child, 8000);
+    ok(ext.exited === true, "stdin 管道被销毁后桥自行退出（runtime 仍在也不赖着）");
   } catch (e) {
     failed++;
     console.log(`  \u2717 运行异常：${e && e.message}`);

@@ -195,11 +195,22 @@ const IDLE_EXIT_MS = Math.max(0, Number(process.env.AGENTHUB_BRIDGE_IDLE_EXIT_MS
 const IDLE_CHECK_MS = Math.max(50, Number(process.env.AGENTHUB_BRIDGE_IDLE_CHECK_MS ?? 15000) || 15000);
 let pendingCalls = 0;
 let noRuntimeSince = 0;
+// stdin 已关闭（end/close/error）即置 true，看门狗据此兜底退出，见下方监听
+let stdinEnded = false;
+// shutdown() 重入防护：stdin 的 end/close/error 与看门狗可能都来调，writeChain 链上只留一次退出
+let shuttingDown = false;
 
 function parentAlive() {
   const ppid = process.ppid;
   if (!ppid || ppid <= 0) return true;
   try { process.kill(ppid, 0); return true; } catch (e) { return !!(e && e.code === "EPERM"); }
+}
+
+// 看门狗退出策略的总闸：AGENTHUB_BRIDGE_IDLE_EXIT_MS=0 时整体关闭（含 stdin 兜底退出）。
+const WATCHDOG_ENABLED = IDLE_EXIT_MS > 0;
+
+function exitIfStdinClosed() {
+  if (stdinEnded) shutdown(0);
 }
 
 // MCP 的 structuredContent 必须是 JSON 对象（spec 2025-06-18 §Structured Content）。
@@ -277,22 +288,54 @@ process.stdin.on("data", (chunk) => {
 });
 
 function shutdown(code) {
+  if (shuttingDown) return;
+  shuttingDown = true;
   writeChain.finally(() => process.exit(code));
 }
 process.stdin.on("end", () => {
   log("stdin 关闭，退出");
+  // 原缺陷：注释里写了「等当前在飞请求处理完」，但 shutdown() 里并没有 pendingCalls 判断——
+  // stdin 一关，桥带着半截未完成的 /call 直接消失，Agent 侧只收到连接断开。
+  // 补回该判断：有请求在飞时先等它落地，再退；最坏等 130s（HTTP 客户端 120s 超时先到）。
+  stdinEnded = true;
+  if (pendingCalls > 0) {
+    const waitForPending = setInterval(() => {
+      if (pendingCalls === 0) {
+        clearInterval(waitForPending);
+        shutdown(0);
+      }
+    }, 50);
+    waitForPending.unref();
+    const deadline = setTimeout(() => {
+      clearInterval(waitForPending);
+      shutdown(0);
+    }, 130000);
+    deadline.unref();
+    return;
+  }
   shutdown(0);
 });
 process.on("SIGTERM", () => shutdown(0));
 process.on("SIGINT", () => shutdown(0));
 process.on("uncaughtException", (e) => log("未捕获异常", String(e && e.stack || e)));
+process.stdin.on("close", exitIfStdinClosed);
+process.stdin.on("error", () => { stdinEnded = true; exitIfStdinClosed(); });
 
 function startIdleWatchdog() {
-  if (!(IDLE_EXIT_MS > 0)) return;
+  if (!WATCHDOG_ENABLED) return;
   const timer = setInterval(() => {
     if (pendingCalls > 0) return; // 有请求在飞，绝不在服务中途退出
+    // 父进程死亡是「一定死」的判据，立即退出。
+    // 原缺陷：只 log 后进入 120s 计时，与 runtime 缺失同一条慢路径。Windows 上
+    // 父 PID 会被复用、runtime 文件只要 AgentHub 活着就在：两条慢路径永不触发，
+    // 宿主退出后的桥成为孤儿常驻（实测 8 个孤儿桥空转 ~90% CPU）。
     if (!parentAlive()) {
-      log("父进程已退出，桥自行退出以释放安装目录的文件锁");
+      log("父进程已退出，桥立即退出以释放安装目录的文件锁");
+      shutdown(0);
+      return;
+    }
+    // 兜底：Windows 下镜像进程可能收不到 stdin 的 end 事件，看门狗周期补判 stdin 状态
+    if (stdinEnded) {
       shutdown(0);
       return;
     }
@@ -308,3 +351,7 @@ function startIdleWatchdog() {
 }
 
 startIdleWatchdog();
+
+// 启动时 stdin 已是关闭态（宿主在 spawn 与挂监听之间退出）：end 可能已派发或不再派发，
+// 立即补判一次，免得桥以「没对端的僵尸」身份空跑到 120s 之后
+exitIfStdinClosed();

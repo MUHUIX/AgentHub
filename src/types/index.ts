@@ -1493,6 +1493,11 @@ export interface ProxyScanCandidate {
   /** Trae 本地登录态已加密：检测到但需走 OAuth / 粘贴 */
   encrypted?: boolean;
   imported: boolean;
+  /** WorkBuddy 等「当前登录态/历史快照」之分：file 非当前登录文件名即快照。
+   *  缺省视为 true（兼容旧数据：标记上线前扫出的候选没有这个字段） */
+  isCurrent?: boolean;
+  /** 同 !isCurrent，给展示层直接用 */
+  history?: boolean;
 }
 
 export interface ProxyRuleFile {

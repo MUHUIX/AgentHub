@@ -1703,6 +1703,8 @@ function register(ipcMain) {
   ipcMain.handle("proxy_checkin_records", handle("proxy_checkin_records", (filter) => checkinCenter.records(filter || {})));
 
   // ===== 凭据接入：本机软件导入 =====
+  // 导入前读一次账号状态（复活可见性用）：accountView 视图行自带 status
+  const r0Status = (a) => (a ? String(a.status || "") : "");
   ipcMain.handle("proxy_scan", handle("proxy_scan", () => {
     const found = discovery.scanAll();
     const existing = store.listAccounts();
@@ -1717,17 +1719,33 @@ function register(ipcMain) {
   // 同时带上 channel/file 做一次身份核对 —— 两次扫描之间文件可能增减，只认下标会导错账号
   ipcMain.handle("proxy_scan_import", handle("proxy_scan_import", ({ index, channel, file, uid }) => {
     const found = discovery.scanAll();
-    let c = found[Number(index)];
-    if (file || uid) {
-      // 身份核对：以 file/uid 为准回查，防止两次扫描之间候选增减导致按下标导错账号
-      const hit = found.find((x) => (file && x.file === file) || (uid && x.uid === uid && (!channel || x.channel === channel)));
-      if (!hit) return fail("候选已变化（本地登录态可能刚被更新），请重新扫描后再导入");
-      c = hit;
+    // 身份回查：file 是候选的唯一路径身份，优先精确命中（含全角括号快照后缀）；
+    // uid 只作 file 缺失时的兜底，且**只允许命中当前登录态**——旧实现 file/uid 二选一
+    // 会命中"任意文件同 uid 首条"：用户点当前登录那行、实际导入一条历史快照（或反向）。
+    let c = null;
+    if (file) {
+      c = found.find((x) => x.file === file) || found.find((x) => x.file === `${file}（历史快照）`);
     }
-    if (!c) return fail("候选不存在，请重新扫描");
+    if (!c && uid) {
+      c = found.find((x) => x.uid === uid && (!channel || x.channel === channel) && x.isCurrent !== false);
+    }
+    // uid 兜底**不得静默落到 index**：index 是渲染层传来的任意数——
+    // 渲染列表（scanRows）过滤+排序后，行内下标与 found 下标并不对应，
+    // 落进去就是"点 A 行导 B 号"的原始病根。宁可报"候选已变化"让用户重扫。
+    if (!c) return fail("候选已变化（本地登录态可能刚被更新），请重新扫描后再导入");
+    // 复活可见性：更新前账号若已判 relogin/exhausted，导入后凭据刷新会把它带回 online。
+    // 这一步本来就是既有行为（credits.refreshAccount 的复活逻辑），此处只做如实回报，
+    // 让界面明确告诉用户"这曾是个失效号"，而不是静默回血成"又读回旧账号"。
+    const before = r0Status(store.listAccounts(channel || c.channel).find((a) => a.uid && a.uid === c.uid));
     const r = discovery.importCandidate(c, channel || undefined);
     credits.refreshAccount(r.id).catch(() => {});
-    return ok({ id: r.id, updated: r.updated });
+    return ok({
+      id: r.id,
+      updated: r.updated,
+      snapshot: c.isCurrent === false,
+      reloginRevived: r.updated && (before === "relogin" || before === "exhausted"),
+      name: c.name || c.uid || "",
+    });
   }));
   ipcMain.handle("proxy_oauth_begin", handle("proxy_oauth_begin", async ({ channel, captchaVerifyParam, vendor }) => {
     const ch = adapters.get(channel) ? String(channel) : store.CHANNELS[0].id;

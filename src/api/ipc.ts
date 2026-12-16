@@ -414,7 +414,17 @@ export const proxyCheckinRecords = (filter: { limit?: number; offset?: number; c
 export const proxyScan = () => call<ProxyScanCandidate[]>("proxy_scan");
 /** 导入本机候选；file/uid 用于身份核对（两次扫描之间文件变化时不至于导错账号） */
 export const proxyScanImport = (index: number, channel?: ProxyChannelId, file?: string, uid?: string) =>
-  call<{ ok: boolean; id?: string; updated?: boolean; message?: string }>("proxy_scan_import", { index, channel, file, uid });
+  call<{
+    ok: boolean;
+    id?: string;
+    updated?: boolean;
+    message?: string;
+    /** 导入的是历史快照（非本机当前登录态）——展示层据此提示来源 */
+    snapshot?: boolean;
+    /** 该账号此前判失效，已随本次导入恢复在线 */
+    reloginRevived?: boolean;
+    name?: string;
+  }>("proxy_scan_import", { index, channel, file, uid });
 /** 拉起对应渠道的官方登录（授权页由主进程 shell.openExternal 打开，结果经 app:event 回流）；
  *  userCode 仅 Cline 设备授权返回（前端显示用户码，供手动输码） */
 export const proxyOauthBegin = (channel: ProxyChannelId) =>

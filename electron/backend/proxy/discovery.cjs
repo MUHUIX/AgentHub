@@ -71,6 +71,12 @@ function roamingAppData() {
 
 function wbAuthCandidateDirs() {
   const dirs = [];
+  // 测试注入点：单测设 AGENTHUB_WB_AUTH_DIR 后，扫描只认这一个目录（真实用户不置 = 原行为不变）
+  const injected = process.env.AGENTHUB_WB_AUTH_DIR;
+  if (injected) {
+    dirs.push(injected);
+    return dirs;
+  }
   if (process.env.LOCALAPPDATA) {
     dirs.push(path.join(process.env.LOCALAPPDATA, "CodeBuddyExtension", "Data", "Public", "auth"));
   }
@@ -88,6 +94,8 @@ function wbAuthCandidateDirs() {
 }
 
 function wbAuthDir() {
+  const injected = process.env.AGENTHUB_WB_AUTH_DIR; // 测试注入点：真实用户不置 = 原行为不变
+  if (injected) return injected;
   const candidates = wbAuthCandidateDirs();
   for (const d of candidates) {
     try {
@@ -218,6 +226,35 @@ function scanWorkBuddy() {
   } catch {
     return out;
   }
+  // 历史快照（带时间戳的文件）按 uid 收编：同一份别人导出的包可能落进 N 份内容相同的快照
+  // （用户实测：列表出现多行一模一样的「历史快照」），全量展示只添乱、不添信息。
+  // 取舍口径见下方快照分支的注释。
+  const histSeen = new Map(); // `${channel}:u:${uid}` | `${channel}:f:${文件名}` → cand
+  // 第一遍只扫当前登录文件名，拿到各渠道的 uid 供快照判「同 uid 丢弃」；
+  // 第二遍才产出候选。当前文件解析失败/无 token 时该渠道没有 currentUid → 同 uid 快照不丢弃。
+  const currentUidByChannel = {};
+  for (const f of files) {
+    const channel = /-ai\.info$/i.test(f) ? "workbuddy_ai" : "workbuddy";
+    if (/^workbuddy-desktop(-ai)?\.info$/i.test(f)) {
+      const full = path.join(dir, f);
+      try {
+        if (fs.existsSync(`${full}.logged-out`)) continue;
+        let parsed = null;
+        try {
+          parsed = JSON.parse(fs.readFileSync(full, "utf8"));
+        } catch {
+          continue;
+        }
+        if (parsed && hasEncryptedWrapper(parsed)) {
+          const dec = decryptWbFields(parsed);
+          if (dec) parsed = dec;
+        }
+        const token = extractWbToken(parsed, typeof parsed === "string" ? parsed : "");
+        if (!token) continue;
+        currentUidByChannel[channel] = pick(parsed, /^(uid|userId|user_id|sub)$/i) || uidFromJwt(token) || "";
+      } catch { /* 当前文件坏了：不拦主扫描，快照按"无当前 uid"处理 */ }
+    }
+  }
   for (const f of files) {
     const full = path.join(dir, f);
     const channel = /-ai\.info$/i.test(f) ? "workbuddy_ai" : "workbuddy";
@@ -247,7 +284,7 @@ function scanWorkBuddy() {
         const token = extractWbToken(effective, typeof effective === "string" ? effective : "");
         if (!token) continue;
         const uid = pick(effective, /^(uid|userId|user_id|sub)$/i) || uidFromJwt(token);
-        out.push({
+        const cand = {
           channel,
           uid,
           name: pick(effective, /^(nickname|displayName|userName|name)$/i),
@@ -262,18 +299,53 @@ function scanWorkBuddy() {
           },
           source: "scan",
           file: isHistory ? `${f}（历史快照）` : f,
-        });
+          // isCurrent = 本机当前登录态（非历史快照）；history = 旧账号残留快照。
+          // 「从本机软件导入」面板与 proxy_scan_import 的身份回查都以这对标记为准：
+          // 快照在别的机器导出的 JSON 包里永远不会被 .logged-out 标记拦下，只能靠
+          // 「是不是当前文件名」这一条把它们与正在用的登录态分开。
+          isCurrent: !isHistory,
+          history: isHistory,
+        };
+        // 历史快照按 `${channel}:${uid}` 收编（用户实测：别人的包落进 N 份同 uid 快照，
+        // 列表出现多行一模一样的「历史快照」）：
+        //   · 与本机当前登录态**不同 uid** 的快照：同 uid 留 mtime 最新的一份（刷新链里
+        //     最新那把钥匙才可能还能用），uid 不同天然分行；
+        //   · 与当前登录态**同 uid** 的快照：直接丢弃——当前态就是这份凭据最新的载体
+        //     （官方刷新时已把同一账号写回当前文件），再列一行只会"同 uid 两行候选"；
+        //     proxy_scan_import 的 uid 兜底也只认当前态，同 uid 快照没有独立导入语义。
+        // uid 为空的快照按文件名建桶不塌缩（大概率加密行/不同身份，本就不该互替）。
+        if (isHistory) {
+          if (uid && currentUidByChannel[channel] === uid) continue; // 同 uid：当前态代表它
+          const hk = uid ? `${channel}:u:${uid}` : `${channel}:f:${f}`;
+          let mt = 0;
+          try { mt = (fs.statSync(full, { throwIfNoEntry: false }) || {}).mtimeMs || 0; } catch { /* 读失败按 0 */ }
+          const prev = histSeen.get(hk);
+          if (prev && prev.mtimeMs >= mt) continue; // 已有不旧的一份，本份作废
+          histSeen.set(hk, { cand, mtimeMs: mt }); // mtimeMs 只在 histSeen 内部用（不进 cand：候选出口不透传）
+          continue; // 快照不进主 out：主 out 只留当前登录态，最后一起 merge
+        }
+        out.push(cand);
       } catch { /* 单个快照坏了不影响其他 */ }
     }
   }
-  // 同一渠道同一 uid 只留一份：当前登录态优先于历史快照
+  // 快照统一并入主列表（histSeen 的 key 已按 uid/文件名收编：每个 uid 只剩最优的一份）
+  out.push(...[...histSeen.values()].map((v) => v.cand));
+  // 同一渠道同一 uid 只留一份：**当前登录态优先于历史快照**（保留先入的当前态，不被快照顶掉；
+  // 快照之间已在 histSeen 按 `${channel}:${uid}` 收敛为 mtime 最新一份，这里相遇时若来的是
+  // 当前态才换，若仍是快照则保持已选的那份）。
+  // uid 留空的候选按文件名建键（不同快照不互相塌缩），行为与旧实现一致。
   const byKey = new Map();
   for (const c of out) {
-    const key = `${c.channel}:${c.uid || c.file}`;
+    const key = c.uid ? `${c.channel}:${c.uid}` : `${c.channel}::file:${c.file}`;
     const cur = byKey.get(key);
-    const curIsHistory = !!cur && /（历史快照）/.test(cur.file);
-    const nextIsHistory = /（历史快照）/.test(c.file);
-    if (!cur || (curIsHistory && !nextIsHistory)) byKey.set(key, c);
+    if (!cur) {
+      byKey.set(key, c);
+      continue;
+    }
+    // 键相同 → 两候选同 uid（或同文件名）：当前态永远赢；同 uid 快照已在桶里分过胜负，
+    // 这里相遇的都是"败方"，不再替换（只有新来的是当前态时，旧快照才让位）。
+    const nextHist = c.history === true;
+    if (cur.history === true && !nextHist) byKey.set(key, c);
   }
   return [...byKey.values()];
 }
@@ -863,7 +935,8 @@ function currentLocalLogins() {
     for (const c of scanWorkBuddy()) {
       if (c.encrypted || !c.uid) continue;
       if (out[c.channel]) continue;
-      if (/（历史快照）/.test(c.file || "")) continue;
+      // isCurrent 标记上线后按字段判；旧构建缓存里可能只有带后缀的 file，双保险
+      if (c.isCurrent === false || /（历史快照）/.test(c.file || "")) continue;
       out[c.channel] = { uid: c.uid, name: c.name || "" };
     }
   } catch { /* 同上 */ }

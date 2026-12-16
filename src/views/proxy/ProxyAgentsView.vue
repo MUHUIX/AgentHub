@@ -24,6 +24,7 @@ import { coalesceAsync } from "../../utils/timing";
 import { commandMode } from "../../api/caps";
 import QMark from "../../components/QMark.vue";
 import { solveCaptcha, cancelCaptcha, CaptchaCancelledError } from "../../utils/aliyunCaptcha";
+import { ElMessageBox } from "element-plus";
 
 const accountPlan = ref<api.LocalgwAccountPlan[]>([]);
 async function moveAccount(id: string, direction: number) {
@@ -193,6 +194,9 @@ const scanMsg = ref("");
 const scanErr = ref(false);
 // 用「渠道:文件」当导入中的行标识：列表在导入过程中会被重新扫描替换，下标引用不稳
 const scanImporting = ref("");
+// 历史快照（旧账号残留，非本机当前登录态）默认折叠：不展开就不出现在列表里，
+// 从根上杜绝"平铺三行看不出区别 → 手滑把旧号复活"
+const scanExpanded = ref(false);
 // 账号重命名（点击名称进入编辑）：renamingId 当前编辑行，renameText 输入内容
 const renamingId = ref("");
 const renameText = ref("");
@@ -1570,17 +1574,48 @@ async function loadScan() {
   }
 }
 
-/** 候选排序与过滤：只显示当前渠道的（各渠道各自管理本机登录态，不混在一起） */
+/**
+ * 候选排序与过滤：只显示当前渠道的（各渠道各自管理本机登录态，不混在一起）。
+ * 排序：当前登录态置顶 → 已导入次之 → 历史快照沉底；同组保持扫描返回的原序。
+ * isCurrent 缺省视为 true（兼容旧数据：板块 A 上线前扫出来的候选没有这个字段）。
+ */
 const scanRows = computed(() =>
-  scanList.value
-    .filter((c) => c.channel === addChannel.value)
-    .sort((a, b) => {
-      if (a.imported !== b.imported) return a.imported ? 1 : -1;
-      return 0;
-    })
+  scanList.value.filter((c) => c.channel === addChannel.value).sort((a, b) => {
+    const rank = (x: ProxyScanCandidate) => (x.isCurrent === false ? 2 : x.imported ? 1 : 0);
+    return rank(a) - rank(b);
+  })
 );
 
+/** 是否历史快照（isCurrent 缺省视为当前态） */
+const isSnapshotRow = (c: ProxyScanCandidate) => c.isCurrent === false;
+
+/** 历史快照条数（列表头部折叠汇总行用；只数当前渠道——候选跨渠道同现时不误伤） */
+const snapshotCount = computed(() => scanRows.value.filter(isSnapshotRow).length);
+
+/** 实际渲染的行：未展开时把历史快照整组折叠掉 */
+const scanVisibleRows = computed(() => {
+  if (scanExpanded.value) return scanRows.value;
+  return scanRows.value.filter((c) => !isSnapshotRow(c));
+});
+
 const scanKey = (c: ProxyScanCandidate) => `${c.channel}:${c.file}`;
+
+/**
+ * 快照导入二次确认：Element Plus 走按需注册，确认框用项目统一的 ElMessageBox，
+ * 不引新组件。确认文案直说"通常不应导入"。
+ */
+async function confirmSnapshotImport(c: ProxyScanCandidate) {
+  try {
+    await ElMessageBox.confirm(
+      "这是旧账号的历史快照，通常不应导入。仅在你确认要保留它作为独立账号时继续。",
+      "导入历史快照？",
+      { type: "warning", confirmButtonText: "仍要导入", cancelButtonText: "取消" },
+    );
+  } catch {
+    return; // 取消（reject）：什么都不做
+  }
+  await importScan(c);
+}
 
 /**
  * 导入单个候选。下标只在"当下这一份列表"里有意义，主进程还会按 file/uid 复核一次；
@@ -1591,9 +1626,13 @@ async function importScan(c: ProxyScanCandidate, opts?: { silent?: boolean }) {
   scanImporting.value = scanKey(c);
   if (!opts?.silent) scanErr.value = false;
   try {
-    const idx = scanList.value.indexOf(c);
-    const r = await api.proxyScanImport(idx, c.channel, c.file, c.uid);
-    scanMsg.value = r.message || (r.updated ? "已更新该账号凭据" : "已加入号池");
+    // file/uid 是主进程身份回查的唯一依据；下标不再传（渲染列表下标与 found 不对应，
+    // 主进程也已在 file/uid 都落空时直接报错，不靠下标兜底）
+    const r = await api.proxyScanImport(-1, c.channel, c.file, c.uid);
+    const extra: string[] = [];
+    if (r.snapshot) extra.push("（导入来源：历史快照）");
+    if (r.reloginRevived) extra.push("该账号曾判失效，已随本次导入恢复在线");
+    scanMsg.value = [r.message || (r.updated ? "已更新该账号凭据" : "已加入号池"), ...extra].join("；");
     if (!opts?.silent) {
       await loadScan();
       await refresh();
@@ -1608,12 +1647,14 @@ async function importScan(c: ProxyScanCandidate, opts?: { silent?: boolean }) {
   }
 }
 
-/** 一键导入全部可用候选（加密 / 已导入的跳过），跑完只刷新一次 */
+/** 一键导入：当前渠道当前登录态全部导入（含已导入覆盖凭据），历史快照不自动入池 */
 async function importAllScan() {
-  const targets = scanRows.value.filter((c) => !c.encrypted && !c.imported);
+  const targets = scanRows.value.filter((c) => !c.encrypted && !isSnapshotRow(c));
   if (!targets.length) {
     scanErr.value = true;
-    scanMsg.value = "没有可导入的候选（已全部导入或不含可用凭据）";
+    scanMsg.value = snapshotCount.value
+      ? "没有可导入的当前登录态（历史快照需逐条确认后导入）"
+      : "没有可导入的候选（本渠道无可用登录态）";
     return;
   }
   let okCount = 0;
@@ -2478,22 +2519,28 @@ onUnmounted(() => {
                 <button class="btn btn-sm" :disabled="scanBusy || !scanRows.length" @click="importAllScan">全部导入</button>
               </div>
               <div class="scan-list">
-                <div v-for="(c, i) in scanRows" :key="`${c.channel}-${c.uid || i}`" class="scan-row" :class="{ dim: c.imported || c.encrypted }">
+                <div v-if="snapshotCount" class="scan-fold" @click="scanExpanded = !scanExpanded">
+                  <i class="ph" :class="scanExpanded ? 'ph-caret-down' : 'ph-caret-right'"></i>
+                  {{ snapshotCount }} 个历史快照（旧账号残留，非本机当前登录态）
+                </div>
+                <div v-for="(c, i) in scanVisibleRows" :key="`${c.channel}-${c.uid || i}`" class="scan-row" :class="{ dim: c.imported || c.encrypted }">
                   <div class="scan-main">
                     <div class="scan-name">
                       {{ c.name || c.uid || "（未识别账号）" }}
                       <span v-if="c.imported" class="tag tag-ok">已导入</span>
                       <span v-else-if="c.encrypted" class="tag tag-warn">加密不可读</span>
+                      <span v-if="isSnapshotRow(c)" class="tag tag-warn">历史快照</span>
+                      <span v-else-if="(c.channel === 'workbuddy' || c.channel === 'workbuddy_ai') && c.isCurrent === true" class="tag tag-info">当前登录</span>
                     </div>
                     <div class="scan-file">{{ c.file }}<template v-if="c.credits"> · 余额 {{ fmtInt(c.credits) }}</template></div>
                   </div>
-                  <el-tooltip :content="c.encrypted ? '本机登录态已加密，请改用 OAuth 登录' : ''" :disabled="!c.encrypted" placement="top">
+                  <el-tooltip :content="c.encrypted ? '本机登录态已加密，请改用 OAuth 登录' : isSnapshotRow(c) ? '旧账号的历史快照：通常不应导入' : ''" :disabled="!c.encrypted && !isSnapshotRow(c)" placement="top">
                     <button
                       class="btn btn-sm"
                       :disabled="c.imported || c.encrypted || !!scanImporting"
-                      @click="importScan(c)"
+                      @click="isSnapshotRow(c) ? confirmSnapshotImport(c) : importScan(c)"
                     >
-                      {{ scanImporting === scanKey(c) ? "导入中…" : c.imported ? "已导入" : "导入" }}
+                      {{ scanImporting === scanKey(c) ? "导入中…" : c.imported ? "已导入" : isSnapshotRow(c) ? "导入快照" : "导入" }}
                     </button>
                   </el-tooltip>
                 </div>
@@ -3739,6 +3786,24 @@ onUnmounted(() => {
   border: 1px solid var(--line);
   border-radius: var(--r-sm);
   background: var(--bg-soft);
+}
+/* 历史快照折叠行：整组收纳在一条可点开的汇总后面（旧账号残留与当前登录态绝不同列混排） */
+.scan-fold {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 10px;
+  font-size: 11px;
+  color: var(--text-3);
+  cursor: pointer;
+  border-bottom: 1px solid var(--line);
+}
+.scan-fold:hover {
+  color: var(--text-2);
+  background: var(--bg-soft);
+}
+.scan-fold .ph {
+  font-size: 12px;
 }
 .scan-row {
   display: flex;
