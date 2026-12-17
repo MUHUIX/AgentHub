@@ -39,16 +39,30 @@ class ProviderSession {
     const result = await this.peer.call("initialize", { protocol: PROTOCOL, features: p.FEATURES, generation: this.identity.generation, windowBytes: this.windowBytes, eventBytes: this.eventBytes });
     assert(result?.protocol === PROTOCOL && Array.isArray(result.capabilities) && result.capabilities.includes("ai.provider@1") && Array.isArray(result.providers), "Plugin handshake incompatible");
     assert(result.features === undefined || Array.isArray(result.features) && new Set(result.features).size === result.features.length && result.features.every(value => p.FEATURES.includes(value)), "Invalid negotiated provider features");
+
+    const isOpencodeHost = result.capabilities.includes("ai.opencode-host@1");
+
     const seen = new Set();
     for (const provider of result.providers) {
-      const allowed = this.declarations.find(item => item.id === provider?.id);
-      assert(allowed && !seen.has(provider.id) && Array.isArray(provider.channels) && provider.channels.length && provider.channels.every(channel => allowed.channels.includes(channel)), "Plugin runtime exceeded signed provider declaration");
+      if (!isOpencodeHost) {
+        // For ai.provider@1 plugins, runtime-reported providers must match the signed declaration.
+        const allowed = this.declarations.find(item => item.id === provider?.id);
+        assert(allowed && !seen.has(provider.id) && Array.isArray(provider.channels) && provider.channels.length && provider.channels.every(channel => allowed.channels.includes(channel)), "Plugin runtime exceeded signed provider declaration");
+      } else {
+        // For ai.opencode-host@1 plugins, the runtime dynamically registers channels.
+        assert(!seen.has(provider.id) && Array.isArray(provider.channels) && provider.channels.length && provider.channels.every(channel => p.identifier(channel)), "Invalid provider registration from script host");
+      }
       assert(provider.requiredFeatures === undefined || Array.isArray(provider.requiredFeatures)
         && new Set(provider.requiredFeatures).size === provider.requiredFeatures.length
         && provider.requiredFeatures.every(feature => p.FEATURES.includes(feature) && result.features?.includes(feature)), "Invalid required provider features");
       seen.add(provider.id);
     }
-    assert(seen.size > 0, "Plugin declared no executable provider");
+
+    if (!isOpencodeHost) {
+      assert(seen.size > 0, "Plugin declared no executable provider");
+    }
+    // For ai.opencode-host@1, providers list is dynamic and can be zero initially.
+
     this.providers = structuredClone(result.providers);
     this.features = Object.freeze([...(result.features || [])]);
     this.ready = true;

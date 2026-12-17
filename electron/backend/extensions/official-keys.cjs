@@ -8,7 +8,7 @@ const OFFICIAL_PLUGIN_KEYS = Object.freeze([
   Object.freeze({
     keyId: "agenthub-release-2026",
     publisher: "agenthub",
-    pluginIds: Object.freeze(["com.agenthub.forwarding-suite"]),
+    pluginIds: Object.freeze(["com.agenthub.forwarding-suite", "com.agenthub.opencode-host"]),
     publicKey: [
       "-----BEGIN PUBLIC KEY-----",
       "MCowBQYDK2VwAyEAV6moCSNsjIQ8wsF4GecGAB0IM6ODZSqCOzrnIj6CW0o=",

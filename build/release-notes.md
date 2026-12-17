@@ -1,3 +1,18 @@
+# v2.10.6 更新说明
+
+> 接入 OpenCode / Magpie 脚本插件宿主：主程序清单新增 `ai.opencode-host@1` 能力与 `script.spawn` 权限，官方签名信任 com.agenthub.opencode-host；provider 握手对脚本宿主按动态渠道校验。需配合 `AgentHub_skill` v0.2.15 使用。覆盖安装即可，配置与数据无需迁移。
+
+## 新增（插件宿主 · OpenCode / Magpie 脚本插件）
+
+- **`ai.opencode-host@1` 能力**：manifest 校验允许该 capability 作为唯一能力；其 `contributes.providers` 允许为空（渠道由宿主运行时从已装 OpenCode 包动态注册，不在清单里静态声明）。`ai.provider@1` 保持必须 ≥1 渠道的原约束。
+- **`script.spawn` 权限**：required permissions 白名单新增 `script.spawn`，用于宿主侧 spawn 已校验并安装的脚本插件（OpenCode / Magpie tgz 包）。
+- **官方签名信任**：`com.agenthub.opencode-host` 加入 `agenthub-release-2026` 的 pluginIds，主程序默认信任该官方脚本宿主插件；其余第三方脚本宿主须自行签名或走显式允许列表。
+- **provider 握手双轨**：`ProviderSession` 初始化识别 `result.capabilities.includes("ai.opencode-host@1")` 时走脚本宿主分支——运行时上报的每个 provider 仅校验 `!seen.has(id)` + 非空 channels + 每 channel 符合 identifier 语法；不再强求与签名清单逐条对账（清单 channels 本就是空的）。`ai.provider@1` 插件保持"运行时不得超出签名声明渠道"的旧断言。
+
+## 验证口径
+
+- 插件侧：`test/opencode-compat.test.cjs`、`test/opencode-integration.test.cjs`、`test/opencode-e2e.test.cjs`（AgentHub_skill v0.2.15）。
+- 所有改动文件走 `node --check`；`npm run build`（vue-tsc + vite）由发布流水线作为打包前门禁执行。
 # v2.10.5 更新说明
 
 > 两个修复：号池「本机软件导入」里 WorkBuddy 的历史快照不再与当前登录态混排、点 A 行导 B 号的身份错配彻底堵死；记忆中枢 MCP 桥在宿主退出后不再留孤儿进程空转 CPU。覆盖安装即可，配置与数据无需迁移。

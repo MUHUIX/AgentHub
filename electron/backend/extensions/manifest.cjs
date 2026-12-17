@@ -92,12 +92,15 @@ function validateManifest(manifest) {
   uniqueStrings(manifest.permissions.required, "required permissions", { nonempty: false });
   uniqueStrings(manifest.permissions.optional, "optional permissions", { nonempty: false });
   check(!manifest.permissions.required.some(value => manifest.permissions.optional.includes(value)), "Permission is both required and optional");
-  check(manifest.permissions.required.every(value => ["pool.forward-scoped", "network.outbound", "storage.private", "request.headers.read"].includes(value)), "Unsupported required permission");
+  check(manifest.permissions.required.every(value => ["pool.forward-scoped", "network.outbound", "storage.private", "request.headers.read", "script.spawn"].includes(value)), "Unsupported required permission");
   keys(manifest.contributes, ["providers"], "contributes");
   // Other extension points are added with their own schema, never a catch-all execute hook.
-  check(manifest.capabilities.length === 1 && manifest.capabilities[0] === "ai.provider@1", "Unsupported required capability");
+  const OPENCODE_HOST_CAP = "ai.opencode-host@1";
+  const isOpencodeHost = manifest.capabilities.length === 1 && manifest.capabilities[0] === OPENCODE_HOST_CAP;
+  check(isOpencodeHost || (manifest.capabilities.length === 1 && manifest.capabilities[0] === "ai.provider@1"), "Unsupported required capability");
   const providers = manifest.contributes.providers;
-  check(Array.isArray(providers) && providers.length > 0 && providers.length <= 128, "Invalid providers");
+  // ai.provider@1 必须静态声明渠道；ai.opencode-host@1 的渠道由宿主在运行时从已装 OpenCode 包动态注册，清单里允许为空。
+  check(Array.isArray(providers) && providers.length >= (isOpencodeHost ? 0 : 1) && providers.length <= 128, "Invalid providers");
   const providerIds = new Set();
   for (const provider of providers) {
     keys(provider, ["id", "channels", "catalogMode", "modelRefresh", "requestHeaders"], "provider"); identifier(provider.id, "provider ID");
