@@ -165,7 +165,7 @@ function defaultConfig() {
       antigravity: { enabled: true, paths: [".gemini/antigravity/skills", ".gemini/config/skills"] },
       agents: { enabled: true, paths: [".agents/skills"] },
       // 新增常用内置渠道（商汤小浣熊、AutoClaw、Qoder CN、Qoder 国际版、Trae 等）
-      raccoon: { enabled: true, paths: [".box-agent/skills", ".raccoon/skills", "%APPDATA%/office-raccoon/skills"] },
+      raccoon: { enabled: true, paths: [".office-raccoon/agent/skills", ".box-agent/skills", ".raccoon/skills", "%APPDATA%/office-raccoon/skills"] },
       autoclaw: { enabled: true, paths: [".autoclaw/skills", "%APPDATA%/AutoClaw/skills", "%LOCALAPPDATA%/Programs/AutoClaw/skills"] },
       autoclaw_intl: { enabled: true, paths: [".autoclaw-intl/skills", "%APPDATA%/AutoClaw-intl/skills"] },
       qoder: { enabled: true, paths: [".qoder/skills", "%APPDATA%/Qoder/skills"] },
@@ -760,6 +760,15 @@ function loadConfig() {
   merged.proxy.checkinAutoRules = normalizeCheckinRules(merged.proxy.checkinAutoRules);
   if (merged.theme !== "dark" && merged.theme !== "light") merged.theme = "dark";
   merged.moduleOrder = normalizeModuleOrder(merged.moduleOrder);
+  // 迁移：小浣熊新版桌面端 agentHome 迁到 ~/.office-raccoon/agent（旧 ~/.box-agent 可能残留空壳）。
+  // 磁盘里若仍是旧默认三路径（用户从未手改过），补上新版路径；用户自定义过的路径原样保留。
+  {
+    const legacyRaccoonPaths = [".box-agent/skills", ".raccoon/skills", "%APPDATA%/office-raccoon/skills"];
+    const rc = merged.tools && merged.tools.raccoon;
+    if (rc && Array.isArray(rc.paths) && rc.paths.length === legacyRaccoonPaths.length && rc.paths.every((p, i) => p === legacyRaccoonPaths[i])) {
+      rc.paths = [".office-raccoon/agent/skills", ...legacyRaccoonPaths];
+    }
+  }
   // 模块开关归一化（issue #91）：非法/缺失回 true；旧版「记忆中枢已关闭」（memory.enabled=false）
   // 一次性迁移进 modules.memory.enabled，此后 modules.* 是唯一事实源
   merged.modules = merged.modules && typeof merged.modules === "object" ? merged.modules : {};

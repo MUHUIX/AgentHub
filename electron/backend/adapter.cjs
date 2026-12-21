@@ -32,7 +32,8 @@ const TOOL_REGISTRY = [
   { id: "antigravity", name: "Antigravity", icon: "ph-airplane-tilt", defaultPaths: [".gemini/antigravity/skills", ".gemini/config/skills"] },
   { id: "agents", name: "通用 ~/.agents", icon: "ph-package", defaultPaths: [".agents/skills"] },
   // 新增常用与号池对应内置渠道
-  { id: "raccoon", name: "商汤小浣熊", icon: "ph-cat", defaultPaths: [".box-agent/skills", ".raccoon/skills", "%APPDATA%/office-raccoon/skills"] },
+  // 商汤小浣熊：新版 agentHome 迁到 ~/.office-raccoon/agent（旧版 ~/.box-agent 可能仅剩空壳）
+  { id: "raccoon", name: "商汤小浣熊", icon: "ph-cat", defaultPaths: [".office-raccoon/agent/skills", ".box-agent/skills", ".raccoon/skills", "%APPDATA%/office-raccoon/skills"] },
   { id: "autoclaw", name: "AutoClaw", icon: "ph-paw-print", defaultPaths: [".autoclaw/skills", "%APPDATA%/AutoClaw/skills", "%LOCALAPPDATA%/Programs/AutoClaw/skills"] },
   { id: "autoclaw_intl", name: "AutoClaw 国际版", icon: "ph-globe", defaultPaths: [".autoclaw-intl/skills", "%APPDATA%/AutoClaw-intl/skills"] },
   { id: "qoder", name: "Qoder CN", icon: "ph-command", defaultPaths: [".qoder/skills", "%APPDATA%/Qoder/skills"] },
@@ -43,7 +44,7 @@ const TOOL_REGISTRY = [
 // 社区常见 agent 技能目录探测表：只只读探测，用户确认添加才写进配置。
 // 路径支持 ~（用户目录）与 %APPDATA% / %LOCALAPPDATA% 前缀。路径是"社区常见"，不保证都准，命中即建议、用户可改
 const KNOWN_AGENTS = [
-  { suggestId: "raccoon", name: "商汤小浣熊", icon: "ph-cat", hitPaths: [".box-agent/skills", ".raccoon/skills", "%APPDATA%/office-raccoon/skills"] },
+  { suggestId: "raccoon", name: "商汤小浣熊", icon: "ph-cat", hitPaths: [".office-raccoon/agent/skills", ".box-agent/skills", ".raccoon/skills", "%APPDATA%/office-raccoon/skills"] },
   { suggestId: "autoclaw", name: "AutoClaw", icon: "ph-paw-print", hitPaths: [".autoclaw/skills", "%APPDATA%/AutoClaw/skills", "%LOCALAPPDATA%/Programs/AutoClaw/skills"] },
   { suggestId: "autoclaw_intl", name: "AutoClaw 国际版", icon: "ph-globe", hitPaths: [".autoclaw-intl/skills", "%APPDATA%/AutoClaw-intl/skills"] },
   { suggestId: "qoder", name: "Qoder CN", icon: "ph-command", hitPaths: [".qoder/skills", "%APPDATA%/Qoder/skills"] },

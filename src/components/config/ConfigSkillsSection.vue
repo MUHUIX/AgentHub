@@ -37,7 +37,7 @@ const dailyChecking = ref(false);
 
 // ---- 预置推荐渠道列表（支持一键快速开启） ----
 const PRESET_CHANNELS = [
-  { id: "raccoon", name: "商汤小浣熊", paths: [".box-agent/skills", ".raccoon/skills", "%APPDATA%/office-raccoon/skills"], desc: "SenseChat 小浣熊助手 (~/.box-agent/skills)" },
+  { id: "raccoon", name: "商汤小浣熊", paths: [".office-raccoon/agent/skills", ".box-agent/skills", ".raccoon/skills", "%APPDATA%/office-raccoon/skills"], desc: "SenseChat 小浣熊助手 (~/.office-raccoon/agent/skills / ~/.box-agent/skills)" },
   { id: "autoclaw", name: "AutoClaw", paths: [".autoclaw/skills", "%APPDATA%/AutoClaw/skills", "%LOCALAPPDATA%/Programs/AutoClaw/skills"], desc: "AutoClaw 自动化助手 (~/.autoclaw/skills)" },
   { id: "autoclaw_intl", name: "AutoClaw 国际版", paths: [".autoclaw-intl/skills", "%APPDATA%/AutoClaw-intl/skills"], desc: "AutoClaw 全球区部署" },
   { id: "qoder", name: "Qoder CN", paths: [".qoder/skills", "%APPDATA%/Qoder/skills"], desc: "Qoder 国内版编程助手 (~/.qoder/skills)" },
