@@ -71,8 +71,10 @@ const NAMED = [
   ["gateway/src/index.cjs", 0, "Provider transport only"],
   ["electron/backend/plugin-updater.cjs", 9, "顶层 require"],
   ["electron/backend/extensions/package.cjs", 132, "verifyManifest"],
-  ["electron/backend/extensions/manifest.cjs", 149, "platforms"],
-  ["electron/backend/localgw/services.cjs", 15, "未就绪"],
+  // 这两个文件都是持续改动的热点：v2.11.0 各加 1 行把 platforms 顶到 :150、未就绪顶到 :16。
+  // 按上方约定改为只守语义（0 = 全文存在即可），避免每次加行都要来修这张表造成 CI 假红。
+  ["electron/backend/extensions/manifest.cjs", 0, "platforms"],
+  ["electron/backend/localgw/services.cjs", 0, "未就绪"],
   // config.cjs 是每个板块都在改的热点文件，锁行号只会反复假红（本轮加 streamIdle/allowSqueeze
   // 又把 :716 顶到 :726）。同 gateway/src/index.cjs、services.cjs 的处理：行号填 0 = 只守「语义还在」。
   ["electron/backend/localgw/config.cjs", 0, "ensureSecret"],
