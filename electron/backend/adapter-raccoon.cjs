@@ -9,7 +9,8 @@
  * ============================================================
  */
 // 商汤小浣熊数据源适配器
-// 权威数据源：~/.box-agent/sessions/<sessionId>/session.jsonl（逐事件 JSONL 流）
+// 权威数据源：~/.office-raccoon/agent/sessions/<sessionId>/session.jsonl（新版）
+//            或 ~/.box-agent/sessions/<sessionId>/session.jsonl（旧版），逐事件 JSONL 流
 // 设备标识：%APPDATA%\office-raccoon\desktop-device-identity.json 的 clientDeviceId
 // 配对键：每个模型请求 = 一对事件，(turn, step) 唯一配对
 //   - request/header    → data.{turn, step, header.config.model}
@@ -29,9 +30,12 @@ function homeDir() {
   return process.env.USERPROFILE || process.env.HOME || ".";
 }
 
-/** 数据目录（默认 ~/.box-agent） */
-function defaultDir() {
-  return path.join(homeDir(), ".box-agent");
+/** 数据目录候选（新版优先）：新版小浣熊把会话放在 ~/.office-raccoon/agent，旧版在 ~/.box-agent */
+function candidateDirs() {
+  return [
+    path.join(homeDir(), ".office-raccoon", "agent"),
+    path.join(homeDir(), ".box-agent"),
+  ];
 }
 
 /** 会话日志目录 */
@@ -46,8 +50,16 @@ function deviceIdentityFile() {
 }
 
 function detect() {
-  const dir = defaultDir();
-  return fs.existsSync(dir) ? dir : null;
+  const candidates = candidateDirs();
+  // 优先返回真正含 sessions 的目录：避免旧版空壳 ~/.box-agent 挡住新版数据
+  for (const dir of candidates) {
+    if (validate(dir)) return dir;
+  }
+  // 目录存在但还没有会话：返回首个存在项，供健康检查展示「已探测但不可读」
+  for (const dir of candidates) {
+    if (fs.existsSync(dir)) return dir;
+  }
+  return null;
 }
 
 function validate(dir) {
