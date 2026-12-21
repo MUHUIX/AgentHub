@@ -70,7 +70,9 @@ const NAMED = [
   ["gateway/src/index.cjs", 0, "resumeEnabled"],
   ["gateway/src/index.cjs", 0, "Provider transport only"],
   ["electron/backend/plugin-updater.cjs", 9, "顶层 require"],
-  ["electron/backend/extensions/package.cjs", 132, "verifyManifest"],
+  // extensions/package.cjs 随签名包校验与解包路径持续改动（v2.11.1 的性能改造把 :132 顶走），
+  // 按上方热点文件约定改为只守语义（0 = 全文存在即可），避免每次改包校验都要来修这张表。
+  ["electron/backend/extensions/package.cjs", 0, "verifyManifest"],
   // 这两个文件都是持续改动的热点：v2.11.0 各加 1 行把 platforms 顶到 :150、未就绪顶到 :16。
   // 按上方约定改为只守语义（0 = 全文存在即可），避免每次加行都要来修这张表造成 CI 假红。
   ["electron/backend/extensions/manifest.cjs", 0, "platforms"],

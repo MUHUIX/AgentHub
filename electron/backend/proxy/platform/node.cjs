@@ -21,7 +21,8 @@
 let redact = (s) => String(s);
 try { redact = require("../redact.cjs").redact; } catch { /* redact 不可用时原样输出 */ }
 
-const FETCH_TIMEOUT_MS = 30 * 1000;            // 与桌面实现同一默认值
+const FETCH_TIMEOUT_MS = 30 * 1000;            // 与桌面实现同一默认值：无首包/无新数据的空闲超时
+const FETCH_TOTAL_TIMEOUT_MS = 15 * 60 * 1000; // 单次请求总时长上限（与桌面一致）
 const MAX_BINARY_BYTES = 200 * 1024 * 1024;    // 与插件包上限一致
 
 /** 关掉本次调用建的代理连接池（更新器是小流量，不做 LRU 缓存） */
@@ -49,6 +50,7 @@ function describeChain(error) {
  * 两条判据都落空 → 这里显式补齐（桌面实现不经此函数，行为完全不变）。
  */
 function normalizeFetchError(cause, timeoutMs) {
+  if (cause && cause.networkLike) return cause;
   const name = String((cause && cause.name) || "");
   if (name === "AbortError" || name === "TimeoutError") {
     return Object.assign(new Error(`插件源请求超时（${Math.round(timeoutMs / 1000)} 秒）`), { networkLike: true, cause });
@@ -134,6 +136,7 @@ module.exports = {
   async fetchBinary(url, opts = {}) {
     const maxBytes = Number(opts.maxBytes) > 0 ? Number(opts.maxBytes) : MAX_BINARY_BYTES;
     const timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : FETCH_TIMEOUT_MS;
+    const totalTimeoutMs = Number(opts.totalTimeoutMs) > 0 ? Number(opts.totalTimeoutMs) : FETCH_TOTAL_TIMEOUT_MS;
     const rule = String(opts.proxyRule || "").trim();
     // 延迟 require：容器由 gateway/package.json 提供 undici，桌面由根 package.json 提供；
     // 顶层 require 会让「没装 undici」的安装包在启动期就崩（与 netproxy.agentFor 同一理由）
@@ -154,40 +157,65 @@ module.exports = {
       }
       dispatcher = new Ctor(rule);
     }
+    const controller = new AbortController();
+    let idleTimer = null, totalTimer = null;
+    const armIdle = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => controller.abort(Object.assign(new Error("插件源请求超时"), { networkLike: true })), timeoutMs);
+    };
+    const report = (received, total) => {
+      if (typeof opts.onProgress !== "function") return;
+      try { opts.onProgress({ received, total }); } catch { /* 进度回调失败不影响下载 */ }
+    };
     let response;
     try {
-      response = await undiciFetch(url, {
-        method: "GET",
-        redirect: "follow",
-        dispatcher: dispatcher || undefined,
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-    } catch (cause) {
-      await closeDispatcher(dispatcher);
-      throw normalizeFetchError(cause, timeoutMs);
-    }
-    try {
+      totalTimer = setTimeout(() => controller.abort(Object.assign(new Error("插件源请求超时（下载总时长超过上限）"), { networkLike: true })), totalTimeoutMs);
+      armIdle();
+      try {
+        response = await undiciFetch(url, {
+          method: "GET",
+          redirect: "follow",
+          dispatcher: dispatcher || undefined,
+          signal: controller.signal,
+        });
+      } catch (cause) {
+        throw normalizeFetchError(cause, timeoutMs);
+      }
       if (response.status < 200 || response.status >= 300) {
         try { await response.body?.cancel(); } catch { /* 已消费 */ }
         throw Object.assign(new Error(`插件源返回 HTTP ${response.status}`), { httpStatus: response.status });
       }
+      const length = Number(response.headers.get("content-length") || 0);
+      const total = Number.isFinite(length) && length > 0 ? length : 0;
       const chunks = [];
       let size = 0;
+      armIdle();
+      report(0, total);
       const body = response.body;
       if (body && typeof body[Symbol.asyncIterator] === "function") {
-        for await (const chunk of body) {
-          const piece = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-          size += piece.length;
-          if (size > maxBytes) throw new Error("插件源响应超过大小限制");
-          chunks.push(piece);
+        try {
+          for await (const chunk of body) {
+            const piece = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            size += piece.length;
+            if (size > maxBytes) throw Object.assign(new Error("插件源响应超过大小限制"), { code: "ERR_RESPONSE_TOO_LARGE" });
+            chunks.push(piece);
+            armIdle();
+            report(size, total);
+          }
+        } catch (cause) {
+          if (cause && (cause.code === "ERR_RESPONSE_TOO_LARGE" || cause.networkLike)) throw cause;
+          throw normalizeFetchError(cause, timeoutMs);
         }
       } else {
         const buffer = Buffer.from(await response.arrayBuffer());
         if (buffer.length > maxBytes) throw new Error("插件源响应超过大小限制");
+        report(buffer.length, total || buffer.length);
         return buffer;
       }
-      return Buffer.concat(chunks);
+      return Buffer.concat(chunks, size);
     } finally {
+      if (idleTimer) clearTimeout(idleTimer);
+      if (totalTimer) clearTimeout(totalTimer);
       await closeDispatcher(dispatcher);
     }
   },

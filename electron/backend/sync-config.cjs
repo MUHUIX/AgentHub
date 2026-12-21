@@ -279,11 +279,16 @@ function defaultConfig() {
       { source: "doubao", enabled: true, dataDir: null },
       // 豆包工作（DoubaoWork 办公版，与「豆包」是两个独立软件、各自渠道）：同为纯本地监听。
       { source: "doubao-work", enabled: true, dataDir: null },
+      // 玻尔·科学空间（bohrium / scix 桌面端，SciMaster）：权威数据 ~/.bohrium/brain.db。
+      // 默认启用——装了就采，没装则 detect() 返回 null、同步自动跳过（与 minimax / 豆包同款判定）。
+      // 必须登记在默认配置里：loadConfig 的 sources 以本表为主干映射（磁盘配置只覆盖同名源），
+      // 漏登记会让该源永远进不了 cfg.sources（顶栏可见却 enabled 恒 false，配置页开关/一键启用点了没反应）。
+      { source: "bohr", enabled: true, dataDir: null },
     ],
     // 工具栏切换项显隐与排序：默认全部显示，顺序即下方 order。
     // initialized=false 表示首次启动尚未自动探测，loadConfig 会据本机数据源自动开启。
     sourceVisibility: {
-      order: ["zcode", "raccoon", "mimo", "codex", "dsh", "workbuddy", "workbuddy-ai", "reasonix", "codebuddy", "qoder", "qoder-cn", "antigravity", "antigravity-ide", "antigravity-legacy", "trae", "trae-cn", "trae-solo", "trae-solo-cn", "opensquilla", "grok", "autoclaw", "loomy", "minimax", "doubao", "doubao-work"],
+      order: ["zcode", "raccoon", "mimo", "codex", "dsh", "workbuddy", "workbuddy-ai", "reasonix", "codebuddy", "qoder", "qoder-cn", "antigravity", "antigravity-ide", "antigravity-legacy", "trae", "trae-cn", "trae-solo", "trae-solo-cn", "opensquilla", "grok", "autoclaw", "loomy", "minimax", "doubao", "doubao-work", "bohr"],
       hidden: [],
       initialized: false,
     },

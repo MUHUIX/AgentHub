@@ -104,6 +104,7 @@ function readRows(dbFile) {
       FROM events
       WHERE type = 'model/call-end'
         AND json_extract(data, '$.data.usage.totalTokens') IS NOT NULL
+      ORDER BY session_id ASC, seq ASC
     `).all();
   } finally {
     conn.close();
@@ -131,7 +132,7 @@ function readWithWalFallback(dir) {
   }
 }
 
-/** usage 对象 → 四桶（缺字段按 0），玻尔无 cacheWrite/reasoning 故恒 0 */
+/** usage 对象 → 三桶（缺字段按 0），玻尔无 cacheWrite/reasoning 故恒 0 */
 function bucketFromUsage(usage) {
   const input = Number(usage.inputTokens) || 0;
   const output = Number(usage.outputTokens) || 0;
@@ -143,20 +144,37 @@ function bucketFromUsage(usage) {
  * 增量抽取：玻尔没有官方结算账本，只有 events 流水。按（会话 × 本地日 × provider × model）
  * 聚合为桶，再建为记录。since 语义：会话日桶用「日 ≥ since 前一天」宽松回扫，避免
  * 跨午夜会话把锚点卡死；重复桶靠幂等 id 入库覆盖（同键 INSERT OR REPLACE、远端合并取大）。
- * provider/model：玻尔 model/call-end 事件本身不含 provider/model，须回取同会话最近的
- * model/selection / request/context / request/header 路由事件（与 DSH 同款会话级路由）。
+ * provider/model：玻尔 model/call-end 事件本身不含 provider/model，须回取同会话的路由事件
+ * （model/selection / request/context / request/header），按 seq 逐条生效——每条 call-end
+ * 取「它之前最近的一条路由」，会话中途切模型时历史调用仍归当时的模型。
+ * 注意：session/title-llm-request 的 data.route 是标题生成模型（实测 provider=scix,
+ * model=title），不是会话模型，必须剔除；否则只有首轮/末尾无后续请求的会话会被整个
+ * 误归到 model=title 名下（实测本机 9 个会话里 6 个如此）。
  */
 function extract(dir, deviceId, deviceName, since) {
   if (!validate(dir)) throw new Error(`未找到玻尔·科学空间数据（brain.db 不存在）：${dir}`);
 
   const rows = readWithWalFallback(dir);
 
-  // 会话级当前路由：玻尔在请求发起/切模型时落 model/selection 等，之后持续生效（同 DSH）。
-  // 这里再扫一次同库取路由事件——玻尔库小（本机实测 ~2MB），全表 GROUP BY 成本可忽略。
-  const route = buildSessionRoutes(dir);
+  // 路由事件（已排除标题生成请求）按会话分组，组内按 seq 升序。
+  const routesBySession = new Map();
+  for (const r of readRouteEvents(dir)) {
+    const provider = r.provider || r.h_provider;
+    const model = r.model || r.h_model;
+    if (!provider) continue;
+    const sid = String(r.session_id || "");
+    if (!sid) continue;
+    let list = routesBySession.get(sid);
+    if (!list) { list = []; routesBySession.set(sid, list); }
+    list.push({ seq: Number(r.seq) || 0, provider, model: model || "unknown" });
+  }
 
   // 聚合桶：key = session_id|day|provider|model
   const buckets = new Map();
+  let curSession = null;
+  let routeList = [];
+  let routePos = 0;
+  let routeNow = null;
   for (const row of rows) {
     const timeMs = Number(row.time_ms);
     if (!Number.isFinite(timeMs) || timeMs <= 0) continue;
@@ -172,10 +190,23 @@ function extract(dir, deviceId, deviceName, since) {
     if (b.input + b.output + b.cacheRead === 0) continue;
 
     const sessionId = String(row.session_id || "unknown");
-    // 路由回取：优先该 session_id 的最近路由；无则 provider=scix 兜底（玻尔官方 provider）
-    const r = route.get(sessionId);
-    const provider = (r && r.provider) || "scix";
-    const model = (r && r.model) || "unknown";
+    // 行按 session_id, seq 升序：会话切换时重置路由游标，推进到「seq ≤ 本条 call-end」的最后一条路由。
+    if (sessionId !== curSession) {
+      curSession = sessionId;
+      routeList = routesBySession.get(sessionId) || [];
+      routePos = 0;
+      routeNow = null;
+    }
+    const seq = Number(row.seq) || 0;
+    while (routePos < routeList.length && routeList[routePos].seq <= seq) {
+      routeNow = routeList[routePos];
+      routePos++;
+    }
+    // 兜底：该会话完全没有路由事件 → provider=scix（玻尔官方 provider）；
+    // 有路由但本条 call-end 早于首条路由（异常数据）→ 取会话末条，避免整会话掉到 unknown。
+    const effective = routeNow || (routeList.length ? routeList[routeList.length - 1] : null);
+    const provider = (effective && effective.provider) || "scix";
+    const model = (effective && effective.model) || "unknown";
 
     const key = `${sessionId}\u0000${day}\u0000${provider}\u0000${model}`;
     let acc = buckets.get(key);
@@ -186,7 +217,7 @@ function extract(dir, deviceId, deviceName, since) {
     acc.input += b.input;
     acc.output += b.output;
     acc.cacheRead += b.cacheRead;
-    acc.lastSeq = Math.max(acc.lastSeq, Number(row.seq) || 0);
+    acc.lastSeq = Math.max(acc.lastSeq, seq);
   }
 
   const minDay = since > 0 ? localDateStr(since - 86400000) : "";
@@ -196,13 +227,16 @@ function extract(dir, deviceId, deviceName, since) {
     const startedAt = localDayStart(acc.day);
     if (startedAt === null) continue;
     const modelId = normalizeModel(acc.model || "unknown");
+    // 供应商：沿用 ZCode 的模型前缀推断（kimi → Moonshot 等）；未命中归渠道名「玻尔科学」，
+    // 不显示成「未知供应商:scix」（同 WorkBuddy 的处理）。
+    const pid = providerName(acc.provider, modelId);
     // 归一化：玻尔 inputTokens 不含缓存读，补入 cacheRead 以对齐缓存命中率分母（同 DSH 通道2）
     out.push({
       id: `${deviceId}:bohr:${acc.sessionId}:${acc.day}:${acc.provider}:${acc.model}`,
       deviceId,
       deviceName,
       source: ID,
-      providerId: providerName(acc.provider, modelId),
+      providerId: pid.startsWith("未知供应商") ? NAME : pid,
       modelId,
       sessionId: acc.sessionId,
       inputTokens: acc.input + acc.cacheRead,
@@ -249,33 +283,21 @@ function queryRows(dir, sql) {
   }
 }
 
-/** 扫描路由事件，返回 session_id → { provider, model } 的最近路由。
- *  玻尔 model/call-end 不带 provider/model，须回取同会话最近的 model/selection /
- *  request/context / request/header 路由事件（与 DSH 同款会话级路由）。
- *  按 seq 升序逐行覆盖 → 会话末尾路由即最终 provider/model。 */
-function buildSessionRoutes(dir) {
-  const map = new Map();
-  const rows = queryRows(dir, `
-    SELECT session_id,
+/** 读取会话路由事件（按会话 + seq 升序）：model/selection / request/context / request/header。
+ *  玻尔 model/call-end 不带 provider/model，须回取同会话的路由事件（与 DSH 同款会话级路由）。
+ *  不含 session/title-llm-request：它的 data.route 是标题生成调用的模型（model=title），
+ *  不是会话模型，纳入会把会话路由污染成 title。 */
+function readRouteEvents(dir) {
+  return queryRows(dir, `
+    SELECT session_id, seq,
            json_extract(data, '$.data.provider')                 AS provider,
            json_extract(data, '$.data.model')                    AS model,
            json_extract(data, '$.data.header.config.provider')   AS h_provider,
-           json_extract(data, '$.data.header.config.model')      AS h_model,
-           json_extract(data, '$.data.route.provider')           AS r_provider,
-           json_extract(data, '$.data.route.model')              AS r_model
+           json_extract(data, '$.data.header.config.model')      AS h_model
     FROM events
-    WHERE type IN ('model/selection','request/context','request/header','session/title-llm-request')
-    ORDER BY seq ASC
+    WHERE type IN ('model/selection','request/context','request/header')
+    ORDER BY session_id ASC, seq ASC
   `);
-  for (const row of rows) {
-    const provider = row.provider || row.h_provider || row.r_provider;
-    const model = row.model || row.h_model || row.r_model;
-    if (!provider) continue;
-    const sid = String(row.session_id || "");
-    if (!sid) continue;
-    map.set(sid, { provider, model: model || "unknown" });
-  }
-  return map;
 }
 
 module.exports = { id: ID, name: NAME, detect, validate, getDeviceId, extract };

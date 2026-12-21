@@ -995,7 +995,8 @@ async function install(zipPath) {
     // 全新安装 = 装完即用：签名声明内的权限与渠道在下面一次性授权，安装后直接启用并启动，
     // 用户不再需要先去开关一次才能看到执行来源。更新保持用户原有的启停选择。
     const wasEnabled = hadOld ? !!pluginState(m.id).enabled : true;
-    if (wasRunning) { await stop(m.id); await sleep(600); }
+    // stop() 已等待子进程退出；这里只留一个很短的句柄释放窗口，替换时的 EPERM/EBUSY 由 renameRetry 继续覆盖。
+    if (wasRunning) { await stop(m.id); await sleep(120); }
 
     fs.mkdirSync(pluginsRoot(), { recursive: true });
     transaction = new ActivationTransaction({ root: path.dirname(root), id: m.id, stageDir: root, priorEnabled: wasEnabled });
@@ -1126,8 +1127,9 @@ async function uninstall(id) {
   const dir = pluginDir(id);
   try {
     if (fs.existsSync(dir)) {
-      // stop 是异步收尾，Windows 下 .node/DLL 可能还被加载器占着，先让出卸载窗口（同 install 的做法）
-      await sleep(600);
+      // stop 是异步收尾，Windows 下 .node/DLL 可能还被加载器占着，先让出卸载窗口（同 install 的做法）；
+      // 随后的 renameRetry 会在文件仍被占用时继续重试。
+      await sleep(120);
       // 垃圾桶必须放成点前缀的同级目录：scan 只走非点开头目录（否则半删的残留 manifest
       // 会被扫成第二个同 id 插件），cleanupStale 按 `.removed-` 前缀在下次启动清掉。
       // 旧写法 `dir + ".removed-…"` 既不在扫描盲区、也永远匹配不上清理前缀。

@@ -56,6 +56,28 @@ async function loadUpdateStatus() {
   }
 }
 
+function formatProgressBytes(bytes: number) {
+  const value = Math.max(0, Number(bytes) || 0);
+  if (value >= 1024 * 1024) return `${(value / 1024 / 1024).toFixed(1)}MB`;
+  if (value >= 1024) return `${Math.round(value / 1024)}KB`;
+  return `${value}B`;
+}
+
+const applyProgressText = computed(() => {
+  const status = updateStatus.value;
+  const current = status?.current;
+  if (!status || !current) return "";
+  if (status.state === "downloading") {
+    const received = Number(current.receivedBytes) || 0;
+    const total = Number(current.totalBytes) || 0;
+    if (total > 0) return `正在下载 ${current.id} ${Math.min(100, Math.round((received / total) * 100))}%（${formatProgressBytes(received)} / ${formatProgressBytes(total)}）`;
+    if (received > 0) return `正在下载 ${current.id}（已接收 ${formatProgressBytes(received)}）`;
+    return `正在连接更新源下载 ${current.id}…`;
+  }
+  if (status.state === "installing") return `下载完成，正在校验并安装 ${current.id}…`;
+  return "";
+});
+
 async function onCheckUpdate() {
   if (busy.value) return;
   busy.value = "check-update";
@@ -82,12 +104,17 @@ async function onApplyUpdate() {
   busy.value = "apply-update";
   try {
     const r = await api.pluginUpdateApply();
+    const rows = Array.isArray(r.results) ? r.results : [];
+    const failed = rows.filter((row) => !row.ok);
     if (!r.ok) {
-      ElMessage.error(r.message || "更新失败");
+      ElMessage.error(r.message || failed.map((row) => `${row.id}: ${row.message || "失败"}`).join("；") || "更新失败");
+      await refresh();
+      await app.refreshPlugins();
+      await loadUpdateStatus();
+      await loadCatalog();
       return;
     }
-    const done = (r.results || []).filter((row) => row.ok);
-    const failed = (r.results || []).filter((row) => !row.ok);
+    const done = rows.filter((row) => row.ok);
     if (done.length) ElMessage.success(`已安装 / 更新 ${done.length} 个插件`);
     if (failed.length) ElMessage.warning(failed.map((row) => `${row.id}: ${row.message}`).join("；"));
     await refresh();
@@ -121,12 +148,17 @@ async function onInstallOne(id: string) {
   busy.value = "apply-" + id;
   try {
     const r = await api.pluginUpdateApply([id]);
+    const rows = Array.isArray(r.results) ? r.results : [];
+    const failed = rows.filter((row) => !row.ok);
     if (!r.ok) {
-      ElMessage.error(r.message || "安装失败");
+      ElMessage.error(r.message || failed.map((row) => row.message || "失败").join("；") || "安装失败");
+      await refresh();
+      await app.refreshPlugins();
+      await loadUpdateStatus();
+      await loadCatalog();
       return;
     }
-    const done = (r.results || []).filter((row) => row.ok);
-    const failed = (r.results || []).filter((row) => !row.ok);
+    const done = rows.filter((row) => row.ok);
     if (done.length) ElMessage.success(`已安装 / 更新 ${done.length} 个插件`);
     if (failed.length) ElMessage.warning(failed.map((row) => `${row.id}: ${row.message || "失败"}`).join("；"));
     await refresh();
@@ -451,7 +483,7 @@ onBeforeUnmount(() => {
         </div>
         <div class="sf-status-body">
           <div class="sf-title">正在下载并安装插件更新…</div>
-          <div class="sf-sub">部署完成后将自动重启受影响插件的后台进程</div>
+          <div class="sf-sub">{{ applyProgressText || "部署完成后将自动重启受影响插件的后台进程" }}</div>
         </div>
         <div class="sf-mini-progress">
           <span class="sf-progress-bar"></span>

@@ -22,7 +22,11 @@ const oplog = require("./proxy/oplog.cjs");
 const DEFAULT_FEED = "https://github.com/UltimateREN/AgentHub_skill/releases/latest/download/plugin-index.json";
 const FIRST_CHECK_DELAY_MS = 90 * 1000;      // 启动一分半后再查，避开启动高峰
 const CHECK_INTERVAL_MS = 60 * 60 * 1000;    // 跟随主程序的自动检查间隔
-const FETCH_TIMEOUT_MS = 30 * 1000;
+const FETCH_TIMEOUT_MS = 15 * 1000;            // 清单等小请求：无新数据的空闲超时
+const FETCH_TOTAL_TIMEOUT_MS = 60 * 1000;      // 清单等小请求的总时长上限
+const DOWNLOAD_IDLE_TIMEOUT_MS = 30 * 1000;    // 插件包下载：连续 30 秒没有收到新数据才算超时
+const DOWNLOAD_TOTAL_TIMEOUT_MS = 15 * 60 * 1000;
+const PROGRESS_INTERVAL_MS = 160;
 const MAX_INDEX_BYTES = 512 * 1024;
 const MAX_PACKAGE_BYTES = 200 * 1024 * 1024;
 const PROXY_ENV_KEYS = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"];
@@ -121,7 +125,7 @@ function autoApplyAllowed() {
 function isNetworkError(error) {
   if (error && error.networkLike) return true;   // 容器实现（undici）显式标注的传输类错误
   const text = String((error && error.message) || error || "");
-  return /net::ERR_|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ERR_PROXY|socket hang up|请求超时/i.test(text);
+  return /net::ERR_|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ERR_PROXY|socket hang up|请求超时|aborted|abort error/i.test(text);
 }
 
 // ===== 状态：上次成功的代理要记住，下次直接排前面 =====
@@ -141,8 +145,11 @@ function saveState(patch) {
     fs.renameSync(temp, stateFile());
   } catch { /* 状态写不进去不影响更新流程 */ }
 }
+let preferredProxy = "";
 function rememberProxy(rule) {
-  if (!rule || loadState().lastGoodProxy === rule) return;
+  if (!rule) return;
+  preferredProxy = rule;
+  if (loadState().lastGoodProxy === rule) return;
   saveState({ lastGoodProxy: rule });
 }
 
@@ -152,40 +159,60 @@ function normalizeProxy(value) {
   return /^(https?|socks5?):\/\//i.test(text) ? text : "";
 }
 
-/** 候选顺序：环境变量 → 上次成功的 → 本机在监听的常见端口（容器形态这一项是空集） */
-async function proxyCandidates() {
+/** 无需探测本机端口就能直接尝试的候选：上次成功的 → 环境变量。 */
+function knownProxyCandidates() {
   const list = [];
+  const remembered = normalizeProxy(preferredProxy || loadState().lastGoodProxy);
+  if (remembered) list.push(remembered);
   for (const key of PROXY_ENV_KEYS) {
     const rule = normalizeProxy(process.env[key]);
     if (rule) list.push(rule);
   }
-  const remembered = normalizeProxy(loadState().lastGoodProxy);
-  if (remembered) list.push(remembered);
-  for (const rule of await platform.localProxyCandidates()) list.push(rule);
   return [...new Set(list)];
 }
 
 /**
- * 拉一个 URL。先走系统代理（Windows 的 IE 设置 / macOS 网络设置都认这个），
- * 失败再按候选逐个试；同一个代理给一次重试，网络抖动不至于直接判死。
+ * 拉一个 URL。先用已知候选（上次成功的 → 环境变量），再探测本机在监听的代理端口，
+ * 最后回退系统代理(null)；每个候选只给一次机会，避免慢网络下的整轮重复等待。
+ * 单次请求的空闲/总时长超时由平台 fetchBinary 负责，并在下载期间回传进度。
  * HTTP 4xx/5xx 不换代理，换也解决不了。
  */
-async function fetchWithProxyFallback(url, maxBytes) {
-  const plan = [null, ...(await proxyCandidates())];
+async function fetchWithProxyFallback(url, maxBytes, options = {}) {
+  const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : FETCH_TIMEOUT_MS;
+  const totalTimeoutMs = Number(options.totalTimeoutMs) > 0 ? Number(options.totalTimeoutMs) : FETCH_TOTAL_TIMEOUT_MS;
+  const onProgress = typeof options.onProgress === "function" ? options.onProgress : undefined;
   let lastError = null;
-  for (const rule of plan) {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const buffer = await platform.fetchBinary(url, { maxBytes, timeoutMs: FETCH_TIMEOUT_MS, proxyRule: rule });
-        rememberProxy(rule);
-        return buffer;
-      } catch (error) {
-        lastError = error;
-        if (error.httpStatus || !isNetworkError(error)) throw error;
-      }
+  const tried = new Set();
+  const attempt = async rule => {
+    try {
+      const buffer = await platform.fetchBinary(url, { maxBytes, timeoutMs, totalTimeoutMs, proxyRule: rule, onProgress });
+      rememberProxy(rule);
+      return { buffer };
+    } catch (error) {
+      lastError = error;
+      if (error.httpStatus || !isNetworkError(error)) throw error;
+      return null;
     }
+  };
+  const tryEach = async rules => {
+    for (const rule of rules) {
+      if (tried.has(rule)) continue;
+      tried.add(rule);
+      const result = await attempt(rule);
+      if (result) return result.buffer;
+    }
+    return null;
+  };
+  // 已知代理可用时完全不探测本机端口（本地候选探测最多要等 250ms）。
+  let buffer = await tryEach(knownProxyCandidates());
+  if (buffer) return buffer;
+  buffer = await tryEach(await platform.localProxyCandidates());
+  if (buffer) return buffer;
+  if (!tried.has(null)) {
+    const result = await attempt(null);
+    if (result) return result.buffer;
   }
-  throw lastError || new Error("插件源不可达：直连和本机代理都没有成功");
+  throw lastError || new Error("插件源不可达：系统代理、直连和本机代理都没有成功");
 }
 
 // ===== 清单 =====
@@ -203,7 +230,9 @@ async function fetchIndex({ force = false } = {}) {
   if (inFlightIndex) return inFlightIndex;
   inFlightIndex = (async () => {
     try {
-      const raw = await fetchWithProxyFallback(settings.feedUrl, MAX_INDEX_BYTES);
+      const raw = await fetchWithProxyFallback(settings.feedUrl, MAX_INDEX_BYTES, {
+        timeoutMs: FETCH_TIMEOUT_MS, totalTimeoutMs: FETCH_TOTAL_TIMEOUT_MS,
+      });
       const entries = feed.parseIndex(raw);
       indexCache = { entries, at: Date.now(), feed: settings.feedUrl };
       return entries;
@@ -303,11 +332,15 @@ function cleanupUpdates() {
   }
 }
 
-async function download(entry) {
+async function download(entry, onProgress) {
   const dir = updatesRoot();
   fs.mkdirSync(dir, { recursive: true });
   const file = path.join(dir, `${entry.id}-${entry.version}-${crypto.randomBytes(4).toString("hex")}.zip`);
-  const buffer = await fetchWithProxyFallback(entry.url, MAX_PACKAGE_BYTES);
+  const buffer = await fetchWithProxyFallback(entry.url, MAX_PACKAGE_BYTES, {
+    timeoutMs: DOWNLOAD_IDLE_TIMEOUT_MS,
+    totalTimeoutMs: DOWNLOAD_TOTAL_TIMEOUT_MS,
+    onProgress,
+  });
   const digest = crypto.createHash("sha256").update(buffer).digest("hex");
   if (digest !== entry.sha256) {
     throw new Error(`插件包 sha256 不匹配（期望 ${entry.sha256.slice(0, 12)}…，实际 ${digest.slice(0, 12)}…）`);
@@ -327,10 +360,25 @@ async function download(entry) {
 }
 
 async function installOne(entry) {
-  publish({ state: "downloading", current: { id: entry.id, version: entry.version } });
-  const file = await download(entry);
+  const current = () => ({ id: entry.id, version: entry.version });
+  publish({ state: "downloading", lastError: "", current: current() });
+  let lastProgressAt = 0;
+  const file = await download(entry, ({ received, total }) => {
+    const now = Date.now();
+    if (now - lastProgressAt < PROGRESS_INTERVAL_MS) return;
+    lastProgressAt = now;
+    publish({
+      state: "downloading",
+      current: {
+        ...current(),
+        receivedBytes: Math.max(0, Number(received) || 0),
+        totalBytes: Math.max(0, Number(total) || 0),
+        percent: total > 0 ? Math.min(100, Math.round((received / total) * 100)) : 0,
+      },
+    });
+  });
   try {
-    publish({ state: "installing", current: { id: entry.id, version: entry.version } });
+    publish({ state: "installing", current: current() });
     // 包内 manifest 的签名由 plugin-host 用内置官方公钥校验，sha256 只保证传输完整
     const result = await pluginHost.install(file);
     if (!result.ok) throw new Error(result.message || "安装失败");
@@ -449,6 +497,7 @@ function init(options = {}) {
   ctx = { ...options };
   const saved = loadState();
   const autoApply = autoApplyAllowed();
+  preferredProxy = typeof saved.lastGoodProxy === "string" ? saved.lastGoodProxy : "";
   status = {
     ...idleStatus(),
     autoApply,

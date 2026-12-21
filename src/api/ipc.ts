@@ -925,12 +925,17 @@ export type PluginUpdateStatus = {
   available: PluginUpdateEntry[];
   lastInstalled: { id: string; version: string; updated: boolean; at: number } | null;
   feed: string;
-  current?: { id: string; version: string };
+  current?: {
+    id: string; version: string;
+    receivedBytes?: number;
+    totalBytes?: number;
+    percent?: number;
+  };
 };
 export const pluginUpdateStatus = () =>
   call<{ ok: boolean; status?: PluginUpdateStatus; message?: string }>("plugin_update_status");
 export const pluginUpdateCheck = () =>
-  call<{ ok: boolean; status?: PluginUpdateStatus; message?: string }>("plugin_update_check");
+  call<{ ok: boolean; status?: PluginUpdateStatus; message?: string }>("plugin_update_check", {}, 180_000);
 /** 官方插件全量目录：未安装项也回（带 installable/supported），供「灰显 + 逐条安装」。force 绕缓存重拉。 */
 export type PluginCatalogEntry = {
   id: string;
@@ -964,13 +969,14 @@ export const pluginCatalog = (force = false) =>
     lastCheckAt?: number;
     lastError?: string;
     message?: string;
-  }>("plugin_catalog", { force });
-/** 安装/更新：传 ids = 只装这些（逐条「安装/更新」）；不传 = 装当前自动清单全部（「一键更新」）。 */
+  }>("plugin_catalog", { force }, 180_000);
+/** 安装/更新：传 ids = 只装这些（逐条「安装/更新」）；不传 = 装当前自动清单全部（「一键更新」）。
+ *  大包在慢网络下可能下载数分钟：不设渲染层看门狗，由后端空闲/总时长超时与进度事件兜底。 */
 export const pluginUpdateApply = (ids?: string[]) =>
   call<{ ok: boolean; results?: { ok: boolean; id: string; version?: string; message?: string }[]; message?: string }>(
     "plugin_update_apply",
     ids && ids.length ? { ids } : {},
-    ids && ids.length ? 300_000 : undefined,
+    0,
   );
 export type PluginMarketHistoryEntry = {
   ts: number;
@@ -994,7 +1000,7 @@ export type ScriptPluginEntry = {
 };
 export type ScriptPluginResult = { ok: boolean; updated?: boolean; enabled?: boolean; unchanged?: boolean; entries?: ScriptPluginEntry[]; packages?: ScriptPluginEntry[]; package?: ScriptPluginEntry; warning?: string; hostRestartFailed?: boolean; rolledBack?: boolean; message?: string };
 export const scriptPluginCatalog = (args: { source?: string; query?: string; force?: boolean } = {}) =>
-  call<ScriptPluginResult>("script_plugin_catalog", args, 65_000);
+  call<ScriptPluginResult>("script_plugin_catalog", args, 120_000);
 export const scriptPluginList = () => call<ScriptPluginResult>("script_plugin_list");
 export const scriptPluginInstall = (args: { name?: string; source: string; selector?: string; providers?: string[] }) =>
   call<ScriptPluginResult>("script_plugin_install", args, 0);

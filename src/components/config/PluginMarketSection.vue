@@ -17,7 +17,7 @@
   挂载点由另一 agent 决定（SettingsDialog 加 tab 或侧栏入口）。
 -->
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { ElMessageBox } from "element-plus";
 import { toast as ElMessage } from "../../utils/toast";
 import { useAppStore } from "../../stores/app";
@@ -64,6 +64,38 @@ const SCRIPT_HOST_MISSING_RE = /脚本宿主.*(未安装|尚未安装|不可用|
 const scriptHostMissing = computed(() => SCRIPT_HOST_MISSING_RE.test(scriptError.value));
 const SCRIPT_HOST_ID = "com.agenthub.opencode-host";
 let scriptRequestGeneration = 0;
+const updateEvent = ref<api.PluginUpdateStatus | null>(null);
+let offUpdate: (() => void) | undefined;
+
+function formatProgressBytes(bytes: number) {
+  const value = Math.max(0, Number(bytes) || 0);
+  if (value >= 1024 * 1024) return `${(value / 1024 / 1024).toFixed(1)}MB`;
+  if (value >= 1024) return `${Math.round(value / 1024)}KB`;
+  return `${value}B`;
+}
+
+/** 当前操作对应的下载/安装进度；后台自动更新的进度不混进用户正在等待的按钮。 */
+const installProgress = computed(() => {
+  const status = updateEvent.value;
+  const current = status?.current;
+  if (!status || !current) return "";
+  const expectedId = busy.value.startsWith("apply-")
+    ? busy.value.slice("apply-".length)
+    : busy.value.startsWith("script-") ? SCRIPT_HOST_ID : "";
+  if (!expectedId || current.id !== expectedId) return "";
+  if (status.state === "downloading") {
+    const received = Number(current.receivedBytes) || 0;
+    const total = Number(current.totalBytes) || 0;
+    if (total > 0) {
+      const percent = Math.min(100, Math.round((received / total) * 100));
+      return `正在下载 ${current.id} ${percent}%（${formatProgressBytes(received)} / ${formatProgressBytes(total)}）`;
+    }
+    if (received > 0) return `正在下载 ${current.id}（已接收 ${formatProgressBytes(received)}）`;
+    return `正在连接更新源下载 ${current.id}…`;
+  }
+  if (status.state === "installing") return `下载完成，正在校验并安装 ${current.id}…`;
+  return "";
+});
 
 /** 聚合索引按来源筛选；缺失 source 的旧条目归入官方源以保持兼容。 */
 const sources = [
@@ -178,14 +210,22 @@ async function ensureScriptHost() {
     throw new Error(String(host.reason || "OpenCode 脚本宿主的已安装文件已损坏，请先在插件设置中卸载后重试"));
   }
   if (!host) {
-    const catalog = await api.pluginCatalog(true);
-    const entry = catalog.entries?.find(item => item.id === SCRIPT_HOST_ID);
+    // 先吃目录缓存；只有缓存里确实没有可装条目时才强制刷新网络，避免每次安装都多等一轮目录请求。
+    let catalog = await api.pluginCatalog(false);
+    let entry = catalog.entries?.find(item => item.id === SCRIPT_HOST_ID);
+    if (!catalog.ok || !entry || !entry.installable) {
+      catalog = await api.pluginCatalog(true);
+      entry = catalog.entries?.find(item => item.id === SCRIPT_HOST_ID);
+    }
     if (!catalog.ok || !entry || !entry.installable) {
       throw new Error("官方插件目录尚未提供此平台可安装的 OpenCode 脚本宿主；请先更新 AgentHub 插件目录");
     }
     const applied = await api.pluginUpdateApply([SCRIPT_HOST_ID]);
     const installedResult = applied.results?.find(item => item.id === SCRIPT_HOST_ID && item.ok);
-    if (!applied.ok || !installedResult) throw new Error(applied.message || "安装官方 OpenCode 脚本宿主失败");
+    const failure = applied.results?.find(item => item.id === SCRIPT_HOST_ID && !item.ok);
+    if (!applied.ok || !installedResult) {
+      throw new Error(applied.message || failure?.message || "安装官方 OpenCode 脚本宿主失败");
+    }
     installed = await api.pluginList();
     host = Array.isArray(installed) ? installed.find(item => item.id === SCRIPT_HOST_ID) : undefined;
   }
@@ -321,13 +361,13 @@ async function onInstallOne(id: string) {
       // 读取失败时继续让后端完成安装；后端仍会保留已有插件的状态。
     }
     const r = await api.pluginUpdateApply([id]);
+    const rows = Array.isArray(r.results) ? r.results : [];
+    const failed = rows.filter((row) => !row.ok);
     if (!r.ok) {
-      ElMessage.error(r.message || "安装失败");
+      ElMessage.error(r.message || failed.map((row) => row.message || "失败").join("；") || "安装失败");
       await Promise.all([refreshInstalled(), loadCatalog()]);
       return;
     }
-    const rows = Array.isArray(r.results) ? r.results : [];
-    const failed = rows.filter((row) => !row.ok);
     const applied = rows.find((row) => row.id === id && row.ok);
     if (!applied) {
       ElMessage.warning(failed.length
@@ -370,9 +410,14 @@ async function onInstallOne(id: string) {
       // 后端安装事务已按“新装自动启用、更新保留状态”处理；状态读取失败时不再发一条可能改变旧状态的 toggle。
       ElMessage.success("插件已处理，当前启停状态由宿主保留");
     } else if (!wasInstalled || wasEnabled) {
-      const t = await api.pluginToggle(id, true);
-      if (!t.ok) ElMessage.warning(`已安装，但启用失败：${t.message || "请检查插件状态"}`);
-      else ElMessage.success(wasInstalled ? "插件已更新并保持启用" : "已安装并启用");
+      if (info.enabled && info.running) {
+        // 后端安装完成后已经自动启用并启动，无需再走一次 toggle/握手。
+        ElMessage.success(wasInstalled ? "插件已更新并保持启用" : "已安装并启用");
+      } else {
+        const t = await api.pluginToggle(id, true);
+        if (!t.ok) ElMessage.warning(`已安装，但启用失败：${t.message || "请检查插件状态"}`);
+        else ElMessage.success(wasInstalled ? "插件已更新并保持启用" : "已安装并启用");
+      }
     } else {
       ElMessage.success("插件已更新并保持停用");
     }
@@ -448,7 +493,9 @@ async function onInstallScript(entry: api.ScriptPluginEntry) {
     if (!result.ok) throw new Error(result.message || "脚本插件安装失败");
     if (result.hostRestartFailed) ElMessage.warning(result.warning || "脚本插件已安装，但宿主未能重启");
     else ElMessage.success(result.warning || (updating ? "脚本插件已更新，宿主已重新加载" : "脚本插件已安装，宿主已重新加载"));
-    await Promise.all([refreshScriptPackages(), loadScriptCatalog(true), app.refreshPlugins()]);
+    await Promise.all([refreshScriptPackages(), app.refreshPlugins()]);
+    // 宿主重启后目录缓存为空，目录刷新放到后台，不阻塞安装按钮收尾。
+    void loadScriptCatalog(false);
   } catch (error) { ElMessage.error(String((error as Error).message || error)); }
   finally { busy.value = ""; }
 }
@@ -466,7 +513,8 @@ async function onUninstallScript(pkg: api.ScriptPluginEntry) {
     if (!result.ok) throw new Error(result.message || "脚本插件卸载失败");
     if (result.hostRestartFailed) ElMessage.warning(result.warning || "脚本插件已卸载，但宿主未能重启");
     else ElMessage.success(result.warning || "脚本插件已卸载");
-    await Promise.all([refreshScriptPackages(), loadScriptCatalog(true), app.refreshPlugins()]);
+    await Promise.all([refreshScriptPackages(), app.refreshPlugins()]);
+    void loadScriptCatalog(false);
   } catch (error) { ElMessage.error(String((error as Error).message || error)); }
   finally { busy.value = ""; }
 }
@@ -488,7 +536,8 @@ async function onToggleScript(pkg: api.ScriptPluginEntry) {
     if (!result.ok) throw new Error(result.message || "脚本插件状态更新失败");
     if (result.hostRestartFailed) ElMessage.warning(result.warning || "宿主未能加载目标脚本状态，已尝试回滚");
     else ElMessage.success(retrying ? "脚本插件已重新加载" : enabled ? "脚本插件已启用" : "脚本插件已停用");
-    await Promise.all([refreshScriptPackages(), loadScriptCatalog(true), app.refreshPlugins()]);
+    await Promise.all([refreshScriptPackages(), app.refreshPlugins()]);
+    void loadScriptCatalog(false);
   } catch (error) { ElMessage.error(String((error as Error).message || error)); }
   finally { busy.value = ""; }
 }
@@ -675,7 +724,12 @@ onMounted(() => {
   refreshInstalled();
   refreshScriptPackages();
   loadCatalog();
+  offUpdate = api.onUpdateEvent((payload: unknown) => {
+    const ev = payload as { event?: string; status?: api.PluginUpdateStatus };
+    if (ev?.event === "plugin-update" && ev.status) updateEvent.value = ev.status;
+  });
 });
+onBeforeUnmount(() => { offUpdate?.(); });
 
 watch([activeSource, keyword], (_value, _oldValue, onCleanup) => {
   if (!isScriptSource.value) return;
@@ -706,6 +760,11 @@ watch([activeSource, keyword], (_value, _oldValue, onCleanup) => {
           </select>
         </div>
       </div>
+    </div>
+
+    <div v-if="installProgress" class="pm-install-progress" role="status">
+      <i class="ph ph-spinner-gap is-spinning"></i>
+      <span>{{ installProgress }}</span>
     </div>
 
     <!-- ============ 市场 tab ============ -->
@@ -1116,6 +1175,17 @@ watch([activeSource, keyword], (_value, _oldValue, onCleanup) => {
   gap: 12px;
   padding: 10px 12px;
   border: 1px solid var(--warn);
+  border-radius: var(--r-ctl);
+  color: var(--text-2);
+  font-size: 12px;
+}
+.pm-install-progress {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  margin-bottom: 10px;
+  border: 1px solid var(--line);
   border-radius: var(--r-ctl);
   color: var(--text-2);
   font-size: 12px;

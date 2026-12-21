@@ -26,6 +26,13 @@ function open(buffer) {
     resolve(zip);
   }));
 }
+function openFile(filename) {
+  return new Promise((resolve, reject) => yauzl.open(filename, { lazyEntries: true, autoClose: false, strictFileNames: true, validateEntrySizes: true }, (error, zip) => {
+    if (error) return reject(error);
+    zip.on("error", () => {});
+    resolve(zip);
+  }));
+}
 function entries(zip, limits) {
   return new Promise((resolve, reject) => {
     const result = [], names = new Map();
@@ -68,26 +75,27 @@ function entries(zip, limits) {
   });
 }
 
-function readEntry(zip, entry, maxBytes, expectedHash) {
+function readEntry(zip, entry, maxBytes, expectedHash, { verifyCrc = true } = {}) {
   return new Promise((resolve, reject) => {
     zip.openReadStream(entry, (error, stream) => {
       if (error) return reject(error);
-      const hash = crypto.createHash("sha256"), chunks = [];
+      const hash = typeof expectedHash === "string" ? crypto.createHash("sha256") : null;
+      const chunks = [];
       let bytes = 0, crc = 0xffffffff;
       stream.on("error", reject);
       stream.on("data", chunk => {
         bytes += chunk.length;
         if (bytes > maxBytes || bytes > entry.uncompressedSize) { stream.destroy(new Error("Archive data exceeds declared limit")); return; }
-        hash.update(chunk);
-        for (const byte of chunk) crc = crcTable[(crc ^ byte) & 255] ^ (crc >>> 8);
-        // Only callers reading the bounded manifest need a returned Buffer.
+        if (hash) hash.update(chunk);
+        if (verifyCrc) for (const byte of chunk) crc = crcTable[(crc ^ byte) & 255] ^ (crc >>> 8);
+        // Only callers reading the bounded manifest or extracting need a returned Buffer.
         if (expectedHash === undefined) chunks.push(chunk);
       });
       stream.on("end", () => {
         try {
           check(bytes === entry.uncompressedSize, "Archive size mismatch");
-          check(((crc ^ 0xffffffff) >>> 0) === entry.crc32, "Archive CRC mismatch");
-          if (typeof expectedHash === "string") check(hash.digest("hex") === expectedHash, "Package resource digest mismatch");
+          if (verifyCrc) check(((crc ^ 0xffffffff) >>> 0) === entry.crc32, "Archive CRC mismatch");
+          if (hash) check(hash.digest("hex") === expectedHash, "Package resource digest mismatch");
           resolve(expectedHash === undefined ? Buffer.concat(chunks, bytes) : null);
         } catch (failure) { reject(failure); }
       });
@@ -150,8 +158,13 @@ async function inspectPackage(filename, { verification, limits: overrides } = {}
 }
 
 async function packageSchema(filename) {
-  const buffer = await snapshotArchive(filename, LIMITS.archiveBytes);
-  const zip = await open(buffer);
+  // 只读中央目录和清单，不再为了判断 schema 把整个 zip 读进内存。
+  const file = await fs.promises.open(filename, "r");
+  try {
+    const stat = await file.stat();
+    check(stat.isFile() && stat.size > 0 && stat.size <= LIMITS.archiveBytes, "Plugin archive exceeds limit or is not a file");
+  } finally { await file.close(); }
+  const zip = await openFile(filename);
   try {
     const list = await entries(zip, LIMITS);
     const candidates = list.filter(item => !item.isDirectory && (item.filename === "manifest.json" || /^[^/]+\/manifest\.json$/.test(item.filename)));
@@ -187,7 +200,8 @@ async function stageLegacyPackage(filename, { parentDir } = {}) {
       const destination = path.resolve(stage, ...relative.split("/"));
       check(destination.startsWith(stage + path.sep), "Legacy destination escaped staging");
       await fs.promises.mkdir(path.dirname(destination), { recursive: true, mode: 0o700 });
-      await fs.promises.writeFile(destination, await readEntry(zip, item.entry, LIMITS.fileBytes), { flag: "wx", mode: 0o600 });
+      // CRC/签名已在上面整包校验过，写出阶段只负责把同一份已认证数据落盘。
+      await fs.promises.writeFile(destination, await readEntry(zip, item.entry, LIMITS.fileBytes, undefined, { verifyCrc: false }), { flag: "wx", mode: 0o600 });
     }
     return { manifest, stageDir: stage, archiveHash: sha256(buffer) };
   } catch (error) {
@@ -214,9 +228,12 @@ async function stagePackage(filename, { parentDir, verification, limits: overrid
       check(destination.startsWith(stage + path.sep), "Package destination escaped staging");
       await fs.promises.mkdir(path.dirname(destination), { recursive: true, mode: 0o700 });
       // Each file has already been authenticated against this same Buffer.
-      const bytes = await readEntry(zip, item.entry, item.filename === "manifest.json" ? limits.manifestBytes : limits.fileBytes);
+      // 第二遍只做解压落盘：不再重复计算 CRC/摘要，也不对每个文件单独 fsync
+      // （Windows 上逐文件 fsync 会因杀软扫描放大成数秒到数十秒；安装目录在启用前
+      // 仍会由 verifyDirectory 整包重新校验，崩溃残留下的 staging 会被事务清理）。
+      const bytes = await readEntry(zip, item.entry, item.filename === "manifest.json" ? limits.manifestBytes : limits.fileBytes, undefined, { verifyCrc: false });
       const handle = await fs.promises.open(destination, "wx", inspected.manifest.runtime.kind === "native" && inspected.manifest.runtime.entry === item.filename ? 0o700 : 0o600);
-      try { await handle.writeFile(bytes); await handle.sync(); } finally { await handle.close(); }
+      try { await handle.writeFile(bytes); } finally { await handle.close(); }
     }
     return { ...inspected, stageDir: stage };
   } catch (error) {
@@ -235,6 +252,11 @@ async function verifyDirectory(directory, verification) {
   const manifest = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(await fs.promises.readFile(manifestFile)));
   const identity = verifyManifest(manifest, verification);
   const expected = new Set(["manifest.json", ...Object.keys(manifest.files)]);
+  const directories = new Set();
+  for (const name of expected) {
+    for (let at = name.indexOf("/"); at > 0; at = name.indexOf("/", at + 1)) directories.add(name.slice(0, at));
+  }
+  const pending = [];
   let total = 0;
   async function walk(dir, prefix = "") {
     for (const item of await fs.promises.readdir(dir, { withFileTypes: true })) {
@@ -243,22 +265,33 @@ async function verifyDirectory(directory, verification) {
       const filename = path.join(dir, item.name), stat = await fs.promises.lstat(filename);
       check(!stat.isSymbolicLink(), "Installed package links are forbidden");
       if (stat.isDirectory()) {
-        check([...expected].some(name => name.startsWith(relative + "/")), "Unsigned installed directory");
+        check(directories.has(relative), "Unsigned installed directory");
         await walk(filename, relative + "/");
       } else {
         check(stat.isFile() && stat.nlink === 1 && expected.delete(relative), "Unsigned, linked, or special installed file");
         total += stat.size;
         check(stat.size <= LIMITS.fileBytes && total <= LIMITS.expandedBytes, "Installed package exceeds limit");
-        if (relative !== "manifest.json") {
-          const digest = crypto.createHash("sha256");
-          for await (const chunk of fs.createReadStream(filename)) digest.update(chunk);
-          check(digest.digest("hex") === manifest.files[relative], "Installed resource digest mismatch");
-        }
+        if (relative !== "manifest.json") pending.push({ relative, filename, size: stat.size });
       }
     }
   }
   await walk(root);
   check(expected.size === 0, "Missing installed package resource");
+  // 小文件直接 readFile，大文件流式读取；有限并发避免 300+ 个文件逐个串行打开。
+  let cursor = 0;
+  async function verifyFile(item) {
+    const digest = crypto.createHash("sha256");
+    if (item.size <= 2 * 1024 * 1024) {
+      digest.update(await fs.promises.readFile(item.filename));
+    } else {
+      for await (const chunk of fs.createReadStream(item.filename)) digest.update(chunk);
+    }
+    check(digest.digest("hex") === manifest.files[item.relative], "Installed resource digest mismatch");
+  }
+  async function worker() {
+    while (cursor < pending.length) await verifyFile(pending[cursor++]);
+  }
+  await Promise.all(Array.from({ length: Math.min(4, pending.length) }, worker));
   return { manifest, identity, root };
 }
 

@@ -34,6 +34,8 @@ const defaultConfig: SyncConfig = {
   localBackup: { dir: "" },
   sources: [
     { source: "zcode", enabled: true, dataDir: null },
+    { source: "raccoon", enabled: true, dataDir: null },
+    { source: "mimo", enabled: true, dataDir: null },
     { source: "codex", enabled: false, dataDir: null },
     { source: "dsh", enabled: false, dataDir: null },
     { source: "workbuddy", enabled: true, dataDir: null },
@@ -59,7 +61,7 @@ const defaultConfig: SyncConfig = {
     { source: "bohr", enabled: true, dataDir: null },
   ],
   sourceVisibility: {
-    order: ["zcode", "codex", "dsh", "workbuddy", "workbuddy-ai", "reasonix", "codebuddy", "qoder", "qoder-cn", "antigravity", "antigravity-ide", "antigravity-legacy", "trae", "trae-cn", "trae-solo", "trae-solo-cn", "opensquilla", "grok", "autoclaw", "loomy", "minimax", "doubao", "doubao-work", "bohr"],
+    order: ["zcode", "raccoon", "mimo", "codex", "dsh", "workbuddy", "workbuddy-ai", "reasonix", "codebuddy", "qoder", "qoder-cn", "antigravity", "antigravity-ide", "antigravity-legacy", "trae", "trae-cn", "trae-solo", "trae-solo-cn", "opensquilla", "grok", "autoclaw", "loomy", "minimax", "doubao", "doubao-work", "bohr"],
     hidden: [],
     initialized: false,
   },
