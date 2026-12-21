@@ -15,6 +15,7 @@ const platform = require("./proxy/platform/index.cjs");
 const config = require("./config.cjs");
 const pluginHost = require("./plugin-host.cjs");
 const feed = require("./plugin-feed.cjs");
+const oplog = require("./proxy/oplog.cjs");
 
 // 官方插件清单。默认指向 GitHub Release 的 latest 直链：
 // 不调 API、不受限流影响，和主程序更新器同一套思路。
@@ -268,6 +269,8 @@ async function catalog({ force = false } = {}) {
       installable: row.installable, updatable: row.updatable, required: row.required,
       repairable: row.repairable,
       supported: row.supported, reason: row.reason,
+      description: row.description, icon: row.icon, author: row.author,
+      category: row.category, source: row.source, homepage: row.homepage,
     })),
   };
 }
@@ -344,10 +347,18 @@ async function installOne(entry) {
 async function applyAll(entries) {
   const results = [];
   for (const entry of entries) {
+    // 手动目录条目带 installed 布尔值；自动 plan() 条目带 action（install/update/repair）。
+    const isUpdate = entry.installed === true
+      || (entry.installed !== false && (entry.action === "update" || entry.action === "repair"));
+    const installOp = isUpdate ? "plugin-update-apply" : "plugin-install";
     try {
-      results.push({ ok: true, ...(await installOne(entry)) });
+      const result = await installOne(entry);
+      results.push({ ok: true, ...result });
+      try { oplog.log("info", installOp, isUpdate ? `插件更新完成 v${result.version || entry.version}` : `插件安装完成 v${result.version || entry.version}`, { target: entry.id }); } catch { /* 日志不能影响安装结果 */ }
     } catch (error) {
-      results.push({ ok: false, id: entry.id, version: entry.version, message: String((error && error.message) || error) });
+      const message = String((error && error.message) || error);
+      results.push({ ok: false, id: entry.id, version: entry.version, message });
+      try { oplog.log("error", installOp, (isUpdate ? "插件更新失败：" : "插件安装失败：") + message, { target: entry.id }); } catch { /* 日志不能影响安装结果 */ }
     }
   }
   const failed = results.filter(row => !row.ok);

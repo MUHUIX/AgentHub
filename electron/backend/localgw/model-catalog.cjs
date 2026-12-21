@@ -22,6 +22,12 @@ function normalizeModels(models) {
     for (const [key, value] of Object.entries(model.capabilities || {})) {
       if (["images", "tools", "reasoning", "audio", "video", "pdf"].includes(key) && typeof value === "boolean") capabilities[key] = value;
     }
+    // OpenCode/Magpie provider catalogs report limits and capability flags
+    // under provider-native names (context/output/reasoning/toolCall). Keep
+    // those facts when normalizing so script-host models retain their
+    // metadata through the shared catalog cache.
+    if (capabilities.reasoning === undefined && model.reasoning === true) capabilities.reasoning = true;
+    if (capabilities.tools === undefined && model.toolCall === true) capabilities.tools = true;
     // Routing details belong to the provider plugin. Keep a bounded opaque
     // JSON value so protocol-specific identifiers survive catalog caching.
     const normalizeRouting = (value, depth = 0) => {
@@ -46,9 +52,17 @@ function normalizeModels(models) {
       }
       throw denied("CATALOG_INVALID");
     };
+    const routingFields = {};
+    for (const key of ["apiId", "providerApi", "protocol", "npm"]) {
+      if (typeof model[key] === "string" && model[key].trim()) routingFields[key] = model[key].slice(0, 512);
+    }
+    if (model.responses === true) routingFields.responses = true;
+    const routing = model.routing !== undefined ? normalizeRouting(model.routing)
+      : Object.keys(routingFields).length ? normalizeRouting(routingFields) : undefined;
     return [{ id: model.id, name: typeof model.name === "string" ? model.name.slice(0, 256) : model.id,
-      rate: finiteRate(model.rate), capabilities, contextLength: limit(model.contextLength), maxOutputTokens: limit(model.maxOutputTokens),
-      ...(model.routing !== undefined ? { routing: normalizeRouting(model.routing) } : {}) }];
+      rate: finiteRate(model.rate), capabilities,
+      contextLength: limit(model.contextLength ?? model.context), maxOutputTokens: limit(model.maxOutputTokens ?? model.output),
+      ...(routing !== undefined ? { routing } : {}) }];
   });
 }
 
@@ -342,7 +356,8 @@ function createModelCatalog({ services, store, pool, getProxy, now = Date.now, t
       // hint 只给前端决定「下一步该去哪」：provider = 自定义供应商页，plugin = 插件管理。
       // 文案仍由后端给（前端不重复维护一套原因表）。
       if (providers.includes(channel)) return { ...base, status: "skipped", hint: "provider", message: "自定义供应商请在供应商设置中拉取并确认模型" };
-      if (!store.channelList().some(row => row.id === channel)) return { ...base, status: "skipped", message: "该渠道来源已不可用，未执行刷新" };
+      // 动态脚本渠道不在内置 CHANNELS 表；只要当前有已选的执行服务，仍可走 public 目录刷新。
+      if (!store.channelList().some(row => row.id === channel) && !source?.ref) return { ...base, status: "skipped", message: "该渠道来源已不可用，未执行刷新" };
       if (!source?.selected || source.ref?.kind !== "extension") return { ...base, status: "skipped", hint: "plugin", message: "未绑定已授权的模型执行插件：插件未启用、未授权，或未在插件「设置」里固定该渠道" };
       if (!source.ready) return { ...base, status: "skipped", hint: "plugin", message: "执行插件未就绪，请检查插件状态" };
       if (source.modelRefresh === false) return { ...base, status: "skipped", message: "该插件声明为固定模型目录，无需远程刷新" };
@@ -550,8 +565,29 @@ function createView({ records, historical, persistedIndex, context, errors, comp
     }
     return result;
   }
+  const publicChannels = new Map();
+  function channelIsPublic(channel) {
+    if (publicChannels.has(channel)) return publicChannels.get(channel);
+    const record = records.get(channel);
+    // 仅 ai.opencode-host@1 脚本宿主的渠道由执行来源自持凭据、不走号池账号；
+    // 普通号池型插件的 catalogMode:"public"（公开目录）仍需要账号执行，不能混同。
+    const value = !!record && record.kind === "extension"
+      && record.entries.some(entry => entryValid(entry) && entry.captured?.scriptHost === true);
+    publicChannels.set(channel, value);
+    return value;
+  }
+  // 当前视图中可由 ai.opencode-host@1 脚本宿主独立执行的渠道（无号池账号）。
+  // 与 channelIsPublic 同一判据，供路由/网关把脚本渠道纳入候选，不依赖 /v1/models 绑定行。
+  function scriptChannels() {
+    const channels = [];
+    for (const [channel, record] of records) {
+      if (record.kind !== "extension") continue;
+      if (channelIsPublic(channel) && valid(channel) && enabled(channel)) channels.push(channel);
+    }
+    return channels;
+  }
   return Object.freeze({ errors, completeness: Object.freeze(completeness), historyWarning,
-    channelOn: enabled, resolveModelTarget, modelMetadata, mergedModels, historicalBindings,
+    channelOn: enabled, resolveModelTarget, modelMetadata, mergedModels, historicalBindings, channelIsPublic, scriptChannels,
     channelModelIds: channel => [...new Set(modelsFor(channel).map(entry => entry.id))],
     accountModels(channel, accountId) {
       const record = records.get(channel);

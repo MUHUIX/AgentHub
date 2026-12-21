@@ -15,10 +15,10 @@ function raceSignal(value, signal) {
 }
 
 class ProviderSession {
-  constructor({ peer, identity, declarations, windowBytes = LIMITS.windowBytes, eventBytes = LIMITS.eventBytes, maxQueueBytes = LIMITS.queueBytes, maxConcurrent = LIMITS.concurrent, firstContentMs = 30000, idleMs = 30000, onRevoke = () => {}, onUnhealthy = () => {} }) {
+  constructor({ peer, identity, declarations, allowDynamicProviders = false, windowBytes = LIMITS.windowBytes, eventBytes = LIMITS.eventBytes, maxQueueBytes = LIMITS.queueBytes, maxConcurrent = LIMITS.concurrent, firstContentMs = 30000, idleMs = 30000, onRevoke = () => {}, onUnhealthy = () => {} }) {
     assert(peer && identifier(identity?.pluginId) && identifier(identity?.publisherId) && integer(identity?.generation, 1, Number.MAX_SAFE_INTEGER) && Array.isArray(declarations), "Missing verified plugin connection identity");
     assert(integer(windowBytes, 1024, LIMITS.windowBytes) && integer(eventBytes, 512, Math.min(windowBytes, LIMITS.eventBytes)), "Invalid host stream limits");
-    Object.assign(this, { peer, windowBytes, eventBytes, maxQueueBytes, maxConcurrent, firstContentMs, idleMs, onRevoke, onUnhealthy });
+    Object.assign(this, { peer, windowBytes, eventBytes, maxQueueBytes, maxConcurrent, firstContentMs, idleMs, onRevoke, onUnhealthy, allowDynamicProviders: allowDynamicProviders === true });
     this.identity = Object.freeze({ ...identity, sessionId: identity.sessionId || randomUUID() });
     this.declarations = structuredClone(declarations);
     this.active = new Map();
@@ -36,13 +36,19 @@ class ProviderSession {
 
   async initialize() {
     assert(!this.ready && !this.peer.closed, "Plugin session unavailable");
-    const result = await this.peer.call("initialize", { protocol: PROTOCOL, features: p.FEATURES, generation: this.identity.generation, windowBytes: this.windowBytes, eventBytes: this.eventBytes });
+    // 60s 握手窗口：脚本宿主（ai.opencode-host@1）启动时要先拉起各包 worker 并完成
+    // 与每个 worker 的 initialize，默认 10s 在包较多或首次动态 import 时可能不够。
+    const result = await this.peer.call("initialize", { protocol: PROTOCOL, features: p.FEATURES, generation: this.identity.generation, windowBytes: this.windowBytes, eventBytes: this.eventBytes }, { timeoutMs: 60000 });
     assert(result?.protocol === PROTOCOL && Array.isArray(result.capabilities) && result.capabilities.includes("ai.provider@1") && Array.isArray(result.providers), "Plugin handshake incompatible");
     assert(result.features === undefined || Array.isArray(result.features) && new Set(result.features).size === result.features.length && result.features.every(value => p.FEATURES.includes(value)), "Invalid negotiated provider features");
 
-    const isOpencodeHost = result.capabilities.includes("ai.opencode-host@1");
+    // 动态渠道只对清单已声明的 OpenCode 宿主开放；运行时单方面上报能力不能绕过签名清单。
+    const isOpencodeHost = this.allowDynamicProviders && result.capabilities.includes("ai.opencode-host@1");
+    assert(!result.capabilities.includes("ai.opencode-host@1") || this.allowDynamicProviders, "Unexpected script-host capability");
+    assert(!isOpencodeHost || result.providers.length <= 64, "Too many providers from script host");
 
     const seen = new Set();
+    const dynamicChannels = new Set();
     for (const provider of result.providers) {
       if (!isOpencodeHost) {
         // For ai.provider@1 plugins, runtime-reported providers must match the signed declaration.
@@ -50,7 +56,13 @@ class ProviderSession {
         assert(allowed && !seen.has(provider.id) && Array.isArray(provider.channels) && provider.channels.length && provider.channels.every(channel => allowed.channels.includes(channel)), "Plugin runtime exceeded signed provider declaration");
       } else {
         // For ai.opencode-host@1 plugins, the runtime dynamically registers channels.
-        assert(!seen.has(provider.id) && Array.isArray(provider.channels) && provider.channels.length && provider.channels.every(channel => p.identifier(channel)), "Invalid provider registration from script host");
+        assert(provider && typeof provider === "object" && !Array.isArray(provider)
+          && p.identifier(provider.id) && !seen.has(provider.id)
+          && Array.isArray(provider.channels) && provider.channels.length > 0 && provider.channels.length <= 256
+          && provider.channels.every(channel => p.identifier(channel))
+          && new Set(provider.channels).size === provider.channels.length, "Invalid provider registration from script host");
+        for (const channel of provider.channels) dynamicChannels.add(channel);
+        assert(dynamicChannels.size <= 1024, "Too many script host channels");
       }
       assert(provider.requiredFeatures === undefined || Array.isArray(provider.requiredFeatures)
         && new Set(provider.requiredFeatures).size === provider.requiredFeatures.length
@@ -75,6 +87,16 @@ class ProviderSession {
   }
 
   supports(feature) { return this.features?.includes(feature) === true; }
+
+  /** 签名脚本宿主控制面：脚本包管理不经普通渠道或号池授权。 */
+  async manageScriptHost({ method, payload = {} } = {}, { signal, timeoutMs = method === "install" || method === "uninstall" ? 120000 : 60000 } = {}) {
+    assert(this.allowDynamicProviders && this.ready && !this.peer.closed, "Script host control unavailable");
+    assert(["catalog", "list", "install", "uninstall", "setEnabled", "auth"].includes(method), "Unknown script host operation");
+    p.jsonValue(payload);
+    const result = await this.peer.call("script.host.manage", { method, payload, generation: this.identity.generation }, { signal, timeoutMs });
+    assert(result && typeof result.ok === "boolean", "Invalid script host management response");
+    return result;
+  }
 
   async rotateGrant(invocationId, renew) {
     const record = this.active.get(invocationId);

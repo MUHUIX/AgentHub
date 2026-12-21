@@ -1361,6 +1361,10 @@ function opLogWhere(filter) {
   if (Number(filter.to) > 0) { where.push("ts <= ?"); vals.push(Number(filter.to)); }
   if (filter.level) { where.push("level = ?"); vals.push(String(filter.level)); }
   if (filter.op) { where.push("op = ?"); vals.push(String(filter.op)); }
+  // 前缀走参数绑定的 substr 比 LIKE 更稳：用户输入里的 %/_ 不会变成通配符。
+  if (typeof filter.opPrefix === "string" && filter.opPrefix.length > 0 && filter.opPrefix.length <= 32) {
+    where.push("substr(op, 1, ?) = ?"); vals.push(filter.opPrefix.length, filter.opPrefix);
+  }
   return { clause: where.length ? ` WHERE ${where.join(" AND ")}` : "", vals };
 }
 

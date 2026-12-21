@@ -38,6 +38,7 @@ const ALLOWED_COMMANDS = new Set([
   "open_repo_page",
   // 设置 · 反馈与需求：系统浏览器打开本仓库的 issue 表单
   "open_external_url",
+  "open_plugin_auth_url",
   // ===== 技能仓库：WebDAV =====
   "webdav_test",
   "webdav_sync",
@@ -388,6 +389,13 @@ const ALLOWED_COMMANDS = new Set([
   "plugin_update_check",
   "plugin_catalog",
   "plugin_update_apply",
+  "plugin_market_history",
+  "script_plugin_catalog",
+  "script_plugin_list",
+  "script_plugin_install",
+  "script_plugin_uninstall",
+  "script_plugin_set_enabled",
+  "script_plugin_auth",
   // ===== 提示词库（契约 docs/提示词板块/02-实施契约.md §4；未登记的通道会被下面 invoke 静默拒绝） =====
   // 4.1 库
   "prompts_list",

@@ -56,9 +56,10 @@ const defaultConfig: SyncConfig = {
     { source: "minimax", enabled: true, dataDir: null },
     { source: "doubao", enabled: true, dataDir: null },
     { source: "doubao-work", enabled: true, dataDir: null },
+    { source: "bohr", enabled: true, dataDir: null },
   ],
   sourceVisibility: {
-    order: ["zcode", "codex", "dsh", "workbuddy", "workbuddy-ai", "reasonix", "codebuddy", "qoder", "qoder-cn", "antigravity", "antigravity-ide", "antigravity-legacy", "trae", "trae-cn", "trae-solo", "trae-solo-cn", "opensquilla", "grok", "autoclaw", "loomy", "minimax", "doubao", "doubao-work"],
+    order: ["zcode", "codex", "dsh", "workbuddy", "workbuddy-ai", "reasonix", "codebuddy", "qoder", "qoder-cn", "antigravity", "antigravity-ide", "antigravity-legacy", "trae", "trae-cn", "trae-solo", "trae-solo-cn", "opensquilla", "grok", "autoclaw", "loomy", "minimax", "doubao", "doubao-work", "bohr"],
     hidden: [],
     initialized: false,
   },

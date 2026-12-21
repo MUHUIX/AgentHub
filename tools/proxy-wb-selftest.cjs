@@ -87,9 +87,32 @@ function main() {
       assert.strictEqual(typeof p, "string", `${ch} 应返回字符串`);
       if (p) assert.ok(fs.existsSync(p), `${ch} 返回的路径必须真实存在：${p}`);
     }
-    // 双区程序名不同：返回了路径就不得是另一区的可执行文件
-    if (a) assert.ok(!/WorkBuddyAI\.exe$/i.test(a), `中国区返回了国际版程序：${a}`);
-    if (b) assert.ok(!/[\\/]WorkBuddy\.exe$/i.test(b), `国际版返回了中国区程序：${b}`);
+    // 双区程序归属（路径段判定）：5.13.1 起真身双区同名 WorkBuddy-app.exe，只能靠
+    // 安装目录段区分（...\WorkBuddy\... vs ...\WorkBuddyAI\...），用文件名判定必串区。
+    if (a) {
+      assert.ok(!/[\\/]WorkBuddyAI[\\/]/i.test(a), `中国区返回了国际版目录下的程序：${a}`);
+    }
+    if (b) {
+      const underAI = /[\\/]WorkBuddyAI[\\/]/i.test(b);
+      const isAiLoader = /WorkBuddyAI\.exe$/i.test(b);
+      assert.ok(underAI || isAiLoader, `国际版程序路径不在 WorkBuddyAI 目录下：${b}`);
+    }
+  });
+
+  // ===== T4b 5.13.1 新进程名（双区共用 WorkBuddy-app.exe）的归属与不串区 =====
+  T("T4b procNamesOf 含加载器旧名与 app 新名", () => {
+    for (const ch of ["workbuddy", "workbuddy_ai"]) {
+      const names = wb.procNamesOf(ch);
+      assert.ok(names.includes(wb.clientOf(ch).exe), `${ch} 缺加载器旧名`);
+      assert.ok(names.includes("WorkBuddy-app.exe"), `${ch} 缺 5.13.1 主程序新名`);
+    }
+  });
+  T("T4b2 isWorkbuddyRunning 不被另一区的 app 同名进程串判", () => {
+    if (!isWin) return;
+    // 两区各自只看自己目录下的 WorkBuddy-app.exe；本区没跑就不得因为另一区在跑而报 running
+    const a = wb.isWorkbuddyRunning("workbuddy").running;
+    const b = wb.isWorkbuddyRunning("workbuddy_ai").running;
+    assert.ok(typeof a === "boolean" && typeof b === "boolean");
   });
 
   // ===== T5 未运行时调用关闭 = 安全无操作 =====

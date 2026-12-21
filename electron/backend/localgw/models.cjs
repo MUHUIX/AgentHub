@@ -17,7 +17,8 @@ const routing = require("./routing.cjs");
 
 /** 从标准供应商或已授权就绪插件读模型清单（只读；失败时降级为空）。
  *  模型归属：逐渠道中性目录快照（标准配置或当前插件 listModels），
- *  只展示号池已有账号（status online/cooling）的渠道，与决策 1 默认启集同口径；
+ *  常规渠道只展示号池已有账号（status online/cooling）的渠道，与决策 1 默认启集同口径；
+ *  OpenCode/Magpie 脚本宿主渠道（public 目录）不使用号池账号，由执行来源与渠道开关决定可见性。
  *  同名模型多渠共存时，以号池已配置渠道优先（routing.pick 候选集内最靠前的一个）。 */
 function channelModels(catalog = modelCatalog.view()) {
   const withAcc = new Set(routing.channelsWithAccounts());
@@ -25,7 +26,8 @@ function channelModels(catalog = modelCatalog.view()) {
   const metadata = new Map();
   for (const m of catalog.listableModels()) {
     for (const channel of m.sources || []) {
-      if (!withAcc.has(channel) || !routing.isChannelEnabled(channel) || !catalog.channelOn(channel)) continue;
+      const publicChannel = !withAcc.has(channel) && typeof catalog.channelIsPublic === "function" && catalog.channelIsPublic(channel);
+      if ((!withAcc.has(channel) && !publicChannel) || !routing.isChannelEnabled(channel) || !catalog.channelOn(channel)) continue;
       const realModel = catalog.resolveModelTarget(m.id, channel) || m.id;
       out.push({ id: m.id, display: m.id, channel, realModel, source: "channel", ...catalog.modelMetadata(realModel, channel, metadata) });
     }

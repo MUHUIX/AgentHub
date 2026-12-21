@@ -121,6 +121,8 @@ function extensionAuthorized(m, st) {
   const a = st.authorization;
   if (!a || a.publisherId !== m.publisher || !Array.isArray(a.permissions) || !Array.isArray(a.channels)
     || !m.permissions.required.every(permission => a.permissions.includes(permission))) return false;
+  // 脚本宿主的渠道来自用户单独安装的脚本包；宿主授权只校验签名权限，不要求静态渠道。
+  if (m.capabilities?.includes("ai.opencode-host@1") && declaredChannelsOf(m).size === 0) return true;
   // 插件升级可能删掉旧渠道，而 plugins.json 里的授权仍保留旧渠道。那些渠道已经
   // 不在签名声明里，任何 capture 都会先检查声明、永远用不到；把整个插件判成未授权
   // 会让升级后直接停用（症状是模型目录全空、请求 503）。只要求至少还有一条当前
@@ -209,6 +211,41 @@ function pluginsRoot() {
 function pluginDir(id) { return path.join(pluginsRoot(), id); }
 function dataRoot() { return path.join(config.dataDir(), "plugin-data"); }
 function dataDir(id) { return path.join(dataRoot(), id); }
+
+function privateStoreKeyOf(m) {
+  if (m?.id !== "com.agenthub.opencode-host" || !m.capabilities?.includes("ai.opencode-host@1")) return undefined;
+  const valid = value => typeof value === "string" && /^[A-Za-z0-9+/]{43}=$/.test(value) && Buffer.from(value, "base64").length === 32;
+  try {
+    const keyFile = path.join(dataDir(m.id), "private-store-key.bin");
+    fs.mkdirSync(path.dirname(keyFile), { recursive: true });
+    if (fs.existsSync(keyFile)) {
+      const raw = fs.readFileSync(keyFile);
+      const text = raw.toString("utf8");
+      let decoded = "";
+      if (valid(text)) decoded = text; // 明文降级文件（headless 且未设 AGENTHUB_SECRET_KEY）
+      else if (text.startsWith("enc:v")) decoded = config.decryptSecret(text);
+      else {
+        // 旧格式：整个文件是 safeStorage.encryptString 的二进制密文。
+        const { safeStorage } = require("electron");
+        if (!safeStorage?.isEncryptionAvailable?.()) throw new Error("旧版私钥文件需要系统安全存储解密");
+        decoded = safeStorage.decryptString(raw);
+      }
+      if (!valid(decoded)) throw new Error("OpenCode private-store key is invalid");
+      return decoded;
+    }
+    const encoded = crypto.randomBytes(32).toString("base64");
+    // 与 config 的凭据信封同口径：桌面用 safeStorage，headless 用 AGENTHUB_SECRET_KEY，
+    // 两者都没有时沿用主仓既有的明文降级策略 —— 否则容器里的脚本登录态无法持久化。
+    const stored = config.encryptSecret(encoded);
+    const temporary = keyFile + ".tmp-" + process.pid;
+    fs.writeFileSync(temporary, stored, { mode: 0o600 });
+    fs.renameSync(temporary, keyFile);
+    return encoded;
+  } catch (error) {
+    try { require("./proxy/oplog.cjs").log("error", "plugin-script-store", "脚本凭据主密钥不可用，本次宿主凭据不会持久化", { target: m.id }); } catch {}
+    return undefined;
+  }
+}
 function statePath() { return path.join(config.dataDir(), "plugins.json"); }
 
 // ===== 状态 =====
@@ -435,7 +472,9 @@ function list() {
       // 系统替用户放了什么、为什么放，否则自动授权就成了不可解释的黑箱。
       optionalPermissions: m.schema === 2 ? (m.permissions.optional || []) : [],
       impliedPermissions: m.schema === 2 ? impliedPermissions(m) : [],
-      channels: m.schema === 2 ? [...new Set(m.contributes.providers.flatMap(provider => provider.channels))] : [],
+      channels: m.schema === 2 ? [...new Set(m.capabilities?.includes("ai.opencode-host@1")
+        ? (p?.transport?.session?.providers || []).flatMap(provider => provider.channels)
+        : m.contributes.providers.flatMap(provider => provider.channels))] : [],
       // 授权滞后（签名清单已声明、自动授权快照没覆盖）：自动更新据此在「版本已最新」时
       // 重下同版本包补授权，前端据此显示「修复」。判据与含义见 pendingChannelsOf。
       pendingChannels: pendingChannelsOf(m, st),
@@ -638,7 +677,11 @@ async function startExtension(item) {
   if (pruneAuthorization(m, st)) writeState();
   // 启动即补隐含权限：否则清单里明写了要读的请求头，在下次重装之前都仍投不到（静默失效）
   if (m.schema === 2 && mergeImpliedPermissions(m, st)) writeState();
-  if (!extensionAuthorized(m, st)) return { ok: false, message: "插件所需号池渠道或权限尚未授权" };
+  if (!extensionAuthorized(m, st)) {
+    return { ok: false, message: m.capabilities?.includes("ai.opencode-host@1") && declaredChannelsOf(m).size === 0
+      ? "OpenCode 脚本宿主尚未授权，请在插件设置中完成授权"
+      : "插件所需号池渠道或权限尚未授权" };
+  }
   const previous = procs.get(m.id);
   if (previous?.transport?.ready) return { ok: true, already: true };
   if (previous?.starting) return { ok: false, message: "正在启动" };
@@ -649,7 +692,7 @@ async function startExtension(item) {
   if (previous?.transport) await previous.transport.stop();
   if (p.stopping || procs.get(m.id) !== p) { p.starting = false; return { ok: false, message: "已取消启动" }; }
   const transport = p.transport = new StdioTransport({
-    directory: item.dir, dataDir: dataDir(m.id), generation,
+    directory: item.dir, dataDir: dataDir(m.id), privateStoreKey: privateStoreKeyOf(m), generation,
     verification: extensionVerification(), killTree,
     bindSession: (peer, identity) => ctx?.bindExtensionSession?.(peer, identity, m) || (() => {}),
     onExit: event => {
@@ -686,15 +729,20 @@ async function authorize(id, { permissions, channels } = {}) {
   const m = item.manifest, reason = compatReason(m);
   if (reason) return { ok: false, message: reason };
   const declaredPermissions = [...m.permissions.required, ...m.permissions.optional];
-  const declaredChannels = m.contributes.providers.flatMap(provider => provider.channels);
-  if (!Array.isArray(permissions) || !Array.isArray(channels) || permissions.some(value => !declaredPermissions.includes(value)) || channels.some(value => !declaredChannels.includes(value))) return { ok: false, message: "授权超出插件已签声明" };
+  const declaredChannelSet = declaredChannelsOf(m);
+  const declaredChannelList = [...declaredChannelSet];
+  // 脚本宿主的渠道来自用户单独安装的脚本包，签名清单里允许为空；授权只校验签名权限。
+  const opencodeHost = m.capabilities?.includes("ai.opencode-host@1") && declaredChannelSet.size === 0;
+  if (!Array.isArray(permissions) || !Array.isArray(channels)
+    || permissions.some(value => !declaredPermissions.includes(value))
+    || (!opencodeHost && channels.some(value => !declaredChannelList.includes(value)))) return { ok: false, message: "授权超出插件已签声明" };
   await stop(id); // Changing authorization revokes the current process/session.
   const st = pluginState(id);
   // auto 标记 = 这次授权是否覆盖全部签名声明：true 是「系统代用户接受清单」，
   // 升级/自动更新可以放心补新渠道；false 是调用方主动挑的子集，merge 与 repair 都绕开。
-  const grantedSet = new Set(channels);
+  const grantedSet = new Set(opencodeHost ? [] : channels);
   st.authorization = { publisherId: m.publisher, permissions: [...new Set(permissions)], channels: [...grantedSet],
-    auto: declaredChannels.every(channel => grantedSet.has(channel)) };
+    auto: opencodeHost || declaredChannelList.every(channel => grantedSet.has(channel)) };
   writeState();
   return { ok: true, authorized: extensionAuthorized(m, st) };
 }
@@ -717,12 +765,115 @@ function providerSessions() {
     const item = items.find(x => x.id === id);
     if (!item || item.invalid || item.manifest.schema !== 2 || compatReason(item.manifest) || !extensionAuthorized(item.manifest, pluginState(id))) return [];
     const authorization = pluginState(id).authorization;
+    const isOpencodeHost = item.manifest.capabilities?.includes("ai.opencode-host@1");
     const declared = declaredChannelsOf(item.manifest);
+    // OpenCode 脚本渠道在握手时由已安装包动态注册；其用户授权点是单独的脚本包安装。
+    const runtimeChannels = isOpencodeHost
+      ? (p.transport.session.providers || []).flatMap(provider => provider.channels)
+      : [];
     return [{ id, manifest: item.manifest, identity: p.transport.session.identity, session: p.transport.session,
-      permissions: [...authorization.permissions], channels: [...new Set(authorization.channels.filter(channel => declared.has(channel)))] }];
+      permissions: [...authorization.permissions], channels: [...new Set(isOpencodeHost
+        ? runtimeChannels
+        : authorization.channels.filter(channel => declared.has(channel)))] }];
   });
   sessionSnapshot = { at: Date.now(), value: result };
   return snapshotView();
+}
+
+/** Signed script-host package manager entry. Package operations are control
+ * plane calls and remain separate from provider execution and account grants. */
+async function manageScriptHost(id, method, payload = {}) {
+  const item = find(id);
+  const p = procs.get(id);
+  if (!item || item.invalid || item.manifest.schema !== 2
+    || !item.manifest.capabilities?.includes("ai.opencode-host@1")) {
+    return { ok: false, message: "OpenCode 脚本宿主未安装或不可用" };
+  }
+  if (!extensionAuthorized(item.manifest, pluginState(id))) return { ok: false, message: "请先授权 OpenCode 脚本宿主" };
+  if (!["catalog", "list", "install", "uninstall", "setEnabled", "auth"].includes(method)) {
+    return { ok: false, message: "Unknown script host operation" };
+  }
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return { ok: false, message: "Invalid script host request" };
+  }
+  if (!p?.transport?.ready || !p.transport.session) {
+    return { ok: false, message: readState().plugins[id]?.enabled ? "OpenCode 脚本宿主正在启动或尚未就绪，请稍后重试" : "请先启用 OpenCode 脚本宿主" };
+  }
+  const registryPath = path.join(dataDir(id), "opencode-packages.json");
+  const mutating = ["install", "uninstall", "setEnabled"].includes(method);
+  const restoreRegistry = async () => {
+    if (!mutating) return false;
+    let rolledBack = false;
+    try {
+      if (previousRegistry) {
+        const temporary = registryPath + ".rollback-" + crypto.randomBytes(6).toString("hex");
+        try { fs.writeFileSync(temporary, previousRegistry, { flag: "wx", mode: 0o600 }); fs.renameSync(temporary, registryPath); }
+        finally { try { fs.rmSync(temporary, { force: true }); } catch {} }
+      } else fs.rmSync(registryPath, { force: true });
+      if (readState().plugins[id]?.enabled) {
+        await stop(id);
+        pluginState(id).enabled = true;
+        writeState();
+        rolledBack = (await start(id)).ok;
+      } else {
+        rolledBack = true;
+      }
+    } catch { rolledBack = false; }
+    return rolledBack;
+  };
+  let previousRegistry;
+  return pluginOperation(id, async () => {
+    try {
+      if (mutating) {
+        try {
+          if (fs.statSync(registryPath).size > 2 * 1024 * 1024) return { ok: false, message: "脚本包登记文件超过安全读取上限，已取消操作" };
+          previousRegistry = fs.readFileSync(registryPath);
+        } catch (error) { if (error.code !== "ENOENT") return { ok: false, message: "无法备份脚本包登记文件，已取消操作" }; }
+      }
+      // 安装/卸载要下载与解包依赖，给 5 分钟余量；其余控制面 60s。
+      const result = await p.transport.session.manageScriptHost({ method, payload },
+        { timeoutMs: method === "install" || method === "uninstall" ? 300000 : 60000 });
+      const retryFailedPackage = method === "setEnabled" && payload?.enabled === true && payload?.retry === true;
+      if (!result.ok || (result.unchanged && !retryFailedPackage) || !mutating) return result;
+      const wasEnabled = !!readState().plugins[id]?.enabled;
+      if (!wasEnabled) return result;
+      await stop(id);
+      pluginState(id).enabled = true;
+      writeState();
+      const restarted = await start(id);
+      let operationReady = restarted.ok;
+      if (operationReady) {
+        try {
+          const live = procs.get(id);
+          const state = await live?.transport?.session?.manageScriptHost({ method: "list", payload: {} });
+          const packages = Array.isArray(state?.packages) ? state.packages : [];
+          if (method === "install") {
+            const installed = packages.find(pkg => (result.package?.name && pkg.name === result.package.name)
+              || (result.package?.id && pkg.id === result.package.id) || (payload?.name && pkg.name === payload.name));
+            operationReady = !!installed && (installed.enabled === false || installed.runtimeLoaded === true);
+          } else if (method === "uninstall") {
+            operationReady = !packages.some(pkg => pkg.id === payload?.id || pkg.name === payload?.name);
+          } else {
+            const installed = packages.find(pkg => pkg.id === payload?.id || pkg.name === payload?.name);
+            operationReady = !!installed && installed.enabled === payload?.enabled && installed.runtimeLoaded === payload?.enabled;
+          }
+        } catch { operationReady = false; }
+      }
+      if (operationReady) return result;
+      const rolledBack = await restoreRegistry();
+      return { ...result, hostRestartFailed: true, rolledBack,
+        warning: rolledBack ? "新脚本包未能启动，已恢复原登记并重新启动旧版本。失败版本文件保留在本机数据目录。"
+          : "脚本包变更后的宿主启动失败；旧登记已尝试恢复，但宿主未能重新启动，请重启 AgentHub 检查。" };
+    } catch (error) {
+      // RPC 超时/连接中断（宿主进程崩溃或被重启）在这里统一收敛：
+      // 不把异常抛给渲染层当作 IPC 失败，而是给出可操作的说明；
+      // 变更类操作还要恢复操作前的登记文件并重启宿主，避免半完成状态残留。
+      const message = String(error?.message || error).slice(0, 300);
+      const rolledBack = await restoreRegistry();
+      return { ok: false, message: (method === "install" || method === "uninstall" ? "脚本宿主操作超时或连接中断" : "脚本宿主操作失败") + "：" + message,
+        ...(mutating ? { rolledBack, ...(rolledBack ? { warning: "操作中断，已恢复操作前的脚本包登记并重新启动宿主。" } : { warning: "操作中断；已尝试恢复旧登记，但宿主未能重新启动，请重启 AgentHub 检查。" }) } : {}) };
+    }
+  });
 }
 // 调用方拿到的是快照的防御性拷贝（元素与数组都新建）：测试与上层有对 channels 原地
 // sort 的用法，绝不能让它们变异到缓存本体。
@@ -1095,4 +1246,5 @@ module.exports = {
   embedUrl, bridgeOf, tokenOf,
   authorize: (id, args) => pluginOperation(id, () => authorize(id, args)),
   providerSessions,
+  manageScriptHost,
 };

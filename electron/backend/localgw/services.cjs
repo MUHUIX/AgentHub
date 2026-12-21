@@ -6,6 +6,7 @@ const lgwConfig = require("./config.cjs");
 const store = require("../proxy/store.cjs");
 const presets = require("../proxy/provider-presets.cjs");
 const { authority } = require("../extensions/authority-watch.cjs");
+const { randomUUID } = require("node:crypto");
 
 /** 自定义提供商可执行的协议档：与 provider-presets.cjs 同源（单一真源），
  *  否则新协议档会被模型目录判成 unavailable，/v1/models 与路由都看不到它。 */
@@ -44,37 +45,160 @@ function createExecutionServices({ providers = store, settings = lgwConfig, conf
   }
   const refKey = ref => JSON.stringify([ref.kind, ref.providerId, ref.pluginId, ref.publisherId, ref.channel]);
   const sameRef = (a, b) => !!a && !!b && refKey(a) === refKey(b);
+  const isOpencodeHost = live => live?.manifest?.capabilities?.includes("ai.opencode-host@1") === true;
+  /** OpenCode 宿主的渠道由握手动态注册；普通 provider 仍只信签名清单声明。 */
+  function declarationsOf(live) {
+    if (!isOpencodeHost(live)) return live?.manifest?.contributes?.providers || [];
+    return (live.session?.providers || []).map(provider => ({
+      id: provider.id, channels: provider.channels, catalogMode: "public", modelRefresh: true,
+    }));
+  }
   function extensionRef(live, declaration, channel) {
     return { kind: "extension", pluginId: live.id, publisherId: live.identity.publisherId, providerId: declaration.id, channel };
   }
+  /** 用量事件按 mode 合并：delta 累加、snapshot 覆盖，避免后到的 snapshot 覆盖先前累计值。 */
+  function mergeUsage(current, incoming, mode) {
+    const merged = { ...(current || {}) };
+    if (!incoming || typeof incoming !== "object" || Array.isArray(incoming)) return merged;
+    for (const key of Object.keys(incoming).slice(0, 64)) {
+      if (["__proto__", "prototype", "constructor"].includes(key)) continue;
+      const value = incoming[key];
+      if (typeof value !== "number" || !Number.isFinite(value) || value < 0) continue;
+      const previous = Number.isFinite(merged[key]) ? merged[key] : 0;
+      Object.defineProperty(merged, key, {
+        value: mode === "delta" ? previous + value : value,
+        enumerable: true, configurable: true, writable: true,
+      });
+    }
+    return merged;
+  }
+  /** OpenCode 插件自持凭据，不创建 AgentHub 号池 grant；仍经同一 ProviderSession 的事件校验、背压和取消链。 */
+  function createOpencodeExecutor(live, ref, authorize) {
+    return Object.freeze({ async execute({ model, input, onEvent = () => {}, signal, deadlineAt, attemptLedger }) {
+      let committed = false;
+      let usage = {};
+      let finish = "stop";
+      const events = [];
+      const startedAt = Date.now();
+      let firstByteMs = 0;
+      const assertCurrent = () => {
+        if (authorize?.() !== true) throw unavailable();
+        const current = runtime?.host.providerSessions().find(item => item.id === live.id
+          && item.session === live.session && item.identity.publisherId === live.identity.publisherId);
+        if (!current || !isOpencodeHost(current) || !current.channels?.includes(ref.channel)
+          || !current.session.providers.some(provider => provider.id === ref.providerId && provider.channels.includes(ref.channel))) throw unavailable();
+      };
+      try {
+        assertCurrent();
+        const invocationId = randomUUID();
+        let firstContentMs = 0;
+        try { firstContentMs = require("../network/http.cjs").firstByteBudgetMs(JSON.stringify(input ?? "")); } catch { /* 保留宿主默认首内容时限 */ }
+        const result = await live.session.invoke({ invocationId, providerId: ref.providerId, channel: ref.channel,
+          model, input, grantId: randomUUID(), deadlineAt, signal, attemptBudget: false,
+          ...(firstContentMs > 0 ? { firstContentMs } : {}),
+          onReplayBarrier: () => attemptLedger?.preventReplay?.(),
+          async onEvent(event, consumeSignal) {
+            assertCurrent();
+            if (event.type === "usage") usage = mergeUsage(usage, event.usage, event.mode === "delta" ? "delta" : "snapshot");
+            else if (event.type === "finish") finish = event.reason || "stop";
+            else if (event.type === "delta") {
+              if (require("../proxy/util.cjs").hasConsumableDelta(event.delta || {})) {
+                committed = true;
+                if (!firstByteMs) firstByteMs = Date.now() - startedAt;
+              }
+              await onEvent(event, consumeSignal);
+            }
+            assertCurrent();
+          } });
+        assertCurrent();
+        if (Object.keys(usage).length) {
+          const event = { type: "usage", mode: "snapshot", usage };
+          events.push(event);
+          await onEvent(event, signal);
+        }
+        const terminal = { type: "finish", reason: finish };
+        events.push(terminal);
+        await onEvent(terminal, signal);
+        return { ok: true, accountId: "", committed, replay: committed ? "unsafe" : "safe", events,
+          ms: Date.now() - startedAt, firstByteMs };
+      } catch (error) {
+        const cancelled = signal?.aborted;
+        const replay = committed ? "unsafe" : error?.replay || "unknown";
+        if (Object.keys(usage).length) events.push({ type: "usage", mode: "snapshot", usage });
+        return { ok: false, accountId: "", committed, replay, status: cancelled ? 499 : Number(error?.status) || 502,
+          errCode: cancelled ? "cancelled" : String(error?.code || "PLUGIN_EXECUTION_FAILED"),
+          category: error?.category || "upstream", failureScope: error?.scope || "invocation",
+          switchable: !cancelled && !committed && replay === "safe" && error?.retryable !== false,
+          error: cancelled ? "模型调用已取消或超时" : String(error?.message || "OpenCode 插件调用失败").slice(0, 200), events,
+          ms: Date.now() - startedAt, firstByteMs };
+      }
+    } });
+  }
   /** 当前可执行的插件来源（按引用稳定排序）。
    *
-   *  与参考实现（Agent2API / Agent2Providers）同口径：已安装、已授权、已启用且
-   *  运行中的插件声明了某个渠道，就默认由它执行该渠道 —— 不再要求用户为 33 个
-   *  渠道逐个点「使用此插件」。显式 serviceBindings 仍然优先，是多个插件争同一
+   *  已安装、已授权、已启用且运行中的插件声明了某个渠道，就默认由它执行该渠道 ——
+   *  不再要求用户为 33 个渠道逐个点「使用此插件」。显式 serviceBindings 仍然优先，是多个插件争同一
    *  渠道时唯一的选择手段；这里仅在「没有显式绑定、也没有自定义提供商」时接管。 */
   function extensionCandidates(channel) {
     const out = [];
     for (const live of runtime?.host.providerSessions() || []) {
       const declared = live.session?.providers;
-      for (const declaration of live.manifest.contributes.providers) {
+      for (const declaration of declarationsOf(live)) {
         if (!declaration.channels.includes(channel)) continue;
         // 签名清单说明「可以服务哪些渠道」，握手结果说明「这次真的注册了哪些」。
         // 两者都有时必须同时命中，避免自动选中一个实际没实现的声明。
         if (Array.isArray(declared) && !declared.some(item => item.id === declaration.id
           && Array.isArray(item.channels) && item.channels.includes(channel))) continue;
         out.push({ ref: extensionRef(live, declaration, channel), modelRefresh: declaration.modelRefresh !== false,
-          catalogMode: declaration.catalogMode || "account" });
+          catalogMode: declaration.catalogMode || "account",
+          // 只有签名清单声明 ai.opencode-host@1 的脚本宿主渠道才由执行来源自持凭据、
+          // 不依赖号池账号；普通插件的 catalogMode:"public" 只表示模型目录公开可读。
+          scriptHost: isOpencodeHost(live) });
       }
     }
-    return out.sort((a, b) => refKey(a.ref).localeCompare(refKey(b.ref)));
+    // 同一渠道同时被号池型插件与 OpenCode/Magpie 脚本宿主声明时：
+    //  · 号池里有可用账号 → 号池型插件优先（保留既有号池行为，脚本包不会抢占已有账号的渠道）；
+    //  · 号池里没有可用账号 → 脚本宿主优先（账号型插件在本机没有可服务账号，脚本包是唯一能用的来源）。
+    // 仅当同一渠道存在多个声明（号池型插件 + 脚本宿主）时才需要查账号决定排序；
+    // 单一候选渠道不付账号查询成本。
+    if (out.length > 1) {
+      const accounts = hasPoolAccounts(channel);
+      const rank = item => (item.scriptHost === true) === accounts ? 1 : 0;
+      out.sort((a, b) => rank(a) - rank(b) || refKey(a.ref).localeCompare(refKey(b.ref)));
+    }
+    return out;
+  }
+  function hasPoolAccounts(channel) {
+    try {
+      return store.listAccounts(channel).some(a => a && a.channel === channel && (a.status === "online" || a.status === "cooling"));
+    } catch { return true; }
   }
   /** 一个渠道当前生效的执行来源：显式绑定 > 自定义提供商 > 自动插件来源。
    *  多个插件声明同一渠道时优先选「当前真的能 capture」的那个；都不可用则
-   *  仍返回排序第一个，让模型目录诊断如实显示该来源不可用（而不是假装没有）。 */
+   *  仍返回排序第一个，让模型目录诊断如实显示该来源不可用（而不是假装没有）。
+   *  账号型显式绑定在该渠道没有任何可用号池账号时，让位给可执行的 public
+   *  脚本宿主候选——否则一个无法服务该渠道的历史绑定会把新装的脚本包堵死。 */
   function selectionFor(channel) {
     const pins = pinTable();
-    if (Object.hasOwn(pins, channel)) return { mode: "explicit", ref: validateSafely(pins[channel], channel) };
+    if (Object.hasOwn(pins, channel)) {
+      const pinned = validateSafely(pins[channel], channel);
+      // 只有「插件（extension）绑定」才可能在号池无账号时失去服务能力；
+      // 自定义提供商不依赖号池账号，显式绑定必须保留。
+      if (pinned && pinned.kind === "extension" && !hasPoolAccounts(channel)) {
+        const candidates = extensionCandidates(channel);
+        const pinnedCandidate = candidates.find(item => sameRef(pinned, item.ref));
+        // 显式固定的本身就是可执行的脚本宿主：保持显式绑定优先。
+        if (pinnedCandidate?.scriptHost === true) {
+          try { capture(pinned, channel, () => true); return { mode: "explicit", ref: pinned }; } catch { /* 固定来源不可用，改试其它脚本宿主 */ }
+        }
+        // 否则按排序逐个尝试脚本宿主（号池型插件无账号时让位），不能只试第一个就放弃。
+        for (const candidate of candidates) {
+          if (candidate.scriptHost !== true || sameRef(candidate.ref, pinned)) continue;
+          try { capture(candidate.ref, channel, () => true); return { mode: "auto", ref: candidate.ref }; } catch { /* 试下一个 */ }
+        }
+      }
+      return { mode: "explicit", ref: pinned };
+    }
     if (providers.getProvider(channel)) return { mode: "custom" };
     const candidates = extensionCandidates(channel);
     if (!candidates.length) return { mode: "none" };
@@ -108,9 +232,24 @@ function createExecutionServices({ providers = store, settings = lgwConfig, conf
       } };
     }
     if (!runtime || providers.getProvider(channel)) throw unavailable();
+    if (isOpencodeHost(runtime.host.providerSessions().find(item => item.id === pin.pluginId))) {
+      const live = runtime.host.providerSessions().find(item => item.id === pin.pluginId && item.identity.publisherId === pin.publisherId
+        && item.channels?.includes(channel) && item.session?.providers?.some(provider => provider.id === pin.providerId && provider.channels.includes(channel)));
+      if (!live || typeof authorize !== "function" || authorize() !== true) throw unavailable();
+      const declaration = declarationsOf(live).find(item => item.id === pin.providerId && item.channels.includes(channel));
+      if (!declaration) throw unavailable();
+      const session = live.session;
+      return { ref: pin, session, identity: live.identity, version: live.manifest.version,
+        catalogMode: "public", scriptHost: true, executor: createOpencodeExecutor(live, pin, authorize),
+        assertCurrent() {
+          const current = runtime.host.providerSessions().find(item => item.id === pin.pluginId && item.session === session
+            && item.identity.publisherId === pin.publisherId && item.channels?.includes(channel));
+          if (!current || authorize() !== true) throw unavailable();
+        } };
+    }
     const captured = runtime.poolService.capture(pin, authorize);
     const live = runtime.host.providerSessions().find(item => item.session === captured.session);
-    const declaration = live?.manifest.contributes.providers.find(item => item.id === pin.providerId && item.channels.includes(channel));
+    const declaration = declarationsOf(live).find(item => item.id === pin.providerId && item.channels.includes(channel));
     if (!declaration) throw unavailable();
     return { ...captured, ref: pin, executor: runtime.executor, catalogMode: declaration.catalogMode || "account", version: live.manifest.version };
   }
@@ -225,7 +364,7 @@ function createExecutionServices({ providers = store, settings = lgwConfig, conf
       selected: selectionOf(provider.id).mode === "custom"
     }));
     for (const live of runtime?.host.providerSessions() || []) {
-      for (const declaration of live.manifest.contributes.providers) for (const channel of declaration.channels) {
+      for (const declaration of declarationsOf(live)) for (const channel of declaration.channels) {
         const ref = extensionRef(live, declaration, channel);
         let ready = false;
         try { capture(ref, channel, () => true); ready = true; } catch { /* Show unavailable candidates without touching accounts. */ }
@@ -235,6 +374,7 @@ function createExecutionServices({ providers = store, settings = lgwConfig, conf
         // unauthorized（升级补声明的旧授权场景），与插件真没运行区分开。
         result.push({ channel, ref, ready, bound, selected: active, auto: active && !bound,
           modelRefresh: declaration.modelRefresh !== false, catalogMode: declaration.catalogMode || "account",
+          ...(isOpencodeHost(live) ? { scriptHost: true } : {}),
           ...(live.channels?.includes(channel) ? null : { hint: "unauthorized" }) });
       }
     }

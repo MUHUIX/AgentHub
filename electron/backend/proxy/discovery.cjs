@@ -18,7 +18,10 @@
 //   workbuddy_ai WorkBuddy AI（国际版）：同一套 state 轮询，换上游域
 //
 // 本机导入：
-//   WorkBuddy 读 %LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\workbuddy*.info
+//   WorkBuddy 旧版读 %LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\workbuddy*.info；
+//              5.13.1（2026-12）起整体迁至 ~/.workbuddy/auth（新目录带
+//              workbuddy-desktop*.info.migrated 标记；扫描与切号权威都认新路径，
+//              旧路径只兜未迁移的老客户端与国际版）
 //              （中国区 workbuddy-desktop.info / 国际版 workbuddy-desktop-ai.info，
 //                凭据在 auth.accessToken；出现 $wbEncrypted 说明官方已开启加密，如实提示）
 //   Trae SOLO CN 读 %APPDATA%\<App>\User\globalStorage\storage.json，
@@ -69,9 +72,25 @@ function roamingAppData() {
   return path.join(os.homedir(), "AppData", "Roaming");
 }
 
+// 测试注入点（开源用户/单测都可设；真实机器不置 = 一律按候选表自动判定）：
+//   AGENTHUB_WB_AUTH_DIR      只认这一个目录（注入优先于 .migrated 标记，测试说了算）
+//   AGENTHUB_WB_FORCE_NEW     强制按新版布局判定（无标记也走新路径）
+//   AGENTHUB_WB_FORCE_LEGACY  强制按老版布局判定（有标记也走旧路径；排障/回退开关）
+const WB_FORCE_NEW = !!process.env.AGENTHUB_WB_FORCE_NEW;
+const WB_FORCE_LEGACY = !!process.env.AGENTHUB_WB_FORCE_LEGACY;
+
+/** 新版布局家目录（5.13.1+，~/.workbuddy）；旧版登录态在 CodeBuddyExtension 数据树下 */
+const WB_HOME_DIR = ".workbuddy";
+function wbNewAuthDir() {
+  return path.join(os.homedir(), WB_HOME_DIR, "auth");
+}
+
+/** WorkBuddy 登录文件所在目录候选表（旧布局各平台环境变量全列，另加新布局）。
+ *  新布局只来自 wbNewAuthDir() 单一来源（不塞进候选表，避免双路径漂移）；
+ *  wbAuthDir() 等消费方自行把新目录排最前。 */
 function wbAuthCandidateDirs() {
   const dirs = [];
-  // 测试注入点：单测设 AGENTHUB_WB_AUTH_DIR 后，扫描只认这一个目录（真实用户不置 = 原行为不变）
+  // 测试注入点：单测/用户设 AGENTHUB_WB_AUTH_DIR 后，一切只认这一个目录
   const injected = process.env.AGENTHUB_WB_AUTH_DIR;
   if (injected) {
     dirs.push(injected);
@@ -92,26 +111,6 @@ function wbAuthCandidateDirs() {
   dirs.push(path.join(localAppData(), "CodeBuddyExtension", "Data", "Public", "auth"));
   return dirs;
 }
-
-function wbAuthDir() {
-  const injected = process.env.AGENTHUB_WB_AUTH_DIR; // 测试注入点：真实用户不置 = 原行为不变
-  if (injected) return injected;
-  const candidates = wbAuthCandidateDirs();
-  for (const d of candidates) {
-    try {
-      if (fs.existsSync(d)) return d;
-    } catch { /* 忽略权限错误继续 */ }
-  }
-  return candidates[0];
-}
-
-/** Trae 四件套的应用目录名（与官方安装目录同名；渠道只认自己那一份） */
-const TRAE_APP_DIRS = {
-  // 渠道 trae 代理的就是 Trae SOLO CN；同机上的 Trae / TRAE SOLO 登录态与 SOLO 接口不通用，不混入
-  trae: ["TRAE SOLO CN", "Trae", "trae"],
-  trae_cn: ["Trae CN", "Trae", "trae"],
-  trae_solo_cn: ["TRAE SOLO CN", "Trae", "trae"],
-};
 
 function traeStoragePaths(appDirs) {
   const roots = [];
@@ -211,54 +210,249 @@ function pick(node, re) {
 
 // ===== 本地扫描：候选凭据 =====
 
+/** 官方迁移标记（实测落点 = 新目录一侧）：workbuddy-desktop(-ai)?.info.migrated。
+ *  内容 {version,result,migratedAt,appVersion}；语义 = 该登录文件已从旧布局搬到新目录。
+ *  只在新目录里找（旧目录没有），且**按文件名区分渠道**：CN 的标记不能替 AI 作证——
+ *  开源用户常只更新了一区（实测本机：CN 迁了、AI 没迁），混用标记会把另一区也判走。 */
+function wbMigratedMarkers(dir) {
+  const hit = { workbuddy: false, workbuddy_ai: false };
+  try {
+    if (!fs.existsSync(dir)) return hit;
+    for (const f of fs.readdirSync(dir)) {
+      if (/^workbuddy-desktop\.info\.migrated$/i.test(f)) hit.workbuddy = true;
+      else if (/^workbuddy-desktop-ai\.info\.migrated$/i.test(f)) hit.workbuddy_ai = true;
+    }
+  } catch { /* 不可读按无标记处理 */ }
+  return hit;
+}
+
+/** 该渠道是否已被官方迁走。FORCE_NEW/FORCE_LEGACY 是用户排障开关（见文件头注入点注释）。 */
+function wbChannelMigrated(channel, markers) {
+  if (WB_FORCE_NEW) return true;
+  if (WB_FORCE_LEGACY) return false;
+  const m = markers || wbMigratedMarkers(wbNewAuthDir());
+  if (channel === "workbuddy") return m.workbuddy === true;
+  if (channel === "workbuddy_ai") return m.workbuddy_ai === true;
+  return false;
+}
+
+/** 读登录文件里的 token（与 uid 采集同一把尺子；解不开返回空串） */
+function wbFileToken(full) {
+  try {
+    let parsed = JSON.parse(fs.readFileSync(full, "utf8"));
+    if (parsed && hasEncryptedWrapper(parsed)) {
+      const dec = decryptWbFields(parsed);
+      if (dec) parsed = dec;
+    }
+    if (!parsed) return "";
+    return extractWbToken(parsed, typeof parsed === "string" ? parsed : "");
+  } catch {
+    return "";
+  }
+}
+
+/** 读登录文件里的 uid（快照收编、切号前目标比对共用；解不开返回空串）。
+ *  注意：与 token 解耦——只要求「可解析且有 uid 字段（JWT sub 兜底）」，不要求 token。
+ *  当前态文件若是旧版骨架/第三方导出没有 token，uid 采集照常有效，同 uid 快照仍被其代表；
+ *  候选产出时再单独要求 token（没凭据的行本来就不能导入）。 */
+function wbFileUid(full) {
+  try {
+    let parsed = JSON.parse(fs.readFileSync(full, "utf8"));
+    if (parsed && hasEncryptedWrapper(parsed)) {
+      const dec = decryptWbFields(parsed);
+      if (dec) parsed = dec;
+    }
+    if (!parsed) return "";
+    return pick(parsed, /^(uid|userId|user_id|sub)$/i) || uidFromJwt(extractWbToken(parsed, "") || "") || "";
+  } catch {
+    return "";
+  }
+}
+
 /**
- * 扫描 WorkBuddy 双区的本机登录态。
- * 中国区与国际版共用同一个 auth 目录，靠文件名区分：workbuddy-desktop.info = 中国区，
- * workbuddy-desktop-ai.info = 国际版；目录里还有 workbuddy-desktop.<时间>.<pid>.<uuid>.info
- * 形式的历史快照（以前登录过的别的账号），一并作为候选但不与当前登录态抢位
+ * WorkBuddy 双区目录布局判定（开源用户机器版本不可预知：可能没更新、只更新了一区、
+ * 或更新后回退过老版。一次判定，扫描与切号两处复用）：
+ *   hasNewRoot   ~/.workbuddy 是否存在（新版装过的痕迹；注意它只是弱信号——
+ *                装完又卸载会留下空壳，真正权威是逐渠道 .migrated 标记与登录文件）
+ *   perChannel   逐渠道 { dirs, layout, curSource }：
+ *     dirs      该渠道登录目录（权威在前）：
+ *               已迁移 → [新目录]（旧文件 = 官方宣布作废的残留，客户端不读）；
+ *               未迁移但旧目录有登录文件 → [旧目录, 新目录]（老版客户端只认旧路径，
+ *               新目录里的同名东西更可能是用户手拷/半迁移产物，一律按快照收编）；
+ *               未迁移且只有新目录有 → [新目录]（新版装了但标记没落/被清的半迁移态，
+ *               按新布局处理，写入重建也落新目录）；
+ *               都没有 → 按安装痕迹给重建目标（装过新版→新，没装过→旧首候选）
+ *     layout    "new" | "legacy" | "unknown"（UI 展示与日志用；unknown=未装/未登录）
+ *     curSource 当前登录态所在目录（新旧都有同名文件时 mtime 新者胜——
+ *               那才是客户端真正在读写的那份；打平时新布局赢）
+ *   fallback     兜底写入目录（未装/未登录场景；切号按号池凭据初始化重建文件落这里）
+ */
+function wbAuthLayout() {
+  const newDir = wbNewAuthDir();
+  const legacyAuths = wbAuthCandidateDirs();
+  const hasNewRoot = fs.existsSync(path.join(os.homedir(), WB_HOME_DIR));
+  const migrated = wbMigratedMarkers(newDir);
+  const perChannel = {};
+  for (const channel of ["workbuddy", "workbuddy_ai"]) {
+    const fileName = channel === "workbuddy" ? "workbuddy-desktop.info" : "workbuddy-desktop-ai.info";
+    const newFile = path.join(newDir, fileName);
+    const newHas = fs.existsSync(newFile);
+    const legacyLive = legacyAuths.find((d) => fs.existsSync(path.join(d, fileName)));
+    let dirs;
+    let curSource = "";
+    if (wbChannelMigrated(channel, migrated)) {
+      dirs = [newDir]; // 官方宣布迁走：旧路径作废
+      if (newHas) curSource = newDir;
+      // 注意：此时旧目录里那个"同名当前态"不参与当前态判定——它是官方迁走的残留，
+      // 哪怕 mtime 更新（用户手动回拷/备份恢复）也绝不能当权威：权威以 .migrated 为准。
+    } else if (legacyLive) {
+      dirs = [legacyLive, newDir]; // 老版客户端：旧路径在前（纯老机器时新目录不存在，列表自动塌成单元素）
+      // 新旧同名并存时按 mtime 选「客户端真正在读写的那份」；打平时新布局赢
+      if (newHas) {
+        let mtNew = 0;
+        let mtOld = 0;
+        try { mtNew = (fs.statSync(newFile, { throwIfNoEntry: false }) || {}).mtimeMs || 0; } catch {}
+        try { mtOld = (fs.statSync(path.join(legacyLive, fileName), { throwIfNoEntry: false }) || {}).mtimeMs || 0; } catch {}
+        curSource = mtOld > mtNew ? legacyLive : newDir;
+      } else {
+        curSource = legacyLive;
+      }
+    } else if (newHas) {
+      dirs = [newDir, ...legacyAuths]; // 半迁移态：按新布局读写
+      curSource = newDir;
+    } else {
+      dirs = hasNewRoot ? [newDir] : [legacyAuths[0] || newDir]; // 未登录：按痕迹给重建目标
+    }
+    perChannel[channel] = {
+      dirs,
+      layout: curSource ? (path.normalize(curSource) === path.normalize(newDir) ? "new" : "legacy") : "unknown",
+      curSource,
+    };
+  }
+  const fallback = perChannel.workbuddy.curSource || perChannel.workbuddy_ai.curSource
+    || (hasNewRoot ? newDir : legacyAuths[0] || newDir);
+  return { newDir, hasNewRoot, legacyAuths, migrated, perChannel, fallback };
+}
+
+/** 渠道权威目录（切号写回的唯一入口；未装/未登录时返回兜底重建目标）。
+ *  测试注入 AGENTHUB_WB_AUTH_DIR 时短路：一切只认注入目录（与旧行为一致）。 */
+function wbAuthDirForChannel(channel) {
+  const injected = process.env.AGENTHUB_WB_AUTH_DIR;
+  if (injected) return injected;
+  try {
+    const lay = wbAuthLayout();
+    const pc = lay.perChannel[channel] || lay.perChannel.workbuddy;
+    return (pc && pc.dirs[0]) || lay.fallback;
+  } catch {
+    return wbNewAuthDir();
+  }
+}
+
+/** 兼容单目录调用方（ideSwitchStatus 展示等）：无渠道上下文时按「两渠道当前态」归并。
+ *  真正写回路径必须走 wbAuthDirForChannel(channel)，本函数不参与写入决策。 */
+function wbAuthDir() {
+  const injected = process.env.AGENTHUB_WB_AUTH_DIR;
+  if (injected) return injected;
+  try {
+    const lay = wbAuthLayout();
+    const cur = [lay.perChannel.workbuddy.curSource, lay.perChannel.workbuddy_ai.curSource].filter(Boolean);
+    if (cur.length) {
+      // 任一渠道的登录态在新目录 → 新目录是主目录；全在旧目录 → 旧目录
+      return cur.some((d) => path.normalize(d) === path.normalize(lay.newDir)) ? lay.newDir : cur[0];
+    }
+    return lay.fallback;
+  } catch {
+    return wbNewAuthDir();
+  }
+}
+
+/**
+ * 扫描 WorkBuddy 双区的本机登录态（开源用户版本组合全兼容）：
+ *   · 未更新（老版客户端）→ 旧目录是权威，行为与修复前完全一致；
+ *   · 已更新（新版客户端）→ 新目录是权威（.migrated 标记，或「新目录有登录文件、旧目录
+ *     没有」的半迁移态都作实）；
+ *   · 两代并存（常见：只更新了一区）→ 逐渠道各自定权威，未迁移渠道的旧登录文件照常扫到；
+ *   · 新旧同名文件并存 → 只认「客户端在读写的那份」（mtime 新者）为当前态，另一份按
+ *     快照收编、同 uid 的陈旧副本直接丢弃——任何版本组合下每渠道至多一行当前态；
+ *   · 未装/未登录 → 返回空列表（切号路径由 wbAuthDirForChannel 的 fallback 接住重建）。
+ * 目录里还有 workbuddy-desktop.<时间>.<pid>.<uuid>.info 形式的历史快照
+ * （以前登录过的别的账号），一并作为候选但不与当前登录态抢位。
  */
 function scanWorkBuddy() {
   const out = [];
-  const dir = wbAuthDir();
-  let files = [];
-  try {
-    files = fs.readdirSync(dir).filter((f) => /^workbuddy.*\.info$/i.test(f));
-  } catch {
-    return out;
+  // 测试注入点优先：AGENTHUB_WB_AUTH_DIR 设了 → 一切只认注入目录（短路布局判定，
+  // 与修复前行为完全一致；开源用户/单测用注入目录做真机模拟时同样生效）
+  const injected = process.env.AGENTHUB_WB_AUTH_DIR;
+  const lay = injected
+    ? { newDir: injected, hasNewRoot: false, legacyAuths: [injected], migrated: {}, perChannel: { workbuddy: { dirs: [injected], layout: "unknown", curSource: injected }, workbuddy_ai: { dirs: [injected], layout: "unknown", curSource: injected } }, fallback: injected }
+    : wbAuthLayout();
+  const dirs = [];
+  for (const ch of ["workbuddy", "workbuddy_ai"]) {
+    for (const d of lay.perChannel[ch].dirs) {
+      if (d && !dirs.includes(d)) dirs.push(d);
+    }
   }
+  // 同渠道同名文件只认 curSource 那一份为当前态（未迁移=旧目录，迁移后=新目录）
+  const currentDirByChannel = {};
+  for (const ch of ["workbuddy", "workbuddy_ai"]) {
+    currentDirByChannel[ch] = lay.perChannel[ch].curSource || "";
+  }
+  const allFiles = [];
+  for (const d of dirs) {
+    let files = [];
+    try {
+      files = fs.readdirSync(d).filter((f) => /^workbuddy.*\.info$/i.test(f));
+    } catch {
+      continue; // 单目录坏了不拦其它目录
+    }
+    for (const f of files) allFiles.push({ dir: d, name: f });
+  }
+  if (!allFiles.length) return out;
   // 历史快照（带时间戳的文件）按 uid 收编：同一份别人导出的包可能落进 N 份内容相同的快照
   // （用户实测：列表出现多行一模一样的「历史快照」），全量展示只添乱、不添信息。
   // 取舍口径见下方快照分支的注释。
   const histSeen = new Map(); // `${channel}:u:${uid}` | `${channel}:f:${文件名}` → cand
   // 第一遍只扫当前登录文件名，拿到各渠道的 uid 供快照判「同 uid 丢弃」；
   // 第二遍才产出候选。当前文件解析失败/无 token 时该渠道没有 currentUid → 同 uid 快照不丢弃。
+  // 注意：uid 采集**不要求当前文件有 token**——没有 token 的骨架（第三方导出/号池注入）
+  // 仍是该账号的载体，快照同 uid 照样收编；「能不能导入」在第二遍按 token 单独卡。
   const currentUidByChannel = {};
-  for (const f of files) {
+  for (const { dir: d, name: f } of allFiles) {
     const channel = /-ai\.info$/i.test(f) ? "workbuddy_ai" : "workbuddy";
-    if (/^workbuddy-desktop(-ai)?\.info$/i.test(f)) {
-      const full = path.join(dir, f);
-      try {
-        if (fs.existsSync(`${full}.logged-out`)) continue;
-        let parsed = null;
-        try {
-          parsed = JSON.parse(fs.readFileSync(full, "utf8"));
-        } catch {
-          continue;
-        }
-        if (parsed && hasEncryptedWrapper(parsed)) {
-          const dec = decryptWbFields(parsed);
-          if (dec) parsed = dec;
-        }
-        const token = extractWbToken(parsed, typeof parsed === "string" ? parsed : "");
-        if (!token) continue;
-        currentUidByChannel[channel] = pick(parsed, /^(uid|userId|user_id|sub)$/i) || uidFromJwt(token) || "";
-      } catch { /* 当前文件坏了：不拦主扫描，快照按"无当前 uid"处理 */ }
-    }
+    if (!/^workbuddy-desktop(-ai)?\.info$/i.test(f)) continue;
+    // 非当前目录的同名文件不参与「当前态 uid」采集（它按快照口径收编）
+    if (currentDirByChannel[channel] !== d) continue;
+    const full = path.join(d, f);
+    try {
+      if (fs.existsSync(`${full}.logged-out`)) continue;
+      const uid = wbFileUid(full);
+      if (!uid) continue;
+      currentUidByChannel[channel] = uid;
+    } catch { /* 当前文件坏了：不拦主扫描，快照按"无当前 uid"处理 */ }
   }
-  for (const f of files) {
-    const full = path.join(dir, f);
+  // 权威目录里当前态读不出 uid（权限/占用/JSON 坏）时，按回退顺序找同渠道的另一目录
+  // （dirs 已排好：未迁移=旧在前、已迁移=新在前）；同 uid 的残留副本不配当回退
+  // （那是迁移拷贝/旧快照，不是"另一份真凭据"），uid 采不到才继续往后走。
+  for (const { dir: d, name: f } of allFiles) {
     const channel = /-ai\.info$/i.test(f) ? "workbuddy_ai" : "workbuddy";
-    const isHistory = !/^workbuddy-desktop(-ai)?\.info$/i.test(f);
+    if (!/^workbuddy-desktop(-ai)?\.info$/i.test(f)) continue;
+    if (currentUidByChannel[channel]) continue; // 权威目录已拿到 uid
+    if (currentDirByChannel[channel] === d) continue; // 这一遍只找"非当前目录"的另一份
+    const full = path.join(d, f);
+    try {
+      if (fs.existsSync(`${full}.logged-out`)) continue;
+      // 回退候选同一把尺子：可解出 uid 即可（与权威采集解耦语义一致）
+      const uid = wbFileUid(full);
+      if (!uid) continue;
+      currentUidByChannel[channel] = uid;
+      currentDirByChannel[channel] = d; // 当前态目录跟着回退（否则同 uid 候选会被误丢）
+    } catch { /* 继续下一个目录 */ }
+  }
+  for (const { dir: d, name: f } of allFiles) {
+    const full = path.join(d, f);
+    const channel = /-ai\.info$/i.test(f) ? "workbuddy_ai" : "workbuddy";
+    const isCurrentFile = /^workbuddy-desktop(-ai)?\.info$/i.test(f);
+    const isHistory = !isCurrentFile || currentDirByChannel[channel] !== d;
     {
       try {
         // 官方登出标记：文件还在但已被标记登出，这份快照作废
@@ -276,7 +470,8 @@ function scanWorkBuddy() {
         if (parsed && hasEncryptedWrapper(parsed)) {
           const dec = decryptWbFields(parsed);
           if (!dec) {
-            out.push({ channel, uid: "", name: "", token: "", refreshToken: "", source: "scan", encrypted: true, file: f });
+            // 加密解不开时同样带目录前缀：多目录时区分来源，避免与另一目录同名文件混淆
+            out.push({ channel, uid: "", name: "", token: "", refreshToken: "", source: "scan", encrypted: true, file: dirs.length > 1 ? `${path.basename(d)}/${f}` : f });
             continue;
           }
           effective = dec;
@@ -284,6 +479,9 @@ function scanWorkBuddy() {
         const token = extractWbToken(effective, typeof effective === "string" ? effective : "");
         if (!token) continue;
         const uid = pick(effective, /^(uid|userId|user_id|sub)$/i) || uidFromJwt(token);
+        // 非权威目录的「当前文件名」文件 = 新旧并存的另一方：uid 与权威当前态一致则丢弃
+        // （同一账号的陈旧副本，开源用户半迁移态最常见），不一致才按快照走（另一账号的真残留）
+        if (isCurrentFile && isHistory && uid && currentUidByChannel[channel] === uid) continue;
         const cand = {
           channel,
           uid,
@@ -298,7 +496,8 @@ function scanWorkBuddy() {
             editionType: pick(effective, /^editionType$/i),
           },
           source: "scan",
-          file: isHistory ? `${f}（历史快照）` : f,
+          // 多目录（新/旧布局）同扫时同名文件带目录前缀区分来源；单目录扫描行为不变
+          file: isHistory ? `${dirs.length > 1 ? `${path.basename(d)}/` : ""}${f}（历史快照）` : f,
           // isCurrent = 本机当前登录态（非历史快照）；history = 旧账号残留快照。
           // 「从本机软件导入」面板与 proxy_scan_import 的身份回查都以这对标记为准：
           // 快照在别的机器导出的 JSON 包里永远不会被 .logged-out 标记拦下，只能靠
@@ -310,9 +509,9 @@ function scanWorkBuddy() {
         // 列表出现多行一模一样的「历史快照」）：
         //   · 与本机当前登录态**不同 uid** 的快照：同 uid 留 mtime 最新的一份（刷新链里
         //     最新那把钥匙才可能还能用），uid 不同天然分行；
-        //   · 与当前登录态**同 uid** 的快照：直接丢弃——当前态就是这份凭据最新的载体
-        //     （官方刷新时已把同一账号写回当前文件），再列一行只会"同 uid 两行候选"；
-        //     proxy_scan_import 的 uid 兜底也只认当前态，同 uid 快照没有独立导入语义。
+        //   · 与当前登录态**同 uid** 的快照：当前态文件能读通（解析+解包出 uid）时直接丢弃——
+        //     它代表该账号最新载体；当前态文件读不通（旧版导出骨架、损坏）时不能拿它"代表"，
+        //     快照照常成行，凭据不能凭空消失。
         // uid 为空的快照按文件名建桶不塌缩（大概率加密行/不同身份，本就不该互替）。
         if (isHistory) {
           if (uid && currentUidByChannel[channel] === uid) continue; // 同 uid：当前态代表它
@@ -4866,5 +5065,8 @@ module.exports = {
   OAUTH_PORT,
   wbAuthDir,
   wbAuthCandidateDirs,
+  wbAuthDirForChannel,
+  wbAuthLayout,
+  wbMigratedMarkers,
   traeStoragePaths,
 };

@@ -72,6 +72,7 @@ async function refresh() {
   };
   mem.pending.browse = supersede.value.length + classify.value.length + dedup.value.length;
   loadedOnce.value = true;
+  drainAutoBacklog();
 }
 
 const batchBusy = ref(false);
@@ -315,6 +316,18 @@ async function runBatch(kinds: ("supersede" | "classify" | "dedup")[], opts: { s
   }
 }
 
+/** 总开关「按照建议自动处理」开着时，队列里不允许继续躺待确认：
+ *  历史滞留（升级前自动确认跳过的「无新条」失效提示）与自动执行失败回落的条目，
+ *  在刷新/进入页面时顺手按推荐补清——否则总开关承诺的「开启后不再进本页等人工」会被旧条打破。
+ *  batchBusy 防重入：runBatch 内部的 refresh 发生在批处理期间，不会再触发新一轮，
+ *  所以失败项不会被无限重试；只有之后的新事件或重进页面才会再试一次。 */
+function drainAutoBacklog() {
+  if (!loadedOnce.value || batchBusy.value || busy.value || !autoAllState.value.on) return;
+  const kinds = (["supersede", "classify", "dedup"] as const).filter((k) => counts.value[k] > 0);
+  if (!kinds.length) return;
+  void runBatch(kinds, { skipConfirm: true });
+}
+
 const undoBusy = ref(false);
 /** 撤销进度（条数多时按钮上给个「撤销中 x/N」，避免长任务看起来像卡住） */
 const undoProgress = ref("");
@@ -426,6 +439,14 @@ watch(
     if (k === "classify" || k === "dedup" || k === "supersede") tab.value = k;
   },
   { immediate: true },
+);
+/** 三细键全开（页头总开关为「开」）变更时也补清一次：
+    覆盖「配置晚于面板挂载才载入」或「别处（配置 · 自动化）把三个开关全打开」的场景。 */
+watch(
+  () => autoAllState.value.on,
+  (on) => {
+    if (on) drainAutoBacklog();
+  },
 );
 
 defineExpose({ refresh, total });

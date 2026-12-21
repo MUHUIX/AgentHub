@@ -42,7 +42,7 @@ function genRecords(count: number) {
   for (let i = 0; i < count; i++) {
     const m = models[i % models.length];
     const d = new Date(2026, 8, 4 - (i % 60), Math.floor(8 + seed(i) * 12), Math.floor(seed(i * 2) * 60));
-    const source = ["zcode", "codex", "dsh", "workbuddy", "workbuddy-ai", "reasonix", "codebuddy", "qoder", "qoder-cn", "antigravity", "antigravity-ide"][i % 11];
+    const source = ["zcode", "codex", "dsh", "workbuddy", "workbuddy-ai", "reasonix", "codebuddy", "qoder", "qoder-cn", "antigravity", "antigravity-ide", "bohr"][i % 12];
     // Qoder / Antigravity 系官方模型：本地按 credits 额度点计量（与真实口径一致），Antigravity 另有真实输出 token
     const official = source === "qoder" || source === "antigravity" || source === "antigravity-ide";
     const input = official ? 0 : Math.round(8000 + seed(i * 13) * 90000);
@@ -142,9 +142,10 @@ const mock = {
                 { source: "qoder-cn", enabled: false, dataDir: null },
                 { source: "antigravity", enabled: false, dataDir: null },
                 { source: "antigravity-ide", enabled: false, dataDir: null },
+                { source: "bohr", enabled: true, dataDir: null },
               ],
               sourceVisibility: {
-                order: ["zcode", "codex", "dsh", "workbuddy", "workbuddy-ai", "reasonix", "codebuddy", "qoder", "qoder-cn", "antigravity", "antigravity-ide"],
+                order: ["zcode", "codex", "dsh", "workbuddy", "workbuddy-ai", "reasonix", "codebuddy", "qoder", "qoder-cn", "antigravity", "antigravity-ide", "bohr"],
                 hidden: [],
                 initialized: true,
               },
@@ -176,6 +177,7 @@ const mock = {
             { id: "antigravity-ide", name: "Antigravity IDE", enabled: false, visible: true },
             { id: "doubao", name: "豆包", enabled: true, visible: true },
             { id: "doubao-work", name: "豆包工作", enabled: true, visible: true },
+            { id: "bohr", name: "玻尔科学", enabled: true, visible: true },
           ]); break;
           case "doubao_watch_status": resolve({ installed: false, reason: "mock" }); break;
           case "detect_source": {

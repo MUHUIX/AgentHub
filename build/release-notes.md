@@ -1,3 +1,37 @@
+# v2.11.0 更新说明
+
+> 插件体系升级到「市场 + 脚本宿主」：桌面新增插件市场（市场/已安装/历史三 tab），脚本宿主渠道正式进入号池与网关路由，WorkBuddy 登录态适配 5.13.1 新版目录布局，并新增玻尔·科学空间用量数据源。需配合 `AgentHub_skill` v0.3.0 使用。覆盖安装即可，配置与数据无需迁移。
+
+## 新增（插件市场）
+
+- **PluginMarketSection.vue**：桌面插件市场入口，市场/已安装/历史三 tab。市场含搜索框与来源选择器，一键安装→授权→启用；已安装支持启停、卸载与脚本渠道账户操作；历史从本机脱敏操作日志读取，支持分页与失败重试。颜色全部走 global.css 的 :root token。
+- **SettingsDialog.vue**：接入插件市场 tab 挂载点。
+- **插件操作日志**：安装/更新/启停/卸载经 oplog 落库；市场浏览、已装列表、登录方式枚举与 OAuth 轮询不写历史，仅 OAuth 启动/成功/取消记一条，避免污染持久历史。
+
+## 新增（脚本宿主进号池与路由）
+
+- **plugin-host.cjs**：脚本包管理统一走签名宿主控制面，不经普通渠道或号池授权；RPC 超时/连接中断统一收敛为可操作说明，变更类操作失败时恢复操作前登记文件并重启宿主，避免半完成状态。
+- **provider-session / stdio-transport**：脚本宿主握手窗口放宽到 60s（多包 worker 首次 initialize 更充裕）；动态渠道只对签名清单声明 `ai.opencode-host@1` 的宿主开放，运行时单方面上报能力不能绕过签名清单。
+- **services / routing / model-catalog / server**：脚本宿主渠道（自持凭据、无号池账号）纳入路由候选集合与渠道集合，可按 channel 启停；同一渠道号池型插件与脚本宿主并存时，有可用号池账号则号池优先、无账号则脚本宿主优先；区分「脚本宿主自持凭据」与「普通插件 catalogMode:public 仍需账号执行」两种语义。
+- **用量事件按 mode 合并**：delta 累加、snapshot 覆盖，避免后到 snapshot 覆盖先前累计值；脚本宿主登录态凭据信封对齐桌面 safeStorage / headless `AGENTHUB_SECRET_KEY` 口径。
+
+## 新增（数据源与环境适配）
+
+- **adapter-bohr.cjs**：玻尔·科学空间（bohrium / scix，SciMaster）用量适配器，权威数据源 `~/.bohrium/brain.db` 的 `model/call-end` 事件；口径与 DSH 对齐，按会话日×模型幂等收编；已接入 sync-adapter 数据源列表。
+- **WorkBuddy 5.13.1 目录迁移**：wbClient/discovery/ideswitch 适配 `~/.workbuddy/auth` 新布局与 `.migrated` 官方迁移标记，旧 `CodeBuddyExtension` 路径仅兜未迁移老客户端与国际版；双区按渠道区分、权威目录以标记为据，残留副本不冒充当前态；提供 `AGENTHUB_WB_AUTH_DIR` / `FORCE_NEW` / `FORCE_LEGACY` 排障开关。
+- **模型目录**：保留 OpenCode/Magpie provider 原生 limits 与能力标志（context/output/reasoning/toolCall），脚本宿主模型经共享缓存后元数据不丢。
+
+## 修复
+
+- **记忆中枢**：失效条目自动处理路径放行「只有旧条、无新条」的疑似矛盾提示（此前直接 return 导致其永远滞留收件箱），确认口径与「一键推荐处理全部」一致，原文保留、可撤销。
+- **插件 feed / updater**：feed 条目补 category/source 扩展字段；更新前权限与版本变化提示口径对齐。
+
+## 验证口径
+
+- `tools/proxy-wb-selftest.cjs` 覆盖 WorkBuddy 新旧布局、迁移标记、双 uid 收编与切号目录判定。
+- `tools/opencode-host-runtime-selftest.cjs` 覆盖脚本宿主握手 providerId、模型目录、流事件与 worker 退出快速失败。
+- 所有改动文件走 `node --check`；`npm run build`（vue-tsc + vite）由发布流水线作为打包前门禁执行。
+
 # v2.10.6 更新说明
 
 > 接入 OpenCode / Magpie 脚本插件宿主：主程序清单新增 `ai.opencode-host@1` 能力与 `script.spawn` 权限，官方签名信任 com.agenthub.opencode-host；provider 握手对脚本宿主按动态渠道校验。需配合 `AgentHub_skill` v0.2.15 使用。覆盖安装即可，配置与数据无需迁移。

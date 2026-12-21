@@ -462,7 +462,7 @@ async function handleCompletion(req, res, ctx, protocol) {
       if (binding.unavailable) continue;
       try {
         const captured = services.check(binding.channel, () => authorizeChannel(binding.channel));
-        bindings.push({ ...binding, serviceRef: captured.ref });
+        bindings.push({ ...binding, serviceRef: captured.ref, scriptHost: captured.scriptHost === true });
       } catch { /* Unavailable sources must not reach routing/account selection. */ }
     }
     if (!bindings.length) {
@@ -478,6 +478,12 @@ async function handleCompletion(req, res, ctx, protocol) {
       const capable = bindings.filter((binding) => routeAssist.supportsBinding(binding, needs));
       if (capable.length) bindings.splice(0, bindings.length, ...capable);
     }
+    // 脚本宿主渠道（ai.opencode-host@1）没有号池账号，路由候选不能只从
+    // channelsWithAccounts() 里选；这里只把本次实际捕获且确认由脚本宿主执行的渠道
+    // 作为额外候选交给路由层，普通号池型插件渠道不在此列。
+    const scriptChannels = [...new Set(
+      bindings.filter((binding) => binding.scriptHost === true).map((binding) => binding.channel)
+    )];
     // 组成员按「渠道 + 实际模型」逐个选：同一渠道可以挂多个成员，渠道级 pick 会永远只命中第一条。
     const groupRows = group ? bindings.filter((m) => m.groupName) : [];
     const groupMode = groupRows.length > 0;
@@ -579,9 +585,14 @@ async function handleCompletion(req, res, ctx, protocol) {
           catalogExcludeAccounts: creditCatalogExclude,
           scopeOf: (item) => routing.groupMemberKey(item),
         });
-        if (!picked) break;
-        binding = picked.binding;
-        pinAccountId = picked.row.account.id;
+        if (picked) {
+          binding = picked.binding;
+          pinAccountId = picked.row.account.id;
+        } else {
+          // 积分选号只认号池账号；全部落空时回落到组内其他可执行成员（含脚本宿主渠道）。
+          binding = routing.pickGroupMember(groupRows, "priority", excluded, blockedMembers, `group:${group.name}`, scriptChannels);
+          if (!binding) break;
+        }
       } else if (!groupMode && c.routing.strategy === "credit-first") {
         const picked = creditPicker.pickWithExplicit({
           bindings, excludeChannels: excluded, triedAccounts,
@@ -589,15 +600,25 @@ async function handleCompletion(req, res, ctx, protocol) {
           scopeOf: (item) => item.channel,
           explicitChannel, failover: c.routing.failover !== false,
         });
-        if (!picked) break;
-        binding = picked.binding;
-        pinAccountId = picked.row.account.id;
+        if (picked) {
+          binding = picked.binding;
+          pinAccountId = picked.row.account.id;
+        } else {
+          const channel = routing.pick(model, [...excluded], scriptChannels);
+          if (!channel) break;
+          binding = bindings.find((m) => m.channel === channel);
+          if (!binding) {
+            excluded.add(channel);
+            if (c.routing.failover === false) break;
+            continue;
+          }
+        }
       } else if (groupMode) {
         // 组请求不看全局路由策略：成员顺序 / 轮询由组自己决定，失败自动换下一个还能用的成员
-        binding = routing.pickGroupMember(groupRows, group.strategy, excluded, blockedMembers, `group:${group.name}`);
+        binding = routing.pickGroupMember(groupRows, group.strategy, excluded, blockedMembers, `group:${group.name}`, scriptChannels);
         if (!binding) break;
       } else {
-        const channel = routing.pick(model, [...excluded]);
+        const channel = routing.pick(model, [...excluded], scriptChannels);
         if (!channel) break;
         binding = bindings.find((m) => m.channel === channel);
         if (!binding) {

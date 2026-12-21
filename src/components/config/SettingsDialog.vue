@@ -9,10 +9,12 @@
   ============================================================
 -->
 <!-- 全局设置弹窗：左下角设置按钮打开。通用 / WebDAV 同步 / 同步时间 / 数据与备份 / 模型与网关 / 反馈与需求 / 检查更新，
-     左列模块按钮点击切换，右侧内容定高滚动（弹窗大小固定，不随内容长高）；
+     左列模块按钮点击切换；弹窗尺寸固定为主窗口的 3/4、随窗口等比缩放，
+     右侧内容填满并内滚（弹窗不随内容长高）；
      各模块自己的配置不在弹窗里，在对应板块右上「配置」按钮切换的配置页中 -->
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
+import { useEventListener } from "@vueuse/core";
 import { useAppStore } from "../../stores/app";
 import { SETTINGS_TABS, type SettingsTab } from "../../types";
 import { isWebTransport } from "../../api/caps";
@@ -89,32 +91,50 @@ watch(
   { immediate: true }
 );
 
-/** 宽度按页签自适应：其余五页是表单流（780px 正好），模型与网关页是 4 列表格 + 来源优先级双栏，
- *  780px 时右列可用宽仅 ≈550px（780 − 32 padding − 176 左列 − 14 gap − 8 滚动条内边距），
- *  表格必然挤成换行，故该页单独放宽到 1040px。外置插件页是插件列表，900px 足够。 */
+/** 弹窗尺寸固定为「主窗口的 3/4」，并随窗口缩放等比变化。
+ *  为什么不再按页签切宽度：旧逻辑给 models / plugins / pet 三页单独放宽到 1040 / 940，
+ *  其余 780 —— 切页签时弹窗会跳一下尺寸，且这套固定值在主窗口本来就只有 ~900px 宽时
+ *  直接顶到 max-width 兜底，宽度差被抹平，"按页放宽"实际并不成立。
+ *  现在统一走 75vw / 75vh：宽、高都跟窗口成固定比例，切页签尺寸不动，拖窗口即等比缩放。
+ *  小窗口（<800px）强制贴边（100vw - 24px），但绝不回退到 min(固定px, ...) 混合口径。 */
+const winW = ref(window.innerWidth);
+const winH = ref(window.innerHeight);
+const onWinResize = () => {
+  winW.value = window.innerWidth;
+  winH.value = window.innerHeight;
+};
+// VueUse 托管监听，组件卸载自动解绑（本组件在 App.vue 常驻挂载，不会反复装卸）
+useEventListener(window, "resize", onWinResize, { passive: true });
+
+/** 3/4 主窗口；窄窗口（<800px）走贴边 */
 const dialogWidth = computed(() => {
-  if (app.settingsTab === "models") return "1040px";
-  if (app.settingsTab === "plugins") return "940px";
-  // 桌宠页：四张卡片里三张是「左说明 + 右滑块/分段」，780px 时滑块会被挤到下一行，故单独放宽
-  if (app.settingsTab === "pet") return "1040px";
-  return "780px";
+  if (winW.value < 800) return `${Math.max(winW.value - 24, 0)}px`;
+  return `${Math.round(winW.value * 0.75)}px`;
 });
-/** 模型与网关页内容更长（三块卡片），高度同步给一点，避免一屏只看到一块半 */
-const layoutHeight = computed(() =>
-  app.settingsTab === "models" || app.settingsTab === "plugins" || app.settingsTab === "pet"
-    ? "min(640px, calc(100vh - 160px))"
-    : "min(560px, calc(100vh - 200px))"
-);
+/** 高度同理取窗口 3/4，矮窗口（<560px）贴边 */
+const dialogHeight = computed(() => {
+  if (winH.value < 560) return `${Math.max(winH.value - 24, 0)}px`;
+  return `${Math.round(winH.value * 0.75)}px`;
+});
+/** 内部版式：sd-layout 撑满 body 的 100% 高（见样式层），弹窗整体走纵向 flex：
+ *  header 固定不参与伸缩，剩余高度整份给 body，超高由右列 sd-scroll 自己滚。 */
 </script>
 
 <template>
-  <el-dialog v-model="app.settingsOpen" class="settings-dialog" :width="dialogWidth" align-center append-to-body>
+  <el-dialog
+    v-model="app.settingsOpen"
+    class="settings-dialog sd-dialog"
+    :width="dialogWidth"
+    :style="{ height: dialogHeight }"
+    align-center
+    append-to-body
+  >
       <template #header>
         <div>
           <div class="sd-title">设置</div>
         </div>
       </template>
-    <div class="sd-layout" :style="{ height: layoutHeight }">
+    <div class="sd-layout">
       <div class="sd-nav">
         <button
           v-for="t in tabs"
@@ -142,20 +162,20 @@ const layoutHeight = computed(() =>
           <b>配置未加载，当前显示的是默认值</b>
           <div style="margin-top:4px;opacity:.9">{{ configError }}</div>
         </div>
-        <div v-if="visited.general" v-show="app.settingsTab === 'general'"><ConfigGeneralSection /></div>
+        <div v-if="visited.general" v-show="app.settingsTab === 'general'" class="sd-pane"><ConfigGeneralSection /></div>
         <!-- 桌宠组件：独立悬浮窗模块（electron/pet/）的控制台，懒挂载同上 -->
-        <div v-if="visited.pet" v-show="app.settingsTab === 'pet'"><ConfigPetSection /></div>
-        <div v-if="visited.webdav" v-show="app.settingsTab === 'webdav'"><ConfigWebdavSection /></div>
-        <div v-if="visited.timing" v-show="app.settingsTab === 'timing'"><ConfigTimingSection /></div>
-        <div v-if="visited.data" v-show="app.settingsTab === 'data'"><ConfigDataSection /></div>
-        <div v-if="visited.models" v-show="app.settingsTab === 'models'"><ConfigModelsSection /></div>
+        <div v-if="visited.pet" v-show="app.settingsTab === 'pet'" class="sd-pane"><ConfigPetSection /></div>
+        <div v-if="visited.webdav" v-show="app.settingsTab === 'webdav'" class="sd-pane"><ConfigWebdavSection /></div>
+        <div v-if="visited.timing" v-show="app.settingsTab === 'timing'" class="sd-pane"><ConfigTimingSection /></div>
+        <div v-if="visited.data" v-show="app.settingsTab === 'data'" class="sd-pane"><ConfigDataSection /></div>
+        <div v-if="visited.models" v-show="app.settingsTab === 'models'" class="sd-pane"><ConfigModelsSection /></div>
         <!-- 外置插件：独立页签常驻（桌面端），未安装时页内是空态导入引导 -->
-        <div v-if="visited.plugins" v-show="app.settingsTab === 'plugins'">
+        <div v-if="visited.plugins" v-show="app.settingsTab === 'plugins'" class="sd-pane">
           <ConfigPluginsSection />
         </div>
-        <div v-if="visited.feedback" v-show="app.settingsTab === 'feedback'"><ConfigFeedbackSection /></div>
+        <div v-if="visited.feedback" v-show="app.settingsTab === 'feedback'" class="sd-pane"><ConfigFeedbackSection /></div>
         <!-- 检查更新：软件更新独立页签（原在通用内整体搬入），更新通知 / 托盘跳转也落到这里 -->
-        <div v-if="visited.update" v-show="app.settingsTab === 'update'"><ConfigUpdateSection /></div>
+        <div v-if="visited.update" v-show="app.settingsTab === 'update'" class="sd-pane"><ConfigUpdateSection /></div>
       </div>
     </div>
   </el-dialog>
@@ -174,16 +194,33 @@ const layoutHeight = computed(() =>
 .settings-dialog {
   max-width: calc(100vw - 48px);
 }
-/* 弹窗体定高：左列按钮 + 右列内容都在这个高度里，内容超出由右列自己滚 */
+/* 本弹窗：尺寸固定为主窗口的 3/4（宽高各 :style 绑定，见 script 的 dialogWidth / dialogHeight），
+   窗口 resize 即等比缩放；min/max 只做"贴窗口边界"的兜底，不是 min(固定px,…) 的混合口径 */
+.sd-dialog {
+  min-width: 680px;
+  min-height: 420px;
+  max-height: calc(100vh - 48px);
+  display: flex;
+  flex-direction: column;
+}
+/* 头部固定高，弹性盒里不参与伸缩 */
+.sd-dialog :deep(.el-dialog__header) {
+  flex: none;
+}
+/* body 不再写死 min(640px,…)：弹窗高度已由外层定死，剩余空间整份交给 body，
+   body 内部再分配（左列导航 / 右列内容），超高由右列自己滚 */
 .settings-dialog :deep(.el-dialog__body) {
   padding: 14px 16px 16px;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
 }
+/* 版式容器：填满 body 给的全部高度（旧口径写死 min(560px,…) 已删） */
 .sd-layout {
   display: grid;
   grid-template-columns: 176px minmax(0, 1fr);
   gap: 14px;
-  /* 高度由 :style 按页签下发（模型与网关页更高），这里只兜底 */
-  height: min(560px, calc(100vh - 200px));
+  height: 100%;
 }
 .sd-nav {
   display: flex;
@@ -244,13 +281,38 @@ const layoutHeight = computed(() =>
   color: var(--accent-strong);
   opacity: 0.75;
 }
-/* 右列内容：定高内滚；cfg-sec 的纵向节奏在这里生效 */
+/* 右列内容：撑满 sd-layout 的整行高，超出滚动（min-height:0 是 grid 子项可滚的关键，
+   否则内容会把行高撑开、弹窗就跟着长高，等于回到旧 bug） */
 .sd-scroll {
   min-width: 0;
+  min-height: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
   overflow-y: auto;
   padding: 2px 6px 2px 2px;
 }
 .sd-scroll::-webkit-scrollbar {
   width: 6px;
+}
+/* 页签外层 div：允许收缩（min-width/height:0 让内部宽表格不撑破右列），
+   不设 height:100% —— 内容不足一屏时若强撑满会在弹窗底部留一大块空白；
+   纵向滚动统一交给父级 .sd-scroll，内容组件（flex 列）按自身高度铺开即可 */
+.sd-pane {
+  min-width: 0;
+  min-height: 0;
+}
+/* 窄窗口兜底：680px 最小宽会顶出小窗口（比如半屏），此时让位给"贴边"，
+   与 script 里 <800px 强制贴边的口径一致 */
+@media (max-width: 760px) {
+  .sd-dialog {
+    min-width: 0;
+  }
+}
+/* 矮窗口兜底：420px 最小高同理 */
+@media (max-height: 480px) {
+  .sd-dialog {
+    min-height: 0;
+  }
 }
 </style>

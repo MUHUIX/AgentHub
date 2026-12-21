@@ -56,7 +56,7 @@ async function pullLatestModels(channels?: string[]) {
   const wanted = channels === undefined ? undefined : [...new Set(channels.filter(Boolean))];
   // 没有账号的渠道拉不到 account 目录，只会在结果里刷一片「失败」；先提示去号池
   if (wanted !== undefined && !wanted.length) {
-    ElMessage.warning("号池里还没有可用账号，先到「号池管家」添加并上线账号");
+    ElMessage.warning("当前没有可拉取模型的渠道：号池里还没有可用账号；若使用 Magpie / OpenCode 脚本插件，请先在插件市场登录");
     return;
   }
   // 号池渠道的目录只有外置插件能拉：插件没装/没启用时先提示，别让后端回一句 503。
@@ -676,13 +676,22 @@ async function saveGroup() {
   }
 }
 
-/** 渠道下拉候选：优先有账号的渠道，退化为全清单；名称口径与切换条 / 上游启闭一致 */
+/** 渠道下拉候选：优先有账号的渠道，退化为全清单；名称口径与切换条 / 上游启闭一致。
+ *  OpenCode/Magpie 脚本宿主渠道不在号池渠道表里，从当前模型目录现算补齐，
+ *  否则覆盖 / 模型组表单选不到它们。 */
 const channelOptions = computed(() => {
   const list = lgw.channels.length ? lgw.channels : lgw.allChannels;
-  return list.map((c) => ({
+  const out = list.map((c) => ({
     id: c.id,
     display: channelDisplayById.value.get(c.id) || channelName(c.id),
   }));
+  const seen = new Set(out.map((c) => c.id));
+  for (const channel of tabChannels.value) {
+    if (!channel.id || seen.has(channel.id)) continue;
+    seen.add(channel.id);
+    out.push({ id: channel.id, display: channel.display });
+  }
+  return out;
 });
 
 // ---- 「实际模型名」下拉：选项来自「后方所选渠道」的原生模型清单 ----
@@ -1076,10 +1085,10 @@ onMounted(async () => {
                       </template>
                       <template v-else-if="channelTab">
                         该渠道当前没有可用模型 —— 常见原因：号池里还没有这个渠道的账号、渠道在「路由与渠道」里被关闭、
-                        或执行插件未运行 / 未授权。三种都处理完后点上面的「拉取最新模型」。
+                        脚本插件尚未登录，或执行插件未运行 / 未授权。处理完后点上面的「拉取最新模型」。
                       </template>
                       <template v-else>
-                        暂无可用模型 —— 点击「拉取最新模型」更新目录；号池渠道由已启用且授权的执行插件自动接管，
+                        暂无可用模型 —— 点击「拉取最新模型」更新目录；号池渠道与 Magpie / OpenCode 脚本渠道由已启用且授权的执行插件自动接管，
                         同一渠道装了多个插件时到「设置 · 外置插件 → 设置」里固定来源；自定义供应商请在供应商页面导入模型
                       </template>
                     </td>

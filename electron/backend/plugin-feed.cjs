@@ -29,6 +29,13 @@ function parseIndex(raw) {
       platforms: Array.isArray(entry.platforms) ? entry.platforms : [],
       url: entry.url,
       sha256: entry.sha256.toLowerCase(),
+      // 扩展字段（市场展示用）
+      description: typeof entry.description === "string" ? entry.description : "",
+      icon: typeof entry.icon === "string" ? entry.icon : "",
+      author: typeof entry.author === "string" ? entry.author : "",
+      category: typeof entry.category === "string" ? entry.category : "provider", // provider / tool / theme
+      source: typeof entry.source === "string" ? entry.source : "official", // official / community
+      homepage: typeof entry.homepage === "string" ? entry.homepage : "",
     };
   });
 }
@@ -125,12 +132,14 @@ function catalog(entries, { installed = new Map(), hostVersion = "0.0.0", target
         && typeof gapOf === "function" && (gapOf(entry.id) || []).length > 0;
       out.push({
         id: entry.id, name: entry.name, version: entry.version, url: entry.url, sha256: entry.sha256,
+        description: entry.description, icon: entry.icon, author: entry.author, category: entry.category, source: entry.source, homepage: entry.homepage,
         installed: true, currentVersion: local.version, installable: false, updatable, required, repairable,
         supported, reason,
       });
     } else {
       out.push({
         id: entry.id, name: entry.name, version: entry.version, url: entry.url, sha256: entry.sha256,
+        description: entry.description, icon: entry.icon, author: entry.author, category: entry.category, source: entry.source, homepage: entry.homepage,
         installed: false, currentVersion: "", installable: supported, updatable: false, required: false,
         repairable: false,
         supported, reason,

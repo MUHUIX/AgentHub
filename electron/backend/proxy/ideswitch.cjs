@@ -10,8 +10,10 @@
  */
 // 反代网关 · 本地 IDE 快捷切换账号：把号池账号一键应用为本地桌面客户端的当前登录态
 //
-// WorkBuddy 双区：登录文件在同目录下按文件名区分（中国区 workbuddy-desktop.info /
-//   国际版 workbuddy-desktop-ai.info），明文 JSON 是登录驱动源 —— 合并式写回，只动凭据字段。
+// WorkBuddy 双区：登录文件按渠道文件名区分（中国区 workbuddy-desktop.info /
+//   国际版 workbuddy-desktop-ai.info）。5.13.1 起权威目录 = ~/.workbuddy/auth
+//   （旧 CodeBuddyExtension\...\auth 已被官方 .migrated 标记宣布迁走，见 discovery.wbAuthDir），
+//   明文 JSON 是登录驱动源 —— 合并式写回，只动凭据字段。
 //   三道安全闸（对齐上游，均为"失败即停"，绝不在拿不准的时候覆盖官方登录态）：
 //     ① 官方已启用 $wbEncrypted 加密包装 → 直接拒绝（我们没有官方密钥，写进去就是破坏登录）
 //     ② 写前记哈希、写时校验：期间官方客户端若回写过，本次切换作废，让用户重试
@@ -56,7 +58,14 @@ const WB_ROOT_KEYS = ["account", "auth", "accounts", "allAccounts"];
 
 function wbAuthFile(channel) {
   const name = WB_AUTH_FILES[channel];
-  return name ? path.join(discovery.wbAuthDir(), name) : "";
+  // 按渠道取权威目录：开源用户机器版本不可预知（老版=旧目录、新版=新目录、只更新了一区=
+  // 两目录并存且各区归属不同），单目录口径会把两区定死在同一边——见 discovery.wbAuthDirForChannel
+  return name ? path.join(discovery.wbAuthDirForChannel(channel), name) : "";
+}
+
+/** 该渠道本机有没有 WorkBuddy 客户端（进程探测：老版加载器名 + 5.13.1 主程序新名都认） */
+function wbChannelInstalled(channel) {
+  return !!wbClient.findWorkbuddyExe(channel) || wbClient.isWorkbuddyRunning(channel).running;
 }
 
 /** raccoon（商汤小浣熊）本地登录文件：~/.box-agent/config/auth.json（明文 JSON，box-agent 与 Electron 共用）。
@@ -709,8 +718,10 @@ function precheckSwitch(acc) {
   if (!file) return { supported: false, reason: `渠道 ${channel} 不支持写回本地客户端` };
   const exist = fs.existsSync(file);
   const exe = wbClient.findWorkbuddyExe(channel);
-  // 若文件不存在，且既无程序路径又无配置目录，才判定为未安装客户端
-  if (!exist && !exe && !fs.existsSync(path.dirname(file))) {
+  // 若文件不存在，且既无程序路径又无配置目录，才判定为未安装客户端。
+  // 目录判定托底到布局全表（开源用户可能只装了一代；新目录不存在老目录存在的机器，
+  // 以及反过来，都必须给出正确的写入目标而不是误报未安装）
+  if (!exist && !exe && !fs.existsSync(path.dirname(file)) && !discovery.wbAuthDir()) {
     return { supported: false, reason: "未检测到本机安装了对应客户端（未找到程序且未找到配置目录）" };
   }
   let json = {};

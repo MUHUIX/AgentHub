@@ -93,6 +93,7 @@ function validateManifest(manifest) {
   uniqueStrings(manifest.permissions.optional, "optional permissions", { nonempty: false });
   check(!manifest.permissions.required.some(value => manifest.permissions.optional.includes(value)), "Permission is both required and optional");
   check(manifest.permissions.required.every(value => ["pool.forward-scoped", "network.outbound", "storage.private", "request.headers.read", "script.spawn"].includes(value)), "Unsupported required permission");
+  check(manifest.permissions.optional.every(value => ["pool.forward-scoped", "network.outbound", "storage.private", "request.headers.read", "script.spawn"].includes(value)), "Unsupported optional permission");
   keys(manifest.contributes, ["providers"], "contributes");
   // Other extension points are added with their own schema, never a catch-all execute hook.
   const OPENCODE_HOST_CAP = "ai.opencode-host@1";

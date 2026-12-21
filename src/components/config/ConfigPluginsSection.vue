@@ -16,6 +16,7 @@ import { useAppStore } from "../../stores/app";
 import { isWebTransport } from "../../api/caps";
 import { timeAgo } from "../../composables/useFormat";
 import * as api from "../../api/ipc";
+import PluginMarketSection from "./PluginMarketSection.vue";
 
 const app = useAppStore();
 const webMode = isWebTransport();
@@ -26,6 +27,7 @@ const sourceError = ref("");
 const updateStatus = ref<api.PluginUpdateStatus | null>(null);
 const sourceDialog = ref<{ open: boolean; plugin: api.PluginInfo | null }>({ open: false, plugin: null });
 const sourceBusy = ref("");
+const marketDialog = ref(false);  // 插件市场弹窗（大卡片网格视图）
 
 /** 官方插件全量目录（未安装项也含，用于灰显 + 逐条「安装」） */
 const catalog = ref<api.PluginCatalogEntry[]>([]);
@@ -406,7 +408,10 @@ onBeforeUnmount(() => {
         <div class="cfg-sec-title">外置插件</div>
       </div>
       <div class="cfg-sec-actions">
-        <el-tooltip content="从本地 zip 包手动安装；在线安装请直接点下方目录里的「安装」" placement="top">
+        <button class="btn btn-ghost" :disabled="!!busy" @click="marketDialog = true">
+          <i class="ph ph-storefront" style="margin-right: 4px"></i>浏览市场
+        </button>
+        <el-tooltip content="从本地 zip 包手动安装；在线安装请直接点「浏览市场」或下方目录里的「安装」" placement="top">
           <span style="display: inline-flex">
             <button class="btn btn-ghost" :disabled="busy === 'install'" @click="onInstall">
               <i class="ph ph-folder-open" style="margin-right: 4px"></i>
@@ -759,6 +764,26 @@ onBeforeUnmount(() => {
       <div v-if="dialogIdleChannels.length" class="psd-note">
         另有 {{ dialogIdleChannels.length }} 个渠道需待插件启动后加载：{{ dialogIdleChannels.join("、") }}
       </div>
+    </el-dialog>
+
+    <!-- 插件市场全屏弹窗：市场/已装/历史三 tab，一键授权安装、一键卸载、多源切换 -->
+    <el-dialog
+      v-model="marketDialog"
+      class="ps-market-dialog"
+      width="90%"
+      :style="{ height: '85vh' }"
+      align-center
+      append-to-body
+      destroy-on-close
+      :show-close="true"
+    >
+      <template #header>
+        <div class="pmd-head">
+          <div class="pmd-title"><i class="ph ph-storefront" style="margin-right: 6px; color: var(--accent);"></i>插件市场</div>
+          <div class="pmd-sub">浏览官方插件与 Magpie / OpenCode 脚本插件市场，支持安装、授权、凭据登录与卸载。</div>
+        </div>
+      </template>
+      <PluginMarketSection v-if="marketDialog" />
     </el-dialog>
   </div>
 </template>
@@ -1374,5 +1399,42 @@ onBeforeUnmount(() => {
   margin-top: 8px;
   font-size: 10.5px;
   color: var(--text-3);
+}
+
+/* ========================================================
+   插件市场全屏弹窗
+   ======================================================== */
+.ps-market-dialog {
+  max-width: calc(100vw - 32px);
+  max-height: calc(100vh - 32px);
+  display: flex;
+  flex-direction: column;
+}
+.ps-market-dialog :deep(.el-dialog__header) {
+  flex: none;
+  margin-right: 0;
+}
+.ps-market-dialog :deep(.el-dialog__body) {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 0;
+  overflow: hidden;
+}
+.pmd-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.pmd-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text);
+  display: inline-flex;
+  align-items: center;
+}
+.pmd-sub {
+  font-size: 11px;
+  color: var(--text-3);
+  line-height: 1.5;
 }
 </style>

@@ -270,6 +270,7 @@ export const CHANNEL_NAMES: Record<string, string> = {
   kuku: "KukuAI（百度文库）",
   monkeycode: "MonkeyCode 国内版",
   monkeycode_intl: "MonkeyCode 国际版",
+  bohr: "玻尔科学",
 };
 export const channelName = (id: string) => CHANNEL_NAMES[id] || id || "-";
 

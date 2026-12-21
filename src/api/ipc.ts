@@ -176,6 +176,9 @@ export const openRepoPage = () => call<void>("open_repo_page");
 /** 用系统默认浏览器打开本项目仓库的链接（设置 · 反馈与需求；主进程侧有域名白名单） */
 export const openExternalUrl = (url: string) =>
   call<{ ok: boolean; message?: string }>("open_external_url", { url });
+/** 由用户主动发起脚本插件登录后，在系统浏览器打开插件返回的 HTTPS 授权地址。 */
+export const openPluginAuthUrl = (url: string) =>
+  call<{ ok: boolean; message?: string }>("open_plugin_auth_url", { url });
 
 /** 订阅主进程广播（更新状态 / WebDAV 进度 / focus-update 跳转信号），返回退订函数。
  *  Web 托管形态走 SSE（信封同形）；纯静态预览（mock）没有事件源 */
@@ -895,7 +898,7 @@ export const pluginList = () => call<PluginInfo[]>("plugin_list");
 export const pluginInstall = () => call<PluginInstallResult>("plugin_install");
 export const pluginUninstall = (id: string) => call<{ ok: boolean; message?: string }>("plugin_uninstall", { id });
 export const pluginToggle = (id: string, enabled: boolean) =>
-  call<{ ok: boolean; message?: string }>("plugin_toggle", { id, enabled });
+  call<{ ok: boolean; message?: string }>("plugin_toggle", { id, enabled }, 90_000);
 export const pluginAuthorize = (id: string, permissions: string[], channels: string[]) =>
   call<{ ok: boolean; authorized?: boolean; message?: string }>("plugin_authorize", { id, permissions, channels });
 export const pluginOpen = (id: string) => call<{ ok: boolean; message?: string }>("plugin_open", { id });
@@ -945,6 +948,13 @@ export type PluginCatalogEntry = {
   /** 平台/宿主版本是否支持 */
   supported: boolean;
   reason: string;
+  // 市场展示字段（来自后端 feed parseIndex）
+  description?: string;
+  icon?: string;
+  author?: string;
+  category?: string; // provider/tool/theme/...
+  source?: string;   // official/community/...
+  homepage?: string;
 };
 export const pluginCatalog = (force = false) =>
   call<{
@@ -960,7 +970,40 @@ export const pluginUpdateApply = (ids?: string[]) =>
   call<{ ok: boolean; results?: { ok: boolean; id: string; version?: string; message?: string }[]; message?: string }>(
     "plugin_update_apply",
     ids && ids.length ? { ids } : {},
+    ids && ids.length ? 300_000 : undefined,
   );
+export type PluginMarketHistoryEntry = {
+  ts: number;
+  op: string;
+  message: string;
+  target: string;
+  level: string;
+  channel?: string;
+};
+export const pluginMarketHistory = (limit = 50, offset = 0) =>
+  call<{ ok: boolean; total?: number; entries?: PluginMarketHistoryEntry[]; message?: string }>(
+    "plugin_market_history", { limit, offset },
+  );
+
+export type ScriptPluginEntry = {
+  id?: string; name: string; label?: string; version?: string; selector?: string; providers?: string[]; enabled?: boolean; runtimeLoaded?: boolean;
+  kind?: string; installable?: boolean; unavailableReason?: string;
+  runtimeStatus?: "running" | "disabled" | "capacity" | "failed";
+  source?: string; publisher?: string; summary?: Record<string, string>; installed?: boolean;
+  installedVersion?: string; installedSource?: string; updateAvailable?: boolean; error?: string; installedAt?: number;
+};
+export type ScriptPluginResult = { ok: boolean; updated?: boolean; enabled?: boolean; unchanged?: boolean; entries?: ScriptPluginEntry[]; packages?: ScriptPluginEntry[]; package?: ScriptPluginEntry; warning?: string; hostRestartFailed?: boolean; rolledBack?: boolean; message?: string };
+export const scriptPluginCatalog = (args: { source?: string; query?: string; force?: boolean } = {}) =>
+  call<ScriptPluginResult>("script_plugin_catalog", args, 65_000);
+export const scriptPluginList = () => call<ScriptPluginResult>("script_plugin_list");
+export const scriptPluginInstall = (args: { name?: string; source: string; selector?: string; providers?: string[] }) =>
+  call<ScriptPluginResult>("script_plugin_install", args, 0);
+export const scriptPluginUninstall = (args: { id?: string; name?: string }) =>
+  call<ScriptPluginResult>("script_plugin_uninstall", args, 0);
+export const scriptPluginSetEnabled = (args: { id?: string; name?: string; enabled: boolean; retry?: boolean }) =>
+  call<ScriptPluginResult>("script_plugin_set_enabled", args, 0);
+export const scriptPluginAuth = (args: { channel: string; action: "start" | "poll" | "cancel" | "usage" | "checkin" | "claim" | "claimStatus"; name?: string; request?: Record<string, unknown> }) =>
+  call<{ ok: boolean; result?: Record<string, unknown>; message?: string }>("script_plugin_auth", args, 65_000);
 
 // ===== 提示词库（契约 docs/提示词板块/02-实施契约.md §4；通道名与后端注册名、preload 白名单逐字一致） =====
 // 命名规则：通道 prompts_xxx_yyy → 封装 promptsXxxYyy（与既有 memory_* 的封装风格一致）。

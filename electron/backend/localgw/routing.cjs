@@ -23,6 +23,8 @@ const pool = require("../proxy/pool.cjs");
 const lgwConfig = require("./config.cjs");
 // 出站策略摘要（channelMatrix 用）。outbound.cjs 不反向依赖本模块，故无循环依赖。
 const outbound = require("./outbound.cjs");
+// 只读查询执行来源列表：脚本宿主渠道没有号池账号，路由页的渠道集合需要从 services 补入。
+const services = require("./services.cjs");
 
 /** 渠道 → 当前生效的 per-channel 冷却结束时刻（ms）；失败一次翻倍，封顶 cooldownCapMs */
 const cooldownUntil = new Map();
@@ -132,21 +134,26 @@ function score(channel, summary) {
 
 /** 当前候选渠道列表（已经过 enabled / blocked / cooling / except 四重过滤）
  *  except: 本轮请求应额外排除的渠道（key scopes 未授权 / 故障转移已尝试）
+ *  extra:  当前请求实际绑定的无号池账号渠道（OpenCode/Magpie 脚本宿主）——
+ *          它们由执行来源自带凭据，不做 accountPlan 资格检查，但同样受启用/排除/冷却约束。
  *  返回按 preferChannels → 分数 → 渠道 id 稳定排序后的数组（id 兜底保证同分时顺序确定，
  *  否则 round-robin 会在同分渠道间跳来跳去）。 */
-function candidates(except, model) {
+function candidates(except, model, extra) {
   const c = lgwConfig.get();
   const withAcc = new Set(channelsWithAccounts());
+  const extraSet = new Set(Array.isArray(extra) ? extra : []);
   const prefer = new Set(c.routing.preferChannels || []);
   const blocked = new Set([...(c.routing.blockedChannels || []), ...(except || [])]);
   const out = [];
-  for (const id of withAcc) {
+  const all = [...new Set([...withAcc, ...extraSet])];
+  for (const id of all) {
     if (blocked.has(id)) continue;
     if (!isChannelEnabled(id)) continue;
     if (isCooling(id)) continue;
     // 可用性判定必须带 model：不带时「账号×模型」冷却中的账号也算可用，会让这个渠道
     // 选进来、再在转发层以 no_account 失败换渠——多一次无谓尝试。accountPlan 支持该参数。
-    if (!pool.accountPlan(id, undefined, [], 0, String(model || "")).some((r) => r.eligible)) continue;
+    // extraSet 里的脚本宿主渠道由执行来源自带凭据（即使与号池渠道同名），同样不受账号约束。
+    if (withAcc.has(id) && !extraSet.has(id) && !pool.accountPlan(id, undefined, [], 0, String(model || "")).some((r) => r.eligible)) continue;
     out.push(id);
   }
   // 摘要一次算齐：原实现把 channelSummary 放进比较器里，每次比较都查一遍库（N log N 次 DB 查询）
@@ -202,7 +209,7 @@ function lookupChannelLock(locks, name) {
  *                 server.cjs 会直接把「账号+渠道+真实模型」钉给执行器。
  *  模型级覆盖（models.overrides[model].channel）在所有策略之前生效——它是用户对单个模型的硬指定。
  *  渠道锁定（models.channelLocks[model]）同优先级：它是 v1.82.2「渠道覆盖」的语义，只锁渠道。 */
-function pick(model, except) {
+function pick(model, except, extra) {
   const c = lgwConfig.get();
   const exceptSet = new Set(except || []);
   const usable = (id) => id && !exceptSet.has(id) && isChannelEnabled(id) && !isCooling(id);
@@ -227,7 +234,7 @@ function pick(model, except) {
     if (!c.routing.failover) return null;
   }
 
-  let list = candidates([...exceptSet], model);
+  let list = candidates([...exceptSet], model, extra);
   if (!list.length) return null;
 
   if (c.routing.strategy === "cost-first") {
@@ -276,13 +283,16 @@ const groupCursors = new Map();
  *      模型级冷却按真实上游名生效，不是按对外组名）。
  *  策略：priority = 按配置顺序取第一个可用；round-robin = 在可用成员间轮转。
  */
-function pickGroupMember(members, strategy, exceptChannels, exceptMembers, cursorKey) {
+function pickGroupMember(members, strategy, exceptChannels, exceptMembers, cursorKey, extraChannels) {
   const except = exceptChannels instanceof Set ? exceptChannels : new Set(exceptChannels || []);
   const blocked = exceptMembers instanceof Set ? exceptMembers : new Set(exceptMembers || []);
+  const extra = extraChannels instanceof Set ? extraChannels : new Set(extraChannels || []);
   const usable = (members || []).filter((m) => {
     if (!m || !m.channel) return false;
     if (except.has(m.channel) || blocked.has(groupMemberKey(m))) return false;
     if (!isChannelEnabled(m.channel) || isCooling(m.channel)) return false;
+    // 脚本宿主渠道没有号池账号，直接视为可用（执行器自行认证）。
+    if (extra.has(m.channel)) return true;
     try {
       return pool.accountPlan(m.channel, undefined, [], 0, String(m.realModel || "")).some((r) => r.eligible);
     } catch {
@@ -300,6 +310,9 @@ function pickGroupMember(members, strategy, exceptChannels, exceptMembers, curso
 function routeState() {
   const c = lgwConfig.get();
   const withAcc = new Set(channelsWithAccounts());
+  // 脚本宿主渠道（ai.opencode-host@1）没有号池账号，同样应出现在路由页的渠道集合里，
+  // 使其可被 per-channel 启停；缺省启用，与 routing.pick 的 usable 判据一致。
+  try { for (const item of services.list()) if (item.scriptHost === true && item.channel) withAcc.add(item.channel); } catch { /* 服务层不可用时不扩展渠道集合 */ }
   const perChannel = {};
   for (const id of withAcc) perChannel[id] = { enabled: isChannelEnabled(id) };
   return {

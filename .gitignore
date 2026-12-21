@@ -79,3 +79,7 @@ gateway/public/
 # 本机调研附件与截图（不入库）
 /IM Context *.pdf
 /f4fd4e26f0107e62e950f9b28c1f2ad1-2b660ab5-ad36-4216-9344-bf1fcc8b09e1.png
+
+# 本机分析资料与任务指南（不入库）
+.parser/
+bohrium/

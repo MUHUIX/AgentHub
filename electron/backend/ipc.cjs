@@ -68,6 +68,11 @@ function fail(message) {
   return { ok: false, message: String((message && message.message) || message) };
 }
 
+/** 插件市场操作日志是托底能力；日志库不可用不能反向影响插件操作。 */
+function logPluginAction(level, op, message, target = "") {
+  try { require("./proxy/oplog.cjs").log(level, op, message, { target }); } catch { /* 操作日志失败不阻断业务 */ }
+}
+
 // 异常统一收口，渲染层拿到 { ok:false } 而不是 rejected promise
 function handle(fn) {
   return async (_event, args) => {
@@ -189,6 +194,16 @@ function register(ctx) {
     const allow = /^https:\/\/github\.com\/MUHUIX\/AgentHub(\/|$|\?)/i.test(target);
     if (!allow) return { ok: false, message: "只允许打开本项目仓库的链接" };
     await shell.openExternal(target);
+    return { ok: true };
+  }));
+  // 脚本市场登录页由第三方 provider 返回，但只有用户点击登录后才会调用此 IPC。
+  // 重新解析并限制为无凭据的 HTTPS URL，防止渲染层把任意协议交给系统处理。
+  ipcMain.handle("open_plugin_auth_url", handle(async ({ url } = {}) => {
+    let target;
+    try { target = new URL(String(url || "")); } catch { return { ok: false, message: "授权地址无效" }; }
+    if (target.protocol !== "https:" || !target.hostname || target.username || target.password || target.href.length > 4096)
+      return { ok: false, message: "仅允许打开有效的 HTTPS 授权地址" };
+    await shell.openExternal(target.href);
     return { ok: true };
   }));
 
@@ -629,25 +644,47 @@ function register(ctx) {
       if (r.canceled || !r.filePaths[0]) return { ok: false, canceled: true };
       const out = await pluginHost.install(r.filePaths[0]);
       if (out.ok) pluginBridge.schedule("force").catch(() => { /* 安装后首推失败由轮询补 */ });
+      logPluginAction(out.ok ? "info" : "error", "plugin-install", out.ok ? `插件「${out.name || out.id || "未知"}」安装完成` : `插件安装失败：${out.message || "未知错误"}`, out.id || "");
       return out;
     } catch (err) {
+      logPluginAction("error", "plugin-install", `插件安装失败：${String(err?.message || err)}`);
       return { ok: false, message: String((err && err.message) || err) };
     }
   });
   ipcMain.handle("plugin_uninstall", async (_e, args) => {
-    try { return await pluginHost.uninstall(String((args && args.id) || "")); }
-    catch (err) { return { ok: false, message: String((err && err.message) || err) }; }
+    const id = String((args && args.id) || "");
+    try {
+      const out = await pluginHost.uninstall(id);
+      logPluginAction(out.ok ? "info" : "error", "plugin-uninstall", out.ok ? "插件已卸载" : `插件卸载失败：${out.message || "未知错误"}`, id);
+      return out;
+    } catch (err) {
+      logPluginAction("error", "plugin-uninstall", `插件卸载失败：${String(err?.message || err)}`, id);
+      return { ok: false, message: String((err && err.message) || err) };
+    }
   });
   ipcMain.handle("plugin_toggle", async (_e, args) => {
+    const id = String((args && args.id) || "");
+    const enabled = !!(args && args.enabled);
     try {
-      const out = await pluginHost.toggle(String((args && args.id) || ""), !!(args && args.enabled));
+      const out = await pluginHost.toggle(id, enabled);
       if (out.ok && args && args.enabled) pluginBridge.schedule("force").catch(() => { /* 同上 */ });
+      logPluginAction(out.ok ? "info" : "error", "plugin-toggle", out.ok ? `插件已${enabled ? "启用" : "停用"}` : `插件${enabled ? "启用" : "停用"}失败：${out.message || "未知错误"}`, id);
       return out;
-    } catch (err) { return { ok: false, message: String((err && err.message) || err) }; }
+    } catch (err) {
+      logPluginAction("error", "plugin-toggle", `插件${enabled ? "启用" : "停用"}失败：${String(err?.message || err)}`, id);
+      return { ok: false, message: String((err && err.message) || err) };
+    }
   });
   ipcMain.handle("plugin_authorize", async (_e, args) => {
-    try { return await pluginHost.authorize(String(args?.id || ""), { permissions: args?.permissions, channels: args?.channels }); }
-    catch (err) { return { ok: false, message: String(err?.message || err) }; }
+    const id = String(args?.id || "");
+    try {
+      const out = await pluginHost.authorize(id, { permissions: args?.permissions, channels: args?.channels });
+      logPluginAction(out.ok ? "info" : "error", "plugin-authorize", out.ok ? "插件权限及渠道授权已更新" : `插件授权失败：${out.message || "未知错误"}`, id);
+      return out;
+    } catch (err) {
+      logPluginAction("error", "plugin-authorize", `插件授权失败：${String(err?.message || err)}`, id);
+      return { ok: false, message: String(err?.message || err) };
+    }
   });
   ipcMain.handle("plugin_open", async (_e, args) => {
     try { return await pluginHost.open(String((args && args.id) || "")); }
@@ -695,8 +732,88 @@ function register(ctx) {
       const out = await pluginUpdater.apply({ ids });
       if (out.results?.some(row => row.ok)) pluginBridge.schedule("force").catch(() => { /* 安装后首推失败由轮询补 */ });
       return out;
-    } catch (err) { return { ok: false, message: String((err && err.message) || err) }; }
+    } catch (err) {
+      logPluginAction("error", "plugin-update-apply", `插件更新操作失败：${String(err?.message || err)}`);
+      return { ok: false, message: String((err && err.message) || err) };
+    }
   });
+  // 插件市场历史：只读 plugin- 前缀操作；过滤在 SQLite 层完成，offset/limit 有界。
+  ipcMain.handle("plugin_market_history", async (_e, args) => {
+    try {
+      const limit = Math.max(1, Math.min(200, Math.trunc(Number(args?.limit) || 50)));
+      const offset = Math.max(0, Math.min(1000000, Math.trunc(Number(args?.offset) || 0)));
+      const result = require("./proxy/oplog.cjs").list({ opPrefix: "plugin-", limit, offset });
+      return { ok: true, total: Number(result?.total) || 0, entries: (result?.rows || []).map(row => ({
+        ts: Number(row.ts) || 0, op: String(row.op || ""), message: String(row.message || ""),
+        target: String(row.target || ""), level: String(row.level || "info"), channel: String(row.channel || ""),
+      })) };
+    } catch (err) {
+      return { ok: false, message: String((err && err.message) || err), total: 0, entries: [] };
+    }
+  });
+  // Magpie/OpenCode 脚本包管理走签名宿主控制面，不走普通 provider 或号池调用。
+  const scriptHostCall = async (method, args) => {
+    const target = String(args?.name || args?.id || args?.channel || "").slice(0, 180);
+    const action = method === "auth" ? String(args?.action || "") : "";
+    const request = args?.request && typeof args.request === "object" ? args.request : {};
+    // 市场浏览、已装列表、登录方式枚举和每次 OAuth 轮询都不是独立操作；
+    // 避免它们污染持久历史。OAuth 仅在启动及最终成功/用户取消时记一条。
+    const shouldLog = method === "install" || method === "uninstall" || method === "setEnabled"
+      || method === "auth" && (
+        ["usage", "checkin", "claim", "claimStatus", "cancel"].includes(action)
+        || action === "start" && request.start === true
+        || action === "poll" && args?.request?.loginId
+      );
+    try {
+      const host = pluginHost.list().find(item => item.id === "com.agenthub.opencode-host" && item.capabilities?.includes("ai.opencode-host@1"));
+      if (!host) {
+        if (shouldLog) logPluginAction("error", method === "auth" ? `plugin-script-auth-${action}` : method === "setEnabled" ? `plugin-script-${args?.enabled === false ? "disable" : "enable"}` : `plugin-script-${method}`, "OpenCode 脚本宿主尚未安装", target);
+        return { ok: false, message: "OpenCode 脚本宿主尚未安装" };
+      }
+      const result = await pluginHost.manageScriptHost(host.id, method, args || {});
+      const unsupported = method === "auth" && action !== "cancel" && result.result?.supported === false;
+      const operationSucceeded = result.ok && result.hostRestartFailed !== true && !unsupported;
+      let complete = shouldLog;
+      let op = method === "auth" ? `plugin-script-auth-${action}` : method === "setEnabled" ? `plugin-script-${args?.enabled === false ? "disable" : "enable"}` : `plugin-script-${method}`;
+      let message = unsupported ? "脚本插件未实现此操作" : operationSucceeded ? "脚本插件操作完成" : "脚本插件操作失败";
+      if (method === "setEnabled" && operationSucceeded) message = result.enabled ? "脚本包已启用" : "脚本包已停用";
+      if (result.hostRestartFailed) message = result.rolledBack ? "脚本包未能启动，已恢复原版本" : "脚本宿主重启失败，请检查插件状态";
+      if (method === "install" && result.updated === true) {
+        op = "plugin-script-update";
+        if (operationSucceeded) message = "脚本包更新完成";
+      }
+      if (method === "auth" && action === "start" && operationSucceeded && result.result?.loginId) message = "脚本渠道授权流程已启动";
+      if (method === "auth" && action === "poll") {
+        const pollResult = result.result || {};
+        const pollFailed = !result.ok;
+        const pollDone = operationSucceeded && pollResult.done === true;
+        const pollExpired = operationSucceeded && pollResult.expired === true;
+        complete = pollFailed || pollDone || pollExpired;
+        op = "plugin-script-auth-login";
+        message = pollFailed ? "脚本渠道登录授权失败" : pollDone ? "脚本渠道登录授权完成"
+          : pollExpired ? "脚本渠道登录会话已过期" : "脚本渠道登录等待中";
+      }
+      if (method === "auth" && action === "cancel") {
+        message = result.result?.cancelled === false ? "已停止等待，但插件授权监听会自行超时" : "脚本渠道授权已取消";
+      }
+      if (method === "auth" && action === "start" && operationSucceeded && result.result?.done === true) {
+        op = "plugin-script-auth-login";
+        message = "脚本渠道登录凭据已保存";
+      }
+      if (complete) logPluginAction(operationSucceeded ? "info" : "error", op, message, target);
+      return result;
+    } catch (error) {
+      const message = String(error?.message || error).slice(0, 500);
+      if (shouldLog) logPluginAction("error", method === "auth" ? `plugin-script-auth-${action}` : `plugin-script-${method}`, "脚本插件操作异常", target);
+      return { ok: false, message };
+    }
+  };
+  ipcMain.handle("script_plugin_catalog", (_e, args) => scriptHostCall("catalog", args));
+  ipcMain.handle("script_plugin_list", (_e, args) => scriptHostCall("list", args));
+  ipcMain.handle("script_plugin_install", (_e, args) => scriptHostCall("install", args));
+  ipcMain.handle("script_plugin_uninstall", (_e, args) => scriptHostCall("uninstall", args));
+  ipcMain.handle("script_plugin_set_enabled", (_e, args) => scriptHostCall("setEnabled", args));
+  ipcMain.handle("script_plugin_auth", (_e, args) => scriptHostCall("auth", args));
 }
 
 module.exports = { register, onConfigSaved, refreshConfigCache };

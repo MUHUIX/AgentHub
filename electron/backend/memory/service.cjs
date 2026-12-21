@@ -222,6 +222,8 @@ class MemoryService {
    * 待确认建议的自动按推荐确认（review.autoConfirm* 三开关，默认关）：
    * 开启后对应建议在入队时立即按推荐执行——语义与人工裁决完全一致（supersede=确认失效、
    * classify=按 slug 归入/无推荐则忽略、dedup=采纳新记忆并标旧失效），绝不物理删除。
+   * 无新条的失效提示（蒸馏产出的 newId=null「疑似矛盾」建议）同样按推荐确认失效：
+   * 旧条目标失效、superseded_by 留空，原因写入 supersede-done 留档，不能滞留在收件箱等人工。
    * 开关即全自动：不再按置信度筛选，任何置信度的建议都按推荐处理（review.autoConfirmMinConfidence
    * 已降级为人工队列的「低置信提示」阈值，只影响界面标红，不拦截自动执行）。
    * 执行失败时建议保留 pending，回落到收件箱由人工处理。产出点在 reviewAdd 之后调用本方法。
@@ -231,10 +233,12 @@ class MemoryService {
     const cfg = this.flat();
     try {
       if (kind === "supersede" && cfg["review.autoConfirmSupersede"]) {
-        // 没有新 id 的 supersede 只是「疑似矛盾」建议，不能自动把旧条目标失效：
-        // 旧版这里会把 newId=null 也执行，review_queue 显示 resolved 但 superseded_by 为空。
-        if (!payload.newId) return;
-        void this.markSuperseded(payload.oldId, payload.newId, payload.reason || "自动按推荐确认失效")
+        // oldId 缺失不是可裁决的建议，不执行；newId 允许为空——蒸馏的「疑似矛盾」提示只有旧条、
+        // 没有对应新条，此前在这里直接 return 导致它们永远留在收件箱等人工（全自动形同虚设）。
+        // 开启自动处理后按推荐确认失效（与「一键推荐处理全部」的 confirm 口径一致）：旧条目标失效、
+        // superseded_by 留空，原因由 markSuperseded 写进 supersede-done 留档，原文保留、可撤销。
+        if (!payload.oldId) return;
+        void this.markSuperseded(payload.oldId, payload.newId || null, payload.reason || "自动按推荐确认失效")
           .then((r) => { if (r && r.ok) this.index.reviewResolve(queueId, "confirmed"); })
           .catch(() => {});
       } else if (kind === "classify" && cfg["review.autoConfirmClassify"]) {
