@@ -996,6 +996,7 @@ export type ScriptPluginEntry = {
   kind?: string; installable?: boolean; unavailableReason?: string;
   runtimeStatus?: "running" | "disabled" | "capacity" | "failed";
   source?: string; publisher?: string; summary?: Record<string, string>; installed?: boolean;
+  icon?: string; stars?: number; installs?: number; repository?: string; repositoryUrl?: string;
   installedVersion?: string; installedSource?: string; updateAvailable?: boolean; error?: string; installedAt?: number;
 };
 export type ScriptPluginResult = { ok: boolean; updated?: boolean; enabled?: boolean; unchanged?: boolean; entries?: ScriptPluginEntry[]; packages?: ScriptPluginEntry[]; package?: ScriptPluginEntry; warning?: string; hostRestartFailed?: boolean; rolledBack?: boolean; message?: string };

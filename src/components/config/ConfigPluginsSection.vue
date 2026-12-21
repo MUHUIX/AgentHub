@@ -812,7 +812,7 @@ onBeforeUnmount(() => {
       <template #header>
         <div class="pmd-head">
           <div class="pmd-title"><i class="ph ph-storefront" style="margin-right: 6px; color: var(--accent);"></i>插件市场</div>
-          <div class="pmd-sub">浏览官方插件与 Magpie / OpenCode 脚本插件市场，支持安装、授权、凭据登录与卸载。</div>
+          <div class="pmd-sub">默认展示 Magpie 官方脚本插件；支持社区目录、npm / GitHub 搜索与 AgentHub 内置插件，一键安装、授权、登录与卸载。</div>
         </div>
       </template>
       <PluginMarketSection v-if="marketDialog" />
@@ -1451,6 +1451,9 @@ onBeforeUnmount(() => {
   min-height: 0;
   padding: 0;
   overflow: hidden;
+  /* 让子组件 PluginMarketSection 的 flex 高度链成立，内部 .pm-body 才能正确滚动 */
+  display: flex;
+  flex-direction: column;
 }
 .pmd-head {
   display: flex;
