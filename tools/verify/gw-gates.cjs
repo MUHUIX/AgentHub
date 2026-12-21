@@ -76,6 +76,16 @@ const KNOWN_UNREGISTERED = new Map([
   // 直接读 HOME 下的路径），容器里不存在这些目录，也无对应 REST —— 前端调用在容器形态会得到 403。
   ["skills_daily_check", "桌面专属：巡检本机各工具技能目录，容器无此数据源，不提供"],
   ["skills_daily_check_status", "桌面专属：巡检台账存本机（skills-daily-check.cjs），容器无对应数据，不提供"],
+  // v2.11.0 插件市场 + OpenCode/Magpie 脚本宿主控制面：全部依赖**桌面本机**的签名宿主进程
+  // （plugin-host.cjs 的 fd3 JSON-RPC）、本机脱敏操作日志与本机隔离脚本包目录；容器既无宿主
+  // 进程也无这些本地数据源，因此不提供对应 REST / 容器调用，前端在容器形态会得到 403。
+  ["open_plugin_auth_url", "桌面专属：在默认浏览器打开脚本包登录页（需校验为无凭据 HTTPS），容器无浏览器与宿主控制面"],
+  ["plugin_market_history", "桌面专属：读本机脱敏插件操作日志（SQLite），容器无此本地台账"],
+  ["script_plugin_catalog", "桌面专属：脚本市场多源目录查询，依赖本机网络白名单与签名宿主，容器不提供"],
+  ["script_plugin_list", "桌面专属：已装脚本包列表来自本机隔离目录，容器无此数据源"],
+  ["script_plugin_install", "桌面专属：隔离安装脚本包（下载/解包/落盘本机），容器不提供"],
+  ["script_plugin_uninstall", "桌面专属：卸载本机隔离脚本包，容器不提供"],
+  ["script_plugin_set_enabled", "桌面专属：启停本机脚本宿主渠道，容器无宿主进程"],
 ]);
 
 /** 曾在这里挂过一张 `PENDING_COMPOSE_PASSTHROUGH` 豁免表（3 个 AGENTHUB_PLUGIN_* 未透传时
