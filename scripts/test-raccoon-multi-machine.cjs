@@ -27,7 +27,7 @@ const assert = require("node:assert");
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "ah-raccoon-mm-"));
 process.env.AGENTHUB_DATA_DIR = path.join(TMP, "data");
 process.env.APPDATA = path.join(TMP, "appdata");
-// raccoonAuth 读的是 ~/.box-agent/config/auth.json：把家目录也钉进沙箱，绝不碰真实登录文件
+// raccoonAuth 的 auth.json 候选（新版 ~/.office-raccoon/agent 与旧版 ~/.box-agent）都落在沙箱家目录下：把家目录钉进沙箱，绝不碰真实登录文件
 process.env.USERPROFILE = path.join(TMP, "home");
 process.env.HOME = process.env.USERPROFILE;
 process.env.AGENTHUB_POOL_PUSH_DEBOUNCE_MS = "40"; // 去抖窗口缩到 40ms，自测不必等 60s

@@ -719,18 +719,15 @@ function readTraeStorage(storagePath, channel) {
 }
 
 // ===== 商汤小浣熊（Raccoon AI 桌面端）本机登录态扫描 =====
-// 登录文件 ~/.box-agent/config/auth.json（明文 JSON：access_token / refresh_token / office_identity）。
+// 登录文件：新版 ~/.office-raccoon/agent/config/auth.json（或应用数据目录下的 office-raccoon/agent），
+// 旧版 ~/.box-agent/config/auth.json（明文 JSON：access_token / refresh_token / office_identity）。
+// 路径解析统一收敛到 raccoonAuth.authFile()，避免本文件与刷新/切号链路各写一份路径漂移。
 // 这是「从本机软件导入」通路的实现（ProxyAgentsView 的 local tab 走 scanAll → 这里）。
 
-/** 小浣熊本地凭据目录（~/.box-agent/config） */
-function boxAgentConfigDir() {
-  return path.join(os.homedir(), ".box-agent", "config");
-}
-
-/** 扫描 ~/.box-agent/config/auth.json：读明文 JWT 与 refresh_token，office_identity 作 meta 存池 */
+/** 扫描当前生效的小浣熊 auth.json：读明文 JWT 与 refresh_token，office_identity 作 meta 存池 */
 function scanRaccoon() {
   const out = [];
-  const file = path.join(boxAgentConfigDir(), "auth.json");
+  const file = raccoonAuth.authFile();
   let parsed = null;
   try {
     parsed = JSON.parse(fs.readFileSync(file, "utf8"));
@@ -1118,7 +1115,7 @@ function scanZcode() {
  *   trae        mtime 最新的 storage.json（iCubeAuthInfo 里的 uid）
  *   workbuddy   workbuddy-desktop.info（非历史快照）
  *   workbuddy_ai workbuddy-desktop-ai.info
- *   raccoon     ~/.box-agent/config/auth.json（JWT iss）
+ *   raccoon     新版 ~/.office-raccoon/agent/config/auth.json / 旧版 ~/.box-agent/config/auth.json（JWT sub）
  *   zcode       ~/.zcode/v2/credentials.json（live 登录态）
  */
 function currentLocalLogins() {

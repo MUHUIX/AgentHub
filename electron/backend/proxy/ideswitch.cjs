@@ -20,7 +20,8 @@
 //     ③ 写后回读校验：token 必须与写入值一致，根键（account/auth/accounts/allAccounts）必须齐
 // Trae：登录态是 ByteCrypto 加密信封（含 ECDSA 设备密钥绑定），无官方密钥无法构造合法信封，
 //   诚实降级为引导客户端内重新登录；号池侧对话转发不受影响。
-// 小浣熊：~/.box-agent/config/auth.json 明文 JSON（见 switchRaccoonAccount）。切号前必须关闭
+// 小浣熊：auth.json 明文 JSON（新版 ~/.office-raccoon/agent/config/auth.json，旧版 ~/.box-agent/config/auth.json；
+//   见 switchRaccoonAccount，路径统一由 raccoonAuth.authFile() 解析）。切号前必须关闭
 //   客户端（含 ACP 运行时，内存态会回写覆盖）；文件被官方「退出登录」清空/删除时按号池凭据重建。
 //   注意「退出登录」（logout，服务端吊销凭据）与「关闭客户端」（quit，只退进程）是两回事，
 //   提示语需明确引导用户走后者，别让客户端的登录操作牵连号池。
@@ -68,7 +69,8 @@ function wbChannelInstalled(channel) {
   return !!wbClient.findWorkbuddyExe(channel) || wbClient.isWorkbuddyRunning(channel).running;
 }
 
-/** raccoon（商汤小浣熊）本地登录文件：~/.box-agent/config/auth.json（明文 JSON，box-agent 与 Electron 共用）。
+/** raccoon（商汤小浣熊）本地登录文件：新版 ~/.office-raccoon/agent/config/auth.json / 旧版 ~/.box-agent/config/auth.json
+ *  （明文 JSON，box-agent 与 Electron 共用；候选顺序与重建规则见 raccoonAuth.authFile()）。
  *  结构 = { access_token, refresh_token, office_identity }，读写双方都是"临时文件 + 原子 rename + 0o600"。
  *  注意：Electron 侧刷新只回写它认识的字段、会丢弃未知字段（会话1 §3.1），所以这里只动这三个键。
  *  路径与凭据键定义收敛到 raccoonAuth.cjs（刷新链路也用它双向同步，避免两处漂移） */
@@ -123,10 +125,22 @@ function writeRaccoonDeviceIdentity(deviceId) {
  */
 function cleanRaccoonRendererState() {
   const appData = process.env.APPDATA;
-  if (!appData) return;
-  const userDataDir = path.join(appData, "office-raccoon");
-  if (!fs.existsSync(userDataDir)) return;
+  const home = process.env.USERPROFILE || process.env.HOME || os.homedir();
+  // 旧版 Electron userData（%APPDATA%\office-raccoon）+ 新版 Raccoon Work profile 的 user-data
+  // （~/.office-raccoon/user-data）与 Chromium --user-data-dir（%APPDATA%\@raccoon\office-desktop）。
+  // 只清渲染层会话/缓存文件，不碰 agent 数据、登录文件与 local-chat 正库。
+  const userDataDirs = [
+    appData ? path.join(appData, "office-raccoon") : "",
+    path.join(home, ".office-raccoon", "user-data"),
+    appData ? path.join(appData, "@raccoon", "office-desktop") : "",
+  ].filter(Boolean);
+  for (const userDataDir of userDataDirs) {
+    if (!fs.existsSync(userDataDir)) continue;
+    cleanRaccoonRendererStateDir(userDataDir);
+  }
+}
 
+function cleanRaccoonRendererStateDir(userDataDir) {
   // 1. 清理 Cookies
   const networkDir = path.join(userDataDir, "Network");
   if (fs.existsSync(networkDir)) {
@@ -273,7 +287,7 @@ async function switchRaccoonAccount(acc, opts) {
     }
   }
 
-  // 工作区防丢保护（~/.box-agent/config/workspaces.json，全账号项目共用保障）
+  // 工作区防丢保护（auth.json 同目录的 workspaces.json，全账号项目共用保障；新版/旧版各自在自己 config 下）
   const workspacesFile = path.join(path.dirname(file), "workspaces.json");
   let workspacesBackup = "";
   if (fs.existsSync(workspacesFile)) {
@@ -1035,12 +1049,12 @@ function ideSwitchStatus() {
     out.traeInstalled = discovery.traeStoragePaths(["TRAE SOLO CN"]).length > 0;
   } catch { /* 探测失败按未安装处理 */ }
   out.channels.trae = { installed: out.traeInstalled, file: "", uid: "" };
-  // 小浣熊：~/.box-agent 目录在即视为已安装（官方「退出登录」会删 auth.json，但号池凭据完整、
+  // 小浣熊：agentHome 目录在即视为已安装（官方「退出登录」会删 auth.json，但号池凭据完整、
   //   切号时可重建文件——不能因文件缺失把切号按钮禁掉）；uid 取 JWT 的 sub（账号 ID，与
   //   scanRaccoon / raccoonAuth.tokenUid 同口径；iss 是签发方常量，不是账号 ID）
   try {
     const rf = raccoonAuthFile();
-    const home = path.dirname(path.dirname(rf)); // ~/.box-agent
+    const home = path.dirname(path.dirname(rf)); // ~/.office-raccoon/agent 或 ~/.box-agent
     let ruid = "";
     try {
       const rjson = JSON.parse(fs.readFileSync(rf, "utf8"));

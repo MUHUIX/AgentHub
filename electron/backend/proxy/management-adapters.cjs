@@ -1673,7 +1673,8 @@ const raccoon = {
         return { ok: false, message: "小浣熊加油包为付费购买，无免费领取动作" };
     },
     /** Token 刷新：POST /auth/v1/refresh，body 仅 {refresh_token}（会话1 §1.3）。
-     *  与桌面端共用 ~/.box-agent/config/auth.json：刷前以文件里的最新 refresh_token 为准
+     *  与桌面端共用 auth.json（新版 ~/.office-raccoon/agent/config/auth.json / 旧版 ~/.box-agent/config/auth.json，
+     *  由 raccoonAuth.authFile() 统一解析）：刷前以文件里的最新 refresh_token 为准
      *  （桌面端可能刚刷过并旋转，用号池快照里的旧值会吃 401 —— 掉登录根因），
      *  刷新成功后原子写回，让两边始终持同一份凭据；文件归属校验不过则绝不碰文件。
      *

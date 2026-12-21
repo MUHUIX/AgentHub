@@ -8,13 +8,19 @@
  *    此注释为版权与授权声明，禁止删除。
  * ============================================================
  */
-// 反代网关 · 商汤小浣熊本地登录文件（~/.box-agent/config/auth.json）读写
+// 反代网关 · 商汤小浣熊本地登录文件读写
 //
 // 这个文件是 AgentHub 号池与官方桌面客户端共用的凭据真身，双方各自维护一份内存态。
 // 只在一侧刷新并持有新 refresh_token 时，另一侧拿旧值去刷就会被 401 打回登录墙（实测掉登录根因），
 // 因此刷新链路必须双向同步：刷前以文件里的最新 refresh_token 为准，刷新成功后原子写回。
 // 写回口径对齐官方（会话1 §1.3 _write_auth_state）：合并式只改凭据键、其余字段不动，
 // 临时文件 + rename 原子替换 + 回读校验。
+//
+// 路径解析（新版优先，与 adapter-raccoon 的数据目录候选同源）：
+//   ~/.office-raccoon/agent/config/auth.json      新版 Raccoon Work 用户 profile
+//   %APPDATA%/office-raccoon/agent/config/auth.json  新版 Electron profile 布局
+//   ~/.box-agent/config/auth.json                  旧版
+// 已有 auth.json 的候选优先；官方「退出登录」会删掉 auth.json，此时退回已安装的 agentHome 对应路径重建。
 "use strict";
 const fs = require("node:fs");
 const os = require("node:os");
@@ -23,8 +29,50 @@ const path = require("node:path");
 /** 凭据三键（官方 Electron 刷新只回写这三键，见会话1 §3.1） */
 const AUTH_KEYS = ["access_token", "refresh_token", "office_identity"];
 
+function homeDir() {
+  return process.env.USERPROFILE || process.env.HOME || os.homedir();
+}
+
+/** Electron/系统应用数据根目录（Windows=Roaming，macOS=Application Support，Linux=XDG） */
+function appDataDir() {
+  if (process.platform === "win32") return process.env.APPDATA || path.join(homeDir(), "AppData", "Roaming");
+  if (process.platform === "darwin") return path.join(homeDir(), "Library", "Application Support");
+  return process.env.XDG_CONFIG_HOME || path.join(homeDir(), ".config");
+}
+
+/** 小浣熊 agentHome 候选（新版优先；旧版 .box-agent 本身即 agentHome 根） */
+function agentHomeCandidates() {
+  return [...new Set([
+    path.join(homeDir(), ".office-raccoon", "agent"),
+    path.join(appDataDir(), "office-raccoon", "agent"),
+    path.join(homeDir(), ".box-agent"),
+  ])];
+}
+
+/** auth.json 候选（与 agentHomeCandidates 一一对应） */
+function candidateAuthFiles() {
+  return agentHomeCandidates().map((home) => path.join(home, "config", "auth.json"));
+}
+
+function isFile(file) {
+  try { return fs.statSync(file).isFile(); } catch { return false; }
+}
+
+function isDir(dir) {
+  try { return fs.statSync(dir).isDirectory(); } catch { return false; }
+}
+
+/** 当前生效的登录文件：已有文件的候选优先；文件被官方登出删除时选已安装的 agentHome；都没装沿用旧路径 */
 function authFile() {
-  return path.join(os.homedir(), ".box-agent", "config", "auth.json");
+  const files = candidateAuthFiles();
+  for (const file of files) {
+    if (isFile(file)) return file;
+  }
+  const homes = agentHomeCandidates();
+  for (let i = 0; i < files.length; i++) {
+    if (isDir(homes[i])) return files[i];
+  }
+  return files[files.length - 1];
 }
 
 /** 读明文登录文件（不存在 / 坏 JSON / 结构异常一律返回 null，调用方按「文件不可用」处理） */
@@ -114,4 +162,4 @@ function writeTokens({ accessToken, refreshToken, officeIdentity } = {}) {
   return { ok: true, file };
 }
 
-module.exports = { authFile, readAuth, readTokens, tokenUid, ownedTokens, writeTokens, AUTH_KEYS };
+module.exports = { authFile, agentHomeCandidates, candidateAuthFiles, readAuth, readTokens, tokenUid, ownedTokens, writeTokens, AUTH_KEYS };

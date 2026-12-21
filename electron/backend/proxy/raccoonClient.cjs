@@ -11,7 +11,8 @@
 // 反代网关 · 商汤小浣熊桌面客户端本机环境探测（进程检测 / 关闭 / 启动 / 安装定位）
 //
 // 为什么切号前必须关客户端：桌面端与 box-agent ACP 运行时各自在内存里持有一份登录态，
-// 运行期间会刷新并把它回写进 ~/.box-agent/config/auth.json（raccoonAuth.cjs 文件头：
+// 运行期间会刷新并把它回写进 auth.json（新版 ~/.office-raccoon/agent/config/auth.json，
+// 旧版 ~/.box-agent/config/auth.json；见 raccoonAuth.cjs 文件头：
 // 两侧内存态不同步就是"实测掉登录根因"）。不关进程直接切号，客户端一退出/一刷新
 // 就把刚写入的新账号覆盖回旧账号 —— 表现为"退出登录影响了切号结果"。
 //
@@ -19,8 +20,8 @@
 //   ① box-agent-acp.exe：ASCII 进程名，tasklist 无编码风险
 //   ② 商汤小浣熊.exe：中文进程名，Node→cmd→tasklist 走 Unicode 命令行实测可用；
 //      命中判定只看输出里是否出现 ".exe"（未命中时 tasklist 输出中文提示，与编码无关）
-//   ③ Electron lockfile（%APPDATA%\office-raccoon\lockfile）内 PID 查活：客户端运行时存在、
-//      正常退出即删；三条线索取或，任一可用即可兜住其余场景（中文名/进程名变更）
+//   ③ Electron lockfile（%APPDATA%\office-raccoon\lockfile / 新版 profile 下 lockfile）内 PID 查活：
+//      客户端运行时存在、正常退出即删；三条线索取或，任一可用即可兜住其余场景（中文名/进程名变更）
 // 非 Windows 平台不做进程保护（小浣熊桌面端以 Windows 为主），相关函数安全降级。
 "use strict";
 const fs = require("node:fs");
@@ -56,15 +57,22 @@ function procRunning(name) {
 /** Electron lockfile PID 查活（宽松解析：取首个 ≥2 位数字串；格式随 Electron 版本变，不依赖具体形状） */
 function lockfileAlive() {
   if (process.platform !== "win32") return false;
-  try {
-    const lf = path.join(process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming"), "office-raccoon", "lockfile");
-    const m = String(fs.readFileSync(lf, "utf8")).match(/\d{2,}/);
-    if (!m) return false;
-    const out = execSync(`tasklist /FI "PID eq ${m[0]}" /NH`, { encoding: "utf8", windowsHide: true, timeout: 8000 });
-    return /\.exe/i.test(out);
-  } catch {
-    return false;
+  const home = process.env.USERPROFILE || process.env.HOME || os.homedir();
+  const appData = process.env.APPDATA || path.join(home, "AppData", "Roaming");
+  const lockfiles = [
+    path.join(appData, "office-raccoon", "lockfile"),
+    path.join(home, ".office-raccoon", "lockfile"),
+    path.join(home, ".office-raccoon", "user-data", "lockfile"),
+  ];
+  for (const lf of lockfiles) {
+    try {
+      const m = String(fs.readFileSync(lf, "utf8")).match(/\d{2,}/);
+      if (!m) continue;
+      const out = execSync(`tasklist /FI "PID eq ${m[0]}" /NH`, { encoding: "utf8", windowsHide: true, timeout: 8000 });
+      if (/\.exe/i.test(out)) return true;
+    } catch { /* 下一个候选 */ }
   }
+  return false;
 }
 
 /** 客户端是否在运行（三线索取或；main=桌面主进程，acp=ACP 运行时，lock=lockfile） */
@@ -101,9 +109,16 @@ function findRaccoonExe() {
   const dirs = [
     path.join(localAppData, "Programs", "raccoon-ai"),
     path.join(localAppData, "Programs", "商汤小浣熊"),
+    path.join(localAppData, "Programs", "Raccoon Work"),
     path.join(localAppData, "raccoon-ai"),
     path.join(pf, "raccoon-ai"),
+    path.join(pf, "商汤小浣熊"),
+    path.join(pf, "Raccoon Work"),
     path.join(pf86, "raccoon-ai"),
+    path.join(pf86, "商汤小浣熊"),
+    // Raccoon Work 1.2.x 实测安装目录（非标准盘符/中文目录）
+    "C:\\Apps\\浣熊",
+    "D:\\software\\商汤小浣熊",
     "C:\\raccoon-ai",
     "D:\\raccoon-ai",
     "E:\\raccoon-ai",
@@ -118,7 +133,7 @@ function findRaccoonExe() {
   // 运行中进程反查：ACP 等子进程路径含 <install>\resources\ → 上溯出安装根再拼主程序名
   try {
     const out = execSync(
-      'powershell -NoProfile -Command "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -like \'*raccoon-ai*\' } | Select-Object -ExpandProperty Path"',
+      'powershell -NoProfile -Command "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -match \'raccoon-ai|office-raccoon|Raccoon Work|商汤小浣熊\' } | Select-Object -ExpandProperty Path"',
       { encoding: "utf8", windowsHide: true, timeout: 8000 }
     );
     for (const line of String(out).split(/\r?\n/)) {
@@ -127,7 +142,7 @@ function findRaccoonExe() {
       const m = p.match(/^(.*)[\\/]resources[\\/]/i);
       const cand = m ? path.join(m[1], PROC_MAIN) : p;
       try {
-        if (fs.existsSync(cand) && /\.exe$/i.test(cand) && !/uninstall|box-agent/i.test(cand)) return cand;
+        if (fs.existsSync(cand) && /\.exe$/i.test(cand) && !/uninstall|box-agent|agenthub/i.test(cand)) return cand;
       } catch { /* 下一个 */ }
     }
   } catch { /* 反查失败按未找到处理 */ }
