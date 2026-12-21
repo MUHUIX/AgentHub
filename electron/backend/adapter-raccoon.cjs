@@ -9,7 +9,8 @@
  * ============================================================
  */
 // 商汤小浣熊数据源适配器
-// 权威数据源：~/.office-raccoon/agent/sessions/<sessionId>/session.jsonl（新版）
+// 权威数据源：~/.office-raccoon/agent/sessions/<sessionId>/session.jsonl（新版 Raccoon Work）
+//            %APPDATA%/office-raccoon/agent/sessions/<sessionId>/session.jsonl（新版 Electron profile 布局）
 //            或 ~/.box-agent/sessions/<sessionId>/session.jsonl（旧版），逐事件 JSONL 流
 // 设备标识：%APPDATA%\office-raccoon\desktop-device-identity.json 的 clientDeviceId
 // 配对键：每个模型请求 = 一对事件，(turn, step) 唯一配对
@@ -30,12 +31,20 @@ function homeDir() {
   return process.env.USERPROFILE || process.env.HOME || ".";
 }
 
-/** 数据目录候选（新版优先）：新版小浣熊把会话放在 ~/.office-raccoon/agent，旧版在 ~/.box-agent */
+/** Electron/系统应用数据根目录（Windows=Roaming，macOS=Application Support，Linux=XDG） */
+function appDataDir() {
+  if (process.platform === "win32") return process.env.APPDATA || path.join(homeDir(), "AppData", "Roaming");
+  if (process.platform === "darwin") return path.join(homeDir(), "Library", "Application Support");
+  return process.env.XDG_CONFIG_HOME || path.join(homeDir(), ".config");
+}
+
+/** 数据目录候选（新版优先）：新版小浣熊 agentHome 迁到 ~/.office-raccoon/agent（或应用数据目录下），旧版在 ~/.box-agent */
 function candidateDirs() {
-  return [
+  return [...new Set([
     path.join(homeDir(), ".office-raccoon", "agent"),
+    path.join(appDataDir(), "office-raccoon", "agent"),
     path.join(homeDir(), ".box-agent"),
-  ];
+  ])];
 }
 
 /** 会话日志目录 */
@@ -45,17 +54,31 @@ function sessionsDir(dir) {
 
 /** 设备标识文件（office-raccoon 桌面客户端目录） */
 function deviceIdentityFile() {
-  const appData = process.env.APPDATA || path.join(homeDir(), "AppData", "Roaming");
-  return path.join(appData, "office-raccoon", "desktop-device-identity.json");
+  return path.join(appDataDir(), "office-raccoon", "desktop-device-identity.json");
+}
+
+/** sessions 下是否已真正产生会话日志（至少一个含 session.jsonl 的会话目录） */
+function hasSessionData(dir) {
+  const root = sessionsDir(dir);
+  try {
+    for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+      if (entry.isDirectory() && fs.existsSync(path.join(root, entry.name, "session.jsonl"))) return true;
+    }
+  } catch { /* 目录不存在 / 不可读按无数据处理 */ }
+  return false;
 }
 
 function detect() {
   const candidates = candidateDirs();
-  // 优先返回真正含 sessions 的目录：避免旧版空壳 ~/.box-agent 挡住新版数据
+  // ① 优先真正已有会话数据的目录：新版首启会先建空 sessions 目录，不能让空目录或旧版空壳遮蔽另一边的历史数据
+  for (const dir of candidates) {
+    if (hasSessionData(dir)) return dir;
+  }
+  // ② 已有 sessions 目录但尚未产生会话：仍按候选顺序认，供健康检查展示「可读但暂无数据」
   for (const dir of candidates) {
     if (validate(dir)) return dir;
   }
-  // 目录存在但还没有会话：返回首个存在项，供健康检查展示「已探测但不可读」
+  // ③ 只有数据根目录（还没初始化 sessions）：返回首个存在项，保持「已探测但不可读」语义
   for (const dir of candidates) {
     if (fs.existsSync(dir)) return dir;
   }
