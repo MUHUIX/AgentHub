@@ -60,12 +60,12 @@ const defaultConfig: AppConfig = {
   fxParticles: false,
   fxPools: false,
   fxCursor: true,
-  // moduleOrder 直接由 MODULES 派生：MODULES 里新增板块（如 prompts）时这里自动带上，
+  // moduleOrder 直接由 MODULES 派生：MODULES 里新增板块（如 prompts / plugins）时这里自动带上，
   // 不需要再手工补一份顺序，避免两处清单不同步导致新板块在左栏「不存在」。
-  // ⚠️ 只派生桌面板块：Web 专属板块（服务总览 / 用量中心 / 插件）不进这份持久化清单，
-  // 否则桌面版会开始往 config.json 里写三个它永远用不到的键 —— 那是磁盘语义变化，不是"零变化"。
+  // ⚠️ 只派生桌面板块：Web 专属板块（服务总览 / 用量中心）不进这份持久化清单，
+  // 否则桌面版会开始往 config.json 里写两个它永远用不到的键。
   moduleOrder: MODULES.filter((m) => !m.webOnly).map((m) => m.key),
-  modules: { skills: { enabled: true }, sync: { enabled: true }, proxy: { enabled: true }, memory: { enabled: true }, prompts: { enabled: true }, localgw: { enabled: true } },
+  modules: { skills: { enabled: true }, sync: { enabled: true }, proxy: { enabled: true }, memory: { enabled: true }, prompts: { enabled: true }, localgw: { enabled: true }, plugins: { enabled: true } },
   tools: {},
   customDirs: [],
   mountMode: "junction",
@@ -145,6 +145,26 @@ const defaultConfig: AppConfig = {
 /** 技能仓库内的页面 id（skill-detail 为隐藏详情页，不进横条菜单，由技能库卡片进入） */
 export type SkillsPageId = "dashboard" | "library" | "skill-detail" | "sync" | "webdav" | "dedup";
 
+/** 桌面板块 key 清单（顺序取 MODULES 内置顺序） */
+const DESKTOP_MODULE_KEYS: ModuleKey[] = MODULES.filter((m) => !m.webOnly).map((m) => m.key);
+/** 新板块首次出现时紧跟的锚点板块：外置插件默认排在「本地网关」下方 */
+const MODULE_ORDER_ANCHORS: Partial<Record<ModuleKey, ModuleKey>> = { plugins: "localgw" };
+/** 模块顺序归一化（与 electron/backend/config.cjs 的 normalizeModuleOrder 对称）：
+ *  剔除未知项，缺失的桌面板块优先插到锚点板块下方、无锚点时补尾。
+ *  老配置的 moduleOrder 只有六个板块 ⇒ 外置插件会插在本地网关下方，而不是掉到最末尾。 */
+function normalizeModuleOrder(order: unknown): ModuleKey[] {
+  const known = new Set<string>(DESKTOP_MODULE_KEYS);
+  const list = (Array.isArray(order) ? order : []).filter((k): k is ModuleKey => typeof k === "string" && known.has(k));
+  for (const key of DESKTOP_MODULE_KEYS) {
+    if (list.includes(key)) continue;
+    const anchor = MODULE_ORDER_ANCHORS[key];
+    const at = anchor ? list.indexOf(anchor) : -1;
+    if (at >= 0) list.splice(at + 1, 0, key);
+    else list.push(key);
+  }
+  return list;
+}
+
 /** 动效开关的 localStorage 镜像：main.ts 在配置异步加载前靠它同步判定首帧状态
     （写不进只影响下次冷启动首帧，不碍事） */
 function mirrorFx(key: string, on: boolean) {
@@ -161,6 +181,8 @@ function mirrorFx(key: string, on: boolean) {
 // 用 localStorage 而非新增 IPC：与动效镜像同款做法，渲染层自己记住即可，
 // 不必让主进程参与，Web/容器端（NAS）也不受影响。
 const PAGE_MIRROR_KEY = "agenthub.lastPage";
+/** 插件启动中的自动补拉定时器（同一时刻只留一个，见 refreshPlugins） */
+let pluginPollTimer = 0;
 
 function mirrorPage(moduleKey: string, pageId: string) {
   try {
@@ -225,6 +247,8 @@ export const useAppStore = defineStore("app", {
     proxyChannelHint: "" as ProxyChannelId | "",
     // ===== 外置插件：已安装插件清单（侧栏入口与设置板块的唯一数据源）=====
     plugins: [] as api.PluginInfo[],
+    /** 插件清单是否至少拉取过一次（侧栏卡片在拿到数据前显示占位符，而不是把 0 当真实数量） */
+    pluginsLoaded: false,
     /** 主区域正在内嵌的插件页；null = 显示普通模块页面 */
     pluginView: null as { id: string; url: string; title: string } | null,
     // ===== 容器形态的可写配置（/api/config/framework）=====
@@ -244,25 +268,22 @@ export const useAppStore = defineStore("app", {
       const web = isWebTransport();
       // 容器（探到 capabilities）：板块的**存在**以服务端下发清单为准；但**用户顺序仍然有效** ——
       // 早先这里直接用 serverModules() 的原始顺序，等于让设置里的拖动/上移下移在容器里静默失效
-      // （那六块的 key 在 moduleOrder 里换好了位置，渲染时却被服务端顺序覆盖掉，界面还显示"已保存"）。
-      // 规则：桌面板块按用户顺序（缺失补尾，与后端 normalizeModuleOrder 对称）；
+      // （板块 key 在 moduleOrder 里换好了位置，渲染时却被服务端顺序覆盖掉，界面还显示"已保存"）。
+      // 规则：桌面板块按用户顺序（缺失按锚点/补尾，与后端 normalizeModuleOrder 对称）；
       // Web 专属板块不参与排序（它不在 moduleOrder 的白名单里，硬排会写出被后端拒绝的配置），
       // 固定按 capabilities 的先后排在最前 —— 服务总览在第一屏是刻意的产品决定，不是排序结果。
       //
-      // 桌面（caps===null）：保持原来的"先按用户顺序取，再把 MODULES 里没被覆盖的 key
-      // 按内置顺序补到末尾"——只按 moduleOrder 映射取是不够的：一旦它缺某个 key（老配置没写过
-      // 新板块、后端 normalizeModuleOrder 归一化、将来新增板块），该板块就从左栏凭空消失且
-      // 没有任何提示，这与 electron/backend/config.cjs 的 normalizeModuleOrder() 保持对称。
+      // 桌面（caps===null）：同样按归一化后的顺序取，保证老配置缺 plugins 时也插在本地网关下方。
       const svr = (serverModules() || []) as ModuleKey[];
       const webOnlyKeys = new Set(MODULES.filter((m) => m.webOnly).map((m) => m.key));
-      const deskOrder = [...s.config.moduleOrder, ...MODULES.map((m) => m.key).filter((k) => !webOnlyKeys.has(k) && !s.config.moduleOrder.includes(k))];
+      const deskOrder = normalizeModuleOrder(s.config.moduleOrder);
       const order: ModuleKey[] = web
         ? [...svr.filter((k) => webOnlyKeys.has(k)), ...deskOrder.filter((k) => svr.includes(k) && !webOnlyKeys.has(k))]
         : deskOrder;
       return order
         .map((k) => byKey.get(k))
         .filter((m): m is ModuleDef => !!m)
-        // Web 专属板块只在容器渲染：桌面探不到 capabilities ⇒ 这里滤掉 ⇒ 左栏逐字不变
+        // Web 专属板块只在容器渲染：桌面探不到 capabilities ⇒ 这里滤掉 ⇒ 桌面左栏只含桌面板块
         .filter((m) => (web ? true : !m.webOnly))
         .filter((m) => moduleEnabled(m.key))
         .map((m) => ({ ...m, enabled: !s.config.modules?.[m.key as DesktopModuleKey] || s.config.modules[m.key as DesktopModuleKey].enabled !== false }));
@@ -270,7 +291,7 @@ export const useAppStore = defineStore("app", {
     /** 本形态没有、但要**如实告诉用户为什么没有**的板块（容器里 = 用量统计 / 技能仓库）。
      *  为什么不干脆不渲染：凭空少两块会让用户以为"装坏了"；置灰 + 一句原因才是诚实降级。
      *  文案来自后端 moduleReasons（同一份事实只有一个出处，前端不重复维护提示语）。
-     *  桌面形态 orderedModules 本就含全部六块 ⇒ 本 getter 恒空 ⇒ 左栏不变。 */
+     *  桌面形态 orderedModules 本就含全部桌面板块 ⇒ 本 getter 恒空 ⇒ 左栏不变。 */
     offPlatformModules(): { key: ModuleKey; name: string; reason: string }[] {
       const have = new Set(this.orderedModules.map((m) => m.key));
       return MODULES.filter((m) => !m.webOnly && !have.has(m.key) && moduleReason(m.key))
@@ -283,6 +304,8 @@ export const useAppStore = defineStore("app", {
       let list = all.filter((p) => !p.hidden);
       // 形态级隐藏页：容器把 localgw/stats 并入「用量中心」，同一份 localgw_logs 不该出现两个入口
       if (isWebTransport()) list = list.filter((p) => !pageHidden(s.activeModule, p.id));
+      // 容器形态的外置插件只有 PluginsView 管理面，桌面版的五个子页面不能出现在顶栏
+      if (isWebTransport() && s.activeModule === "plugins") list = list.filter((p) => p.id === "list");
       if (s.activeModule !== "memory") return list;
       // 默认核心页：接入/导入/同步三段已并入 hub；老配置显式勾选 agents/import/sync 的仍照常显示
       const DEFAULT_TABS = ["dashboard", "browse", "projects", "profile", "hub", "auto", "sync", "logic"];
@@ -310,6 +333,11 @@ export const useAppStore = defineStore("app", {
         const list = await api.pluginList();
         this.plugins = Array.isArray(list) ? list : [];
       } catch { this.plugins = []; }
+      this.pluginsLoaded = true;
+      // 脚本宿主/插件启动握手要数秒：有插件仍在启动就自动补拉，别让侧栏长期停在「等待启动」
+      if (this.plugins.some((p) => p.enabled && p.starting) && !pluginPollTimer) {
+        pluginPollTimer = window.setTimeout(() => { pluginPollTimer = 0; void this.refreshPlugins(); }, 1200);
+      }
       // 插件被停用/卸载时，正在内嵌的页面要跟着关掉
       if (this.pluginView) {
         const cur = this.plugins.find((p) => p.id === this.pluginView!.id);
@@ -361,6 +389,9 @@ export const useAppStore = defineStore("app", {
         // 深合并而非 Object.assign（浅合并会把 proxy 等嵌套对象整体替换，后端一旦缺字段即白屏）
         const remote = await api.loadConfig();
         Object.assign(this.config, mergeConfigDeep(structuredClone(defaultConfig), remote));
+        // 老配置的 moduleOrder 只有六个板块：在内存里先归一化（外置插件插到本地网关下方），
+        // 模块顺序列表的拖动/上下移与保存都按这份含七块的清单工作
+        this.config.moduleOrder = normalizeModuleOrder(this.config.moduleOrder);
         // 成功要清掉上一轮的失败提示：否则后端恢复后界面仍挂着旧错误（另一个方向的撒谎）
         this.configLoadError = "";
       } catch (e) {
@@ -375,6 +406,7 @@ export const useAppStore = defineStore("app", {
       // 动效、板块顺序、号池与网关的限参这些"在容器里改了有意义"的项从那里读、也写回那里。
       // 缺这一步的后果不是"不能改"，而是改了不报错、刷新就丢、界面还显示保存成功 —— 撒谎。
       if (isWebTransport()) await this.loadFramework();
+      this.config.moduleOrder = normalizeModuleOrder(this.config.moduleOrder);
       // 启动默认板块：左栏模块自定义排序的第一个【已启用】板块（关闭的板块置灰不可选），
       // 页面取其第一个子页；全部未启用时回落第一个（后端 module_toggle 有「至少留一个」守卫）
       const first = this.orderedModules.find((m) => m.enabled) || this.orderedModules[0];
@@ -399,7 +431,8 @@ export const useAppStore = defineStore("app", {
       const mirrored = readMirroredPage();
       if (mirrored) {
         const mod = this.orderedModules.find((m) => m.key === mirrored.module);
-        if (mod && this.moduleOf(mod.key).pages.some((p) => p.id === mirrored.id)) {
+        if (mod && this.moduleOf(mod.key).pages.some((p) => p.id === mirrored.id)
+          && !(isWebTransport() && mod.key === "plugins" && mirrored.id !== "list")) {
           this.activeModule = mod.key;
           this.activePage = mirrored.id;
         }
@@ -445,6 +478,7 @@ export const useAppStore = defineStore("app", {
         // framework 读成功 ⇒ 容器里"配置由 /api/config 统一管理"那句不再是障碍，清掉横幅；
         // 只在这一次真的拿到了数据时才清，否则等于把别的真实错误也抹了
         this.configLoadError = "";
+        this.config.moduleOrder = normalizeModuleOrder(this.config.moduleOrder);
         // 外观类改动要立刻作用到 DOM（load() 里 applyTheme 在本函数之后，但设置弹窗内
         // 保存后重开、以及登录态恢复的路径不一定经过那里，这里补一次同源的 apply）
         this.applyThemeQuiet(this.config.theme);
@@ -461,7 +495,7 @@ export const useAppStore = defineStore("app", {
       for (const p of this.frameworkWritable) {
         let v = readPath(this.config as unknown as Record<string, unknown>, p);
         if (v === undefined) continue;
-        // 容器左栏的板块顺序含 Web 专属板块，而白名单只认那六个（后端 FRAMEWORK_MODULE_KEYS）：
+        // 容器左栏的板块顺序含 Web 专属板块，而白名单只认桌面七板块（后端 FRAMEWORK_MODULE_KEYS）：
         // 保序滤掉，改一个就整次被拒并不等于用户做错了什么。
         if (p === "moduleOrder" && Array.isArray(v)) {
           v = (v as string[]).filter((k) => !MODULES.find((m) => m.key === k)?.webOnly);
@@ -565,6 +599,7 @@ export const useAppStore = defineStore("app", {
       try {
         const remote = await api.loadConfig();
         Object.assign(this.config, mergeConfigDeep(structuredClone(defaultConfig), remote));
+        this.config.moduleOrder = normalizeModuleOrder(this.config.moduleOrder);
       } catch {
         /* 拉取失败保留当前快照 */
       }
@@ -600,7 +635,7 @@ export const useAppStore = defineStore("app", {
       this.pluginView = null;
       // 已停用的板块置灰不可点（issue #91）：入口拦在切换处，避免渲染层绕过。
       // ⚠️ 只对桌面板块查这份开关：config.modules 的类型是 Record<DesktopModuleKey,…>，
-      // Web 专属板块（服务总览 / 用量中心 / 插件）的显隐唯一依据是 capabilities，
+      // Web 专属板块（服务总览 / 用量中心）的显隐唯一依据是 capabilities，
       // 这里查不到就是"没被关掉"，不去造第二个真相来源。
       const toggleable = this.config.modules as Record<string, { enabled: boolean }> | undefined;
       if (toggleable?.[key] && toggleable[key].enabled === false) return;

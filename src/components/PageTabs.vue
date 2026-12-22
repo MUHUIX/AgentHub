@@ -24,6 +24,10 @@ import { toast } from "../utils/toast";
 const app = useAppStore();
 const mem = useMemoryStore();
 const scrollEl = ref<HTMLElement | null>(null);
+/** 没有「配置」页的板块：外置插件（单页管理）与容器专属的服务总览 / 用量中心。
+ *  之前这些板块也显示「配置」按钮，点进去切到 id=config 却没有任何视图承接，主区一片空白；
+ *  直接不渲染按钮，避免死入口。 */
+const NO_CONFIG_PAGES = new Set(["plugins", "container", "insights"]);
 
 /** 页签点击：禁用页（如提示词库的「线上提示词库」）只提示不切页。
  *  为什么是「拦点击」而不是把禁用页从 app.pagesOf 里过滤掉：占位页要「看得见但点不动」，
@@ -110,7 +114,7 @@ onMounted(updateFades);
     <button v-else-if="app.activePage === 'config'" class="tab tab-config active" @click="app.closeModuleConfig()">
       <i class="ph ph-check"></i>完成
     </button>
-    <button v-else class="tab tab-config" @click="app.openModuleConfig()">
+    <button v-else-if="!NO_CONFIG_PAGES.has(app.activeModule)" class="tab tab-config" @click="app.openModuleConfig()">
       <i class="ph ph-gear-six"></i>配置
     </button>
   </nav>

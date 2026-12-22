@@ -347,6 +347,11 @@ const currency = computed(() => usageApp.config.billing?.displayCurrency || "CNY
 // ===== 模块卡片的运行状态与统计（全部真实数据，无 mock） =====
 const MODULE_META = computed<Record<ModuleKey, { state: string; level: "ok" | "warn"; stats: { v: string; label: string; unit?: string }[] }>>(() => {
   const sk = skillsStats.value;
+  // 外置插件：数据来自 app.plugins（App.vue 启动时拉取，安装/启停/卸载后各页刷新）
+  const plLoaded = app.pluginsLoaded;
+  const plInstalled = app.plugins.filter((p) => p.installed !== false && !p.invalid);
+  const plRunning = app.plugins.filter((p) => p.running);
+  const plInvalid = app.plugins.some((p) => p.invalid);
   // 用量统计在本形态到底有没有：容器里后端不下发 sync 板块，上面也不会去拉。
   // 桌面（caps===null）moduleEnabled 恒 true → 下面所有分支与改前逐字相同。
   const usageHere = moduleEnabled("sync");
@@ -436,7 +441,7 @@ const MODULE_META = computed<Record<ModuleKey, { state: string; level: "ok" | "w
         { v: lgwSnapshot.value ? String(lgwSnapshot.value.validKeys) : "-", label: "有效密钥", unit: "个" },
       ],
     },
-    // ── 容器专属三板块（服务总览 / 用量中心 / 插件）。口径纪律：只复用本组件已经拿到的真实
+    // ── 容器专属两板块（服务总览 / 用量中心）。口径纪律：只复用本组件已经拿到的真实
     // 数据（lgwSnapshot / 号池计数），拿不到的一律 "-"，**绝不为卡片新发一轮探测、也绝不填样例数**。
     // 详细数字在「服务总览」页自己会拉，侧栏卡只回答"大概活着吗"。
     container: {
@@ -455,14 +460,21 @@ const MODULE_META = computed<Record<ModuleKey, { state: string; level: "ok" | "w
         { v: "-", label: "成本 · 见页内" },
       ],
     },
+    // 外置插件（桌面第七板块 / 容器 plugins 板块共用）：状态与计数全部来自 app.plugins
     plugins: {
-      // 容器里插件状态由「插件」页经 /api/plugins 拉取；侧栏不为它单开一条请求通道，
-      // 因此这里只报"有没有需要人工处理的事"能拿到的部分，其余显 "-"
-      state: app.plugins.some((p) => p.invalid) ? "有插件异常" : "provider 型",
-      level: app.plugins.some((p) => p.invalid) ? "warn" : "ok",
+      state: !plLoaded
+        ? "加载中"
+        : plInvalid
+          ? "有插件异常"
+          : plRunning.length > 0
+            ? `${plRunning.length} 个运行中`
+            : plInstalled.length > 0
+              ? "已停止"
+              : "尚未安装",
+      level: plLoaded && !plInvalid && plRunning.length > 0 ? "ok" : "warn",
       stats: [
-        { v: app.plugins.length ? String(app.plugins.length) : "-", label: "已装", unit: "个" },
-        { v: app.plugins.filter((p) => p.running).length ? String(app.plugins.filter((p) => p.running).length) : "-", label: "运行中", unit: "个" },
+        { v: plLoaded ? String(plInstalled.length) : "-", label: "已装", unit: "个" },
+        { v: plLoaded ? String(plRunning.length) : "-", label: "运行中", unit: "个" },
       ],
     },
   };
@@ -505,12 +517,12 @@ const MODULE_ICONS: Record<ModuleKey, string> = {
   prompts: '<path d="M20 12a7 7 0 0 1-7 7H8l-4 3v-5.5A7 7 0 0 1 11 5h2a7 7 0 0 1 7 7z"/><path d="M9 11h6M9 14.5h3.5"/>',
   // 本地网关：网关/路由节点（外圆 + 内部十字线 + 右下小端口）
   localgw: '<circle cx="12" cy="12" r="8.5"/><path d="M12 6.5v11M6.5 12h11"/><circle cx="18" cy="18" r="2.5"/>',
-  // ── 以下三枚只在容器形态出现（线稿风格与上面六个一致：同一 stroke-width、同一 24 视口）──
+  // 本地网关：拼图块图标见下方；以下两枚只在容器形态出现（服务总览 / 用量中心）──
   // 服务总览：仪表盘弧 + 指针
   container: '<path d="M4 15a8 8 0 1 1 16 0"/><path d="M12 15l4-4"/><circle cx="12" cy="15" r="1.4"/><path d="M4 19h16"/>',
   // 用量中心：柱状图 + 上升折线
   insights: '<path d="M4 20V10M9.5 20V5M15 20v-7M20.5 20V8"/><path d="M3 20h18"/>',
-  // 外置插件：拼图块
+  // 外置插件（桌面第七板块 / 容器同样使用）：拼图块
   plugins: '<path d="M10 4a2 2 0 1 1 4 0v1.5h2.5A1.5 1.5 0 0 1 18 7v2.5h1.5a2 2 0 1 1 0 4H18V16a1.5 1.5 0 0 1-1.5 1.5H14V19a2 2 0 1 1-4 0v-1.5H7.5A1.5 1.5 0 0 1 6 16v-2.5H4.5a2 2 0 1 1 0-4H6V7a1.5 1.5 0 0 1 1.5-1.5H10V4z"/>',
 };
 
@@ -539,10 +551,17 @@ const OVERVIEW = computed<Record<ModuleKey, { title: string; hint: string }>>(()
         : "未启动"
       : "本地网关",
   },
-  // ── 容器专属三板块的概况：数据源是管理面 REST（/api/status 与 /api/plugins），不发本机探测 ──
+  // ── 容器专属两板块的概况：数据源是管理面 REST（/api/status），不发本机探测 ──
   container: { title: "服务概况", hint: "就绪状态与实时流量" },
   insights: { title: "用量概况", hint: "按 Key / 模型 / 渠道" },
-  plugins: { title: "插件概况", hint: "provider 型执行接管" },
+  plugins: {
+    title: "插件概况",
+    hint: app.pluginsLoaded
+      ? app.plugins.length
+        ? `${app.plugins.filter((p) => p.running).length}/${app.plugins.length} 运行中`
+        : "尚未安装插件"
+      : "外置插件",
+  },
 }));
 
 // 用量统计 · 设备用量（真实数据：usage store 的设备列表，原「用量记录同步」侧栏同款）
@@ -953,6 +972,23 @@ const TOOLS = computed<{ name: string; meta: string; label: string; ok: boolean 
           </template>
         </template>
 
+        <!-- 外置插件（第七板块）：已装插件清单（名称 / 版本 / 运行状态，真实 app.plugins 数据） -->
+        <template v-else-if="app.activeModule === 'plugins'">
+          <template v-if="app.plugins.length">
+            <div v-for="p in app.plugins" :key="p.id" class="ov-row">
+              <span class="ov-dot" :class="p.invalid ? 'warn-dot' : p.running ? '' : 'off'"></span>
+              <div class="grow">
+                <div class="ov-name">{{ p.name }}<span class="ov-tag">v{{ p.version }}</span></div>
+                <div class="ov-meta">{{ p.invalid ? (p.reason || "插件清单异常") : p.running ? "后台进程运行中" : p.enabled ? "已启用 · 等待启动" : "已停用" }}</div>
+              </div>
+              <el-tag :type="p.invalid ? 'warning' : p.running ? 'success' : 'info'">{{ p.invalid ? "异常" : p.running ? "运行中" : "已停止" }}</el-tag>
+            </div>
+          </template>
+          <div v-else class="ov-row">
+            <div class="grow"><div class="ov-meta">{{ app.pluginsLoaded ? "尚未安装外置插件 —— 到「外置插件」的「插件市场」安装" : "插件状态加载中…" }}</div></div>
+          </div>
+        </template>
+
         <!-- 号池管家：渠道额度（号池实时数据，渠道增减自动跟进） -->
         <template v-else>
           <div v-for="c in visibleChannels" :key="c.id" class="ov-row">
@@ -988,7 +1024,7 @@ const TOOLS = computed<{ name: string; meta: string; label: string; ok: boolean 
   gap: var(--gap-shell);
   min-height: 0;
   /* 概况卡的行高口径集中在这里：.ov-row 固定行高，卡内滚动/留白都按它算 */
-  --ov-row-h: 42px;
+  --ov-row-h: 38px;
   overflow-y: auto;
   /* 只允许纵向滚：任何横向溢出都直接裁掉，别出现横向滚动条 */
   overflow-x: hidden;
@@ -997,35 +1033,35 @@ const TOOLS = computed<{ name: string; meta: string; label: string; ok: boolean 
   width: 4px;
 }
 
-/* ===== 卡片 1：板块切换（六张内置卡刚好容纳，不出现卡内滚动条） ===== */
+/* ===== 卡片 1：板块切换（七张内置卡刚好容纳，不出现卡内滚动条） ===== */
 .side {
   border-radius: var(--r-panel);
   display: flex;
   flex-direction: column;
-  padding: 10px;
+  padding: 8px 10px;
   overflow: hidden;
-  /* 高度取内容自然高度：六卡适配后单卡内容约 78px（号池管家卡「上游启闭」换行时约 107px），
-     六张内置卡合计约 527px —— 上限按 6×100px + 5 个 6px 间距 + 20px 内边距给足 650px，
-     所以正常六卡**永远不会**触发 .modules 的卡内滚动条。
-     上限只在「装了外置插件、卡片数超过六张」时才起作用，那时交给 .modules 自己滚。 */
+  /* 高度取内容自然高度：单卡内容约 64px，七张内置卡合计约 470px；
+     上限按 7×74px + 6 个 5px 间距 + 16px 内边距给足 564px，
+     正常七卡不触发 .modules 卡内滚动条；多出的外置插件卡才交给 .modules 滚。
+     顶部七卡收紧后，左下角概况卡（flex:1）自动获得更多高度。 */
   height: auto;
-  max-height: calc(6 * 100px + 5 * 6px + 20px);
+  max-height: calc(7 * 74px + 6 * 5px + 16px);
   /* 窗口太矮时允许被压缩，压缩后同样交给 .modules 滚，不把下面的概况卡挤没 */
   flex: 0 1 auto;
-  min-height: 104px;
+  min-height: 96px;
 }
 
-/* 窗口过矮时只收紧卡片内边距（不缩上限，避免六卡反而冒出滚动条） */
+/* 窗口过矮时只收紧卡片内边距（不缩上限，避免七卡反而冒出滚动条） */
 @media (max-height: 700px) {
-  .module-card { padding: 6px 10px 5px; }
-  .mc-stats { margin-top: 5px; }
+  .module-card { padding: 4px 9px; }
+  .mc-stats { margin-top: 3px; }
 }
 
 /* 模块卡片（顺序自定义入口在「设置 · 通用」，支持拖拽排序） */
 .modules {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
@@ -1053,9 +1089,9 @@ const TOOLS = computed<{ name: string; meta: string; label: string; ok: boolean 
   border-radius: var(--r-ctl);
   border: 1px solid transparent;
   background: rgba(255, 255, 255, 0.025);
-  /* 六卡适配：上下内边距从 10/9 收到 7/6，行高随之收紧，
-     单卡内容约 78px —— 六张卡 + 5 个 6px 间距刚好落在 .side 的 650px 上限内 */
-  padding: 7px 10px 6px;
+  /* 七卡紧凑适配：单卡内容约 64px（图标 24 + 上下内边距 10 + 统计行），
+     七张卡 + 间距落在 .side 上限内，剩余高度留给左下角概况卡 */
+  padding: 5px 9px;
   cursor: pointer;
   position: relative;
   transition: background 0.2s var(--ease), border-color 0.2s, transform 0.15s;
@@ -1194,11 +1230,11 @@ const TOOLS = computed<{ name: string; meta: string; label: string; ok: boolean 
 .mc-top {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 8px;
 }
 .mc-icon {
-  width: 26px;
-  height: 26px;
+  width: 24px;
+  height: 24px;
   border-radius: var(--r-sm);
   flex-shrink: 0;
   display: grid;
@@ -1223,7 +1259,7 @@ const TOOLS = computed<{ name: string; meta: string; label: string; ok: boolean 
 }
 .mc-name {
   font-weight: 600;
-  font-size: 12.5px;
+  font-size: 12px;
 }
 /* 本地网关风险问号：红色圆圈问号 + 外圈红色涟漪（纯提示，点击仍走卡片选中逻辑）。
    用 inline-grid + vertical-align 对齐，不改 .mc-name 的块级盒，避免影响插件卡名的省略号 */
@@ -1284,13 +1320,14 @@ const TOOLS = computed<{ name: string; meta: string; label: string; ok: boolean 
   display: flex;
   flex-wrap: wrap; /* 挤不下时「上游启闭」按钮换行右对齐，数字不被压缩 */
   align-items: flex-end;
-  gap: 10px;
-  margin-top: 6px;
+  gap: 8px;
+  margin-top: 4px;
 }
 .mc-stat b {
   font-family: var(--font-mono);
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 600;
+  line-height: 1.15;
   display: block;
 }
 /* 数字后的弱化单位（台/个/条）：与下卡片 .ov-unit 同构的两段式 */
@@ -1348,14 +1385,14 @@ const TOOLS = computed<{ name: string; meta: string; label: string; ok: boolean 
 }
 .mc-state {
   position: absolute;
-  right: 10px;
-  top: 11px;
+  right: 9px;
+  top: 8px;
   display: inline-flex;
   align-items: center;
   gap: 5px;
   font-size: 9px;
   font-family: var(--font-mono);
-  padding: 2px 6px;
+  padding: 1px 5px;
   border-radius: var(--r-pill);
 }
 /* 状态圆点：带一圈持续荡开的涟漪（warn 时跟随警示色） */
@@ -1412,18 +1449,19 @@ const TOOLS = computed<{ name: string; meta: string; label: string; ok: boolean 
      卡片顶边随之上跳、高度随模块行数变化（实测 213→292→204）；
      basis 0% 让卡片高度与自身内容彻底解耦，切模块高度恒定，超出交给 .ov-body 内部滚动。 */
   flex: 1 1 0%;
-  /* 极矮窗口的压缩下限（与上方板块卡同口径），压缩后同样交给 .ov-body 滚 */
-  min-height: 104px;
+  /* 极矮窗口的压缩下限（与上方板块卡同口径），压缩后同样交给 .ov-body 滚；
+     七卡入列后左下角卡片收短，下限同步收到 88px */
+  min-height: 88px;
   border-radius: var(--r-panel);
   display: flex;
   flex-direction: column;
-  padding: 10px 10px 8px;
+  padding: 8px 10px 6px;
   overflow: hidden;
 }
 .ov-head {
   display: flex;
   align-items: center;
-  padding: 2px 6px 6px;
+  padding: 1px 6px 5px;
   flex-shrink: 0;
 }
 .ov-title {
@@ -1455,10 +1493,10 @@ const TOOLS = computed<{ name: string; meta: string; label: string; ok: boolean 
   display: flex;
   align-items: center;
   gap: 9px;
-  /* 行高固定 42px（口径定义见 .side-col 的 --ov-row-h）：
-     内边距从 7 收到 6，两行文字（12px 名称 + 10px 元信息）合计约 39px，落在 42px 内。 */
+  /* 行高固定 38px（口径定义见 .side-col 的 --ov-row-h）：七卡入列后左下卡收短，
+     内边距从 6 收到 4，两行文字（12px 名称 + 10px 元信息）落在 38px 内。 */
   min-height: var(--ov-row-h);
-  padding: 6px 8px;
+  padding: 4px 8px;
   border-radius: var(--r-sm);
   font-size: 12px;
 }

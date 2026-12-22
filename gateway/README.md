@@ -210,10 +210,10 @@ docker compose --env-file gateway/.env -f gateway/docker-compose.yml up -d --bui
 
 | 事实 | 出处 | 放到常驻服务器上意味着 |
 | --- | --- | --- |
-| v1 包走 `stageLegacyPackage`，这条路径**没有验签步骤**（v2 才有 `verifyManifest`） | `electron/backend/extensions/package.cjs:164-197`，对照 `:132` / `:236` | 任何 zip 都能当插件装，"官方签名"这道硬闸不存在 |
-| v1 子进程用 `env: buildEnv(...)`，而它是 `Object.assign({}, process.env, …)` —— **继承整个进程环境** | `electron/backend/plugin-host.cjs:457-459`、`:402`（v2 分支在 `:445` 走 `startExtension`，环境由 `electron/backend/extensions/stdio-transport.cjs:10-24` 把 PATH 裁到最小、不继承 process.env） | 容器里的 `AGENTHUB_SECRET_KEY` 等一并交给插件进程 |
+| v1 包走 `stageLegacyPackage`，这条路径**没有验签步骤**（v2 才有 `verifyManifest`） | `electron/backend/extensions/package.cjs:177-211`，对照 `:140` / `:253` | 任何 zip 都能当插件装，"官方签名"这道硬闸不存在 |
+| v1 子进程由 `start()` 以 `env: buildEnv(...)` 裸启；buildEnv 与 v2 同受 `plugin-env.cjs` 白名单收窄，但 `AGENTHUB_PLUGIN_ENV_MODE=inherit` 诊断回退会恢复全量继承 | `electron/backend/plugin-host.cjs:659-664`、`:575-597`（v2 分支在 `:648` 走 `startExtension`，环境由 `electron/backend/extensions/stdio-transport.cjs:10-24` 把 PATH 裁到最小、不继承 process.env） | 容器里若误装 v1 包，插件进程按当前用户权限运行；诊断回退开关打开时会拿到宿主完整环境（含 `AGENTHUB_SECRET_KEY` 等） |
 | `plugin-bridge` 把**整池 token / refreshToken 明文镜像** POST 给插件（单次上限 2000 账号） | `electron/backend/plugin-bridge.cjs:28`（上限）、`:48-65`（解出明文，:58-59）、`:93` `postOnce` 的出站 `fetch`（:95） | 一次泄漏 = 全池凭据外流，而插件是别人写的代码 |
-| `ui.url` / `health.url` 只校验"是不是 http(s) 绝对地址"，宿主**不探测也不分配端口** | `electron/backend/plugin-host.cjs:255-257` | 清单里写死的 `127.0.0.1:<port>` 在容器网内，用户浏览器根本不可达 |
+| `ui.url` / `health.url` 只校验"是不是 http(s) 绝对地址"，宿主**不探测也不分配端口** | `electron/backend/plugin-host.cjs:407-408` | 清单里写死的 `127.0.0.1:<port>` 在容器网内，用户浏览器根本不可达 |
 
 最后一条还有第二层代价：真要让浏览器打开，必须由 gateway 反代 `/plugin/<id>/*` 出同源路径，
 还要透传 SSE / WebSocket —— 这是一条独立工程量（专项 §六 4F，估 2d），**本期不实现**。

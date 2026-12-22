@@ -753,12 +753,12 @@ function register(ctx) {
   });
   // Magpie/OpenCode 脚本包管理走签名宿主控制面，不走普通 provider 或号池调用。
   const scriptHostCall = async (method, args) => {
-    const target = String(args?.name || args?.id || args?.channel || "").slice(0, 180);
+    const target = String(args?.name || args?.id || args?.channel || (method === "installLocal" ? args?.path || "" : "")).slice(0, 180);
     const action = method === "auth" ? String(args?.action || "") : "";
     const request = args?.request && typeof args.request === "object" ? args.request : {};
     // 市场浏览、已装列表、登录方式枚举和每次 OAuth 轮询都不是独立操作；
     // 避免它们污染持久历史。OAuth 仅在启动及最终成功/用户取消时记一条。
-    const shouldLog = method === "install" || method === "uninstall" || method === "setEnabled"
+    const shouldLog = method === "install" || method === "installLocal" || method === "uninstall" || method === "setEnabled"
       || method === "auth" && (
         ["usage", "checkin", "claim", "claimStatus", "cancel"].includes(action)
         || action === "start" && request.start === true
@@ -767,21 +767,24 @@ function register(ctx) {
     try {
       const host = pluginHost.list().find(item => item.id === "com.agenthub.opencode-host" && item.capabilities?.includes("ai.opencode-host@1"));
       if (!host) {
-        if (shouldLog) logPluginAction("error", method === "auth" ? `plugin-script-auth-${action}` : method === "setEnabled" ? `plugin-script-${args?.enabled === false ? "disable" : "enable"}` : `plugin-script-${method}`, "OpenCode 脚本宿主尚未安装", target);
+        const missingOp = method === "auth" ? `plugin-script-auth-${action}` : method === "setEnabled" ? `plugin-script-${args?.enabled === false ? "disable" : "enable"}` : method === "installLocal" ? "plugin-script-install-local" : `plugin-script-${method}`;
+        if (shouldLog) logPluginAction("error", missingOp, "OpenCode 脚本宿主尚未安装", target);
         return { ok: false, message: "OpenCode 脚本宿主尚未安装" };
       }
       const result = await pluginHost.manageScriptHost(host.id, method, args || {});
       const unsupported = method === "auth" && action !== "cancel" && result.result?.supported === false;
       const operationSucceeded = result.ok && result.hostRestartFailed !== true && !unsupported;
       let complete = shouldLog;
-      let op = method === "auth" ? `plugin-script-auth-${action}` : method === "setEnabled" ? `plugin-script-${args?.enabled === false ? "disable" : "enable"}` : `plugin-script-${method}`;
-      let message = unsupported ? "脚本插件未实现此操作" : operationSucceeded ? "脚本插件操作完成" : "脚本插件操作失败";
+      let op = method === "auth" ? `plugin-script-auth-${action}` : method === "setEnabled" ? `plugin-script-${args?.enabled === false ? "disable" : "enable"}` : method === "installLocal" ? "plugin-script-install-local" : `plugin-script-${method}`;
+      let message = unsupported ? "脚本插件未实现此操作" : operationSucceeded ? "脚本插件操作完成" : `脚本插件操作失败${result.message ? "：" + String(result.message).slice(0, 180) : ""}`;
+      if (method === "installLocal") message = operationSucceeded ? (result.updated ? "本地自制脚本包更新完成" : "本地自制脚本包安装完成") : String(result.message || "本地自制脚本包安装失败").slice(0, 240);
       if (method === "setEnabled" && operationSucceeded) message = result.enabled ? "脚本包已启用" : "脚本包已停用";
       if (result.hostRestartFailed) message = result.rolledBack ? "脚本包未能启动，已恢复原版本" : "脚本宿主重启失败，请检查插件状态";
       if (method === "install" && result.updated === true) {
         op = "plugin-script-update";
         if (operationSucceeded) message = "脚本包更新完成";
       }
+      if (method === "installLocal" && result.updated === true) op = "plugin-script-update-local";
       if (method === "auth" && action === "start" && operationSucceeded && result.result?.loginId) message = "脚本渠道授权流程已启动";
       if (method === "auth" && action === "poll") {
         const pollResult = result.result || {};
@@ -804,13 +807,26 @@ function register(ctx) {
       return result;
     } catch (error) {
       const message = String(error?.message || error).slice(0, 500);
-      if (shouldLog) logPluginAction("error", method === "auth" ? `plugin-script-auth-${action}` : `plugin-script-${method}`, "脚本插件操作异常", target);
+      if (shouldLog) logPluginAction("error", method === "auth" ? `plugin-script-auth-${action}` : method === "installLocal" ? "plugin-script-install-local" : `plugin-script-${method}`, `脚本插件操作异常：${message}`, target);
       return { ok: false, message };
     }
   };
   ipcMain.handle("script_plugin_catalog", (_e, args) => scriptHostCall("catalog", args));
   ipcMain.handle("script_plugin_list", (_e, args) => scriptHostCall("list", args));
   ipcMain.handle("script_plugin_install", (_e, args) => scriptHostCall("install", args));
+  ipcMain.handle("script_plugin_install_local", (_e, args) => scriptHostCall("installLocal", args));
+  ipcMain.handle("script_plugin_pick_local", async (e, args) => {
+    const folder = args?.kind === "folder";
+    const win = BrowserWindow.fromWebContents(e.sender) || undefined;
+    const r = await dialog.showOpenDialog(win, {
+      title: folder ? "选择本地自制插件文件夹" : "选择本地自制插件压缩包",
+      ...(folder ? { properties: ["openDirectory"] } : {
+        filters: [{ name: "插件压缩包", extensions: ["zip", "tgz", "gz"] }],
+        properties: ["openFile"],
+      }),
+    });
+    return { ok: true, canceled: r.canceled, path: r.canceled ? null : r.filePaths[0] || null };
+  });
   ipcMain.handle("script_plugin_uninstall", (_e, args) => scriptHostCall("uninstall", args));
   ipcMain.handle("script_plugin_set_enabled", (_e, args) => scriptHostCall("setEnabled", args));
   ipcMain.handle("script_plugin_auth", (_e, args) => scriptHostCall("auth", args));

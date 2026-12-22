@@ -94,7 +94,10 @@ const parsed = computed(() => {
         let rawText = line.slice(2).trim();
         const next = (lines[i + 1] || "").trim();
         const evidence = next.startsWith("证据") ? (next.split("：")[1] || "").split(/[,，]\s*/).filter(Boolean) : [];
-        if (!rawText.startsWith("<!--")) {
+        // 用 \x3c 拼出 "<!"：Vite 4 依赖预扫描会先把 .vue 里的 HTML 注释整段替换成占位符
+        // （见 vite esbuildScanPlugin 的 commentRE），脚本里出现字面量的注释起始符会把后续代码一并吞掉、
+        // 导致 dev server 启动即报语法错误；运行时取值与原字面量完全一致。
+        if (!rawText.startsWith("\x3c!--")) {
           const isPinned = rawText.startsWith("[pinned]");
           if (isPinned) {
             rawText = rawText.replace(/^\[pinned\]\s*/i, "");
@@ -181,7 +184,7 @@ const rawLines = computed(() => {
         if (next.startsWith("证据")) i++;
         continue;
       }
-      if (t.startsWith("<!--")) continue;
+      if (t.startsWith("\x3c!--")) continue;
       if (!t) continue;
       kept.push(line);
     }
@@ -213,7 +216,7 @@ function removeItem(i: number) {
 }
 
 function serialize(): string {
-  const lines = ["<!-- 本文件由 AgentHub 记忆中枢生成；手改内容请加 [pinned] 前缀，下次生成不会覆盖 -->"];
+  const lines = ["\x3c!-- 本文件由 AgentHub 记忆中枢生成；手改内容请加 [pinned] 前缀，下次生成不会覆盖 -->"];
   for (const it of editItems.value) {
     const text = String(it.text || "").trim();
     if (!text) continue;

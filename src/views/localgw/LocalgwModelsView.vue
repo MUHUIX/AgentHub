@@ -111,11 +111,11 @@ function pullAllModels() {
   return pullLatestModels(accountChannelIds.value);
 }
 
-/** 结果面板的引导动作：自定义供应商去供应商页，插件问题直接开「设置 · 外置插件」。
+/** 结果面板的引导动作：自定义供应商去供应商页，插件问题直接去左栏「外置插件」板块。
  *  ⚠️ 必须先切模块再设页面：selectModule 会把 activePage 重置成模块首页，
  *  反过来调用会被它覆盖回「总览」。 */
 function followRefreshHint(row: ChannelModelRefreshResult) {
-  if (row.hint === "plugin") { app.openSettings("plugins"); return; }
+  if (row.hint === "plugin") { app.selectModule("plugins"); return; }
   if (row.hint !== "provider") return;
   if (app.activeModule !== "localgw") app.selectModule("localgw");
   app.setPage("providers");
@@ -873,7 +873,7 @@ onMounted(async () => {
           <div class="card-title">
             本次拉取结果
             <el-tooltip
-              content="拉取只更新模型目录，不代表渠道可调用。新版插件会自动接管其声明的渠道；同一渠道装了多个插件时到「外置插件设置」固定来源；自定义供应商请在对应页面拉取。"
+              content="拉取只更新模型目录，不代表渠道可调用。新版插件会自动接管其声明的渠道；同一渠道装了多个插件时到左栏「外置插件」板块固定来源；自定义供应商请在对应页面拉取。"
               placement="top"
               :show-after="100"
             >
@@ -1089,7 +1089,7 @@ onMounted(async () => {
                       </template>
                       <template v-else>
                         暂无可用模型 —— 点击「拉取最新模型」更新目录；号池渠道与 Magpie / OpenCode 脚本渠道由已启用且授权的执行插件自动接管，
-                        同一渠道装了多个插件时到「设置 · 外置插件 → 设置」里固定来源；自定义供应商请在供应商页面导入模型
+                        同一渠道装了多个插件时到「外置插件（插件管理）」里固定来源；自定义供应商请在供应商页面导入模型
                       </template>
                     </td>
                   </tr>

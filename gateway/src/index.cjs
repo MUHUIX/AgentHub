@@ -661,6 +661,8 @@ const FRAMEWORK_WHITELIST = new Map([
   ["modules.prompts.enabled", { kind: "bool" }],
   ["modules.skills.enabled", { kind: "bool" }],
   ["modules.sync.enabled", { kind: "bool" }],
+  // 外置插件（第七板块，桌面/容器共用同一 key）：容器形态同样允许在界面关掉
+  ["modules.plugins.enabled", { kind: "bool" }],
   // —— 调度（只放同步时刻；autoStart / lightweightMode / shortcutToggle / minimizeToTray
   //     是桌面窗口与开机语义，容器里没有窗口，放开只会写出永远不生效的字段）——
   ["schedule.daily", { kind: "bool" }],
@@ -697,7 +699,7 @@ const FRAMEWORK_WHITELIST = new Map([
   // 在这里再开一条写入口，等于同一个事实两处校验、两个 oplog 口径，迟早分叉
   // （Lead 11-12：「不得两处各判一遍 env」）。要改 feed 只有一条路：/api/plugins/feed。
 ]);
-const FRAMEWORK_MODULE_KEYS = ["sync", "memory", "prompts", "proxy", "localgw", "skills"];
+const FRAMEWORK_MODULE_KEYS = ["sync", "memory", "prompts", "proxy", "localgw", "plugins", "skills"];
 
 /** 值校验：返回 {ok} 或 {ok:false, message}。类型严格，宁可拒也不猜。 */
 function validateFrameworkValue(rule, value) {

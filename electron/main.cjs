@@ -660,7 +660,7 @@ function registerModuleToggle() {
       // 顺序列表里可见可排序但不可停），白名单仍要收 —— 否则旧配置里残留的
       // localgw.enabled=false 只能靠改配置文件恢复，且 module_toggle 会给出
       // 「未知板块」这种自相矛盾的回复（该 key 明明在 MODULES 里）。
-      if (!["skills", "sync", "proxy", "memory", "prompts", "localgw"].includes(m)) return { ok: false, message: "未知板块" };
+      if (!["skills", "sync", "proxy", "memory", "prompts", "localgw", "plugins"].includes(m)) return { ok: false, message: "未知板块" };
       const cfg = config.loadConfig();
       const next = { ...cfg.modules, [m]: { ...((cfg.modules || {})[m] || {}), enabled } };
       if (!enabled && Object.values(next).every((x) => !x || x.enabled === false)) {

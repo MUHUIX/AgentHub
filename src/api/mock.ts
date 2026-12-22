@@ -34,12 +34,12 @@ const TODAY = (() => {
 function defaultConfig(): AppConfig {
   return {
     theme: "dark",
-    modules: { skills: { enabled: true }, sync: { enabled: true }, proxy: { enabled: true }, memory: { enabled: true }, prompts: { enabled: true }, localgw: { enabled: true } },
+    modules: { skills: { enabled: true }, sync: { enabled: true }, proxy: { enabled: true }, memory: { enabled: true }, prompts: { enabled: true }, localgw: { enabled: true }, plugins: { enabled: true } },
     fx: true,
     fxParticles: false,
     fxPools: false,
     fxCursor: true,
-    moduleOrder: MODULES.map((m) => m.key),
+    moduleOrder: MODULES.filter((m) => !m.webOnly).map((m) => m.key),
     tools: {
       zcode: { enabled: true, paths: [".zcode/skills"] },
       codex: { enabled: true, paths: [".codex/skills"] },

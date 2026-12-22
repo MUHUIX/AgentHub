@@ -9,7 +9,7 @@
   ============================================================
 -->
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { ElMessageBox } from "element-plus";
 import { toast as ElMessage } from "../../utils/toast";
 import { useAppStore } from "../../stores/app";
@@ -17,6 +17,7 @@ import { isWebTransport } from "../../api/caps";
 import { timeAgo } from "../../composables/useFormat";
 import * as api from "../../api/ipc";
 import PluginMarketSection from "./PluginMarketSection.vue";
+import PluginDevGuide from "./PluginDevGuide.vue";
 
 const app = useAppStore();
 const webMode = isWebTransport();
@@ -27,7 +28,26 @@ const sourceError = ref("");
 const updateStatus = ref<api.PluginUpdateStatus | null>(null);
 const sourceDialog = ref<{ open: boolean; plugin: api.PluginInfo | null }>({ open: false, plugin: null });
 const sourceBusy = ref("");
-const marketDialog = ref(false);  // 插件市场弹窗（大卡片网格视图）
+/** 第七板块顶部主 tab：与 MODULES.plugins 的五个页面一一对应，由顶栏 PageTabs 切换 */
+type PluginTopTab = "manage" | "market" | "installed" | "history" | "guide";
+const props = defineProps<{ page?: string }>();
+const activeTopTab = computed<PluginTopTab>(() => {
+  const page = props.page || app.activePage;
+  return page === "market" || page === "installed" || page === "history" || page === "guide" ? page : "manage";
+});
+/** 市场组件首次进入才挂载，之后 v-show 保活（保留搜索词、分页与滚动位置） */
+const marketMounted = ref(false);
+const marketTab = computed<"market" | "installed" | "history">(() =>
+  activeTopTab.value === "installed" || activeTopTab.value === "history" ? activeTopTab.value : "market");
+function switchTopTab(tab: PluginTopTab) {
+  app.setPage(tab === "manage" ? "list" : tab);
+}
+function onMarketTabUpdate(tab: "market" | "installed" | "history") {
+  app.setPage(tab);
+}
+watch(activeTopTab, (tab) => {
+  if (tab === "market" || tab === "installed" || tab === "history") marketMounted.value = true;
+}, { immediate: true });
 
 /** 官方插件全量目录（未安装项也含，用于灰显 + 逐条「安装」） */
 const catalog = ref<api.PluginCatalogEntry[]>([]);
@@ -199,7 +219,15 @@ async function refresh() {
   } catch (error) {
     sourceError.value = String((error as Error).message || error);
   }
+  // 同步侧栏「外置插件」卡片与概况：桌面形态本页是独立板块，App 启动时拉的快照可能早于宿主就绪
+  void app.refreshPlugins();
 }
+
+// 侧栏/概况会在插件宿主启动期间自动补拉（app.refreshPlugins）；本页卡片同源跟随，
+// 避免页面恢复在首屏时卡片停在「已启用 · 等待启动」
+watch(() => app.plugins, (list) => {
+  if (Array.isArray(list) && list.length) items.value = list;
+});
 
 async function onInstall() {
   if (busy.value) return;
@@ -438,12 +466,13 @@ onBeforeUnmount(() => {
     <div class="cfg-sec-head">
       <div>
         <div class="cfg-sec-title">外置插件</div>
+        <div class="cfg-sec-sub">内置插件与 Magpie 脚本插件的市场浏览、安装、登录、配置与生命周期管理</div>
       </div>
-      <div class="cfg-sec-actions">
-        <button class="btn btn-ghost" :disabled="!!busy" @click="marketDialog = true">
+      <div v-if="activeTopTab === 'manage'" class="cfg-sec-actions">
+        <button class="btn btn-ghost" :disabled="!!busy" @click="switchTopTab('market')">
           <i class="ph ph-storefront" style="margin-right: 4px"></i>浏览市场
         </button>
-        <el-tooltip content="从本地 zip 包手动安装；在线安装请直接点「浏览市场」或下方目录里的「安装」" placement="top">
+        <el-tooltip content="从本地 zip 包手动安装；在线安装请到「插件市场」或下方官方目录点「安装」" placement="top">
           <span style="display: inline-flex">
             <button class="btn btn-ghost" :disabled="busy === 'install'" @click="onInstall">
               <i class="ph ph-folder-open" style="margin-right: 4px"></i>
@@ -456,6 +485,8 @@ onBeforeUnmount(() => {
         </button>
       </div>
     </div>
+
+    <div v-show="activeTopTab === 'manage'" id="plugins-pane-manage" class="plugins-pane plugins-manage-pane" role="tabpanel" aria-label="插件管理">
 
     <!-- 🌌 检查更新控制台（多种展示星空形态：最新、检查中、可更新、更新中、错误） -->
     <div class="starfield-update-card">
@@ -751,6 +782,30 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    </div><!-- /插件管理 pane -->
+
+    <!-- 插件市场：嵌入第七板块，市场 / 已安装 / 操作历史由顶栏 PageTabs 与组件内子 tab 联动 -->
+    <div
+      v-if="marketMounted"
+      v-show="activeTopTab === 'market' || activeTopTab === 'installed' || activeTopTab === 'history'"
+      id="plugins-pane-market"
+      class="plugins-pane plugins-market-pane"
+      role="tabpanel"
+    >
+      <PluginMarketSection embedded :tab="marketTab" @update:tab="onMarketTabUpdate" />
+    </div>
+
+    <!-- 说明：可直接安装的插件格式、协议、钩子契约与故障排查 -->
+    <div
+      v-if="activeTopTab === 'guide'"
+      id="plugins-pane-guide"
+      class="plugins-pane plugins-guide-pane"
+      role="tabpanel"
+      aria-label="插件说明"
+    >
+      <PluginDevGuide @go-tab="switchTopTab" />
+    </div>
+
     <!-- 插件设置：执行来源弹窗 -->
     <el-dialog v-model="sourceDialog.open" class="ps-source-dialog" width="540px" align-center append-to-body>
       <template #header>
@@ -797,31 +852,40 @@ onBeforeUnmount(() => {
         另有 {{ dialogIdleChannels.length }} 个渠道需待插件启动后加载：{{ dialogIdleChannels.join("、") }}
       </div>
     </el-dialog>
-
-    <!-- 插件市场全屏弹窗：市场/已装/历史三 tab，一键授权安装、一键卸载、多源切换 -->
-    <el-dialog
-      v-model="marketDialog"
-      class="ps-market-dialog"
-      width="90%"
-      :style="{ height: '85vh' }"
-      align-center
-      append-to-body
-      destroy-on-close
-      :show-close="true"
-    >
-      <template #header>
-        <div class="pmd-head">
-          <div class="pmd-title"><i class="ph ph-storefront" style="margin-right: 6px; color: var(--accent);"></i>插件市场</div>
-          <div class="pmd-sub">默认展示 Magpie 插件（官方包优先排序）；支持社区目录、全部脚本源、npm / GitHub 搜索与 AgentHub 内置插件，一键安装、授权、登录与卸载。</div>
-        </div>
-      </template>
-      <PluginMarketSection v-if="marketDialog" />
-    </el-dialog>
   </div>
 </template>
 
 <style scoped>
 .plugins-sec {
+  padding-bottom: 0;
+  flex: 1 1 0;
+  min-height: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+.plugins-pane {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.plugins-manage-pane {
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding-right: 2px;
+  padding-bottom: 12px;
+}
+.plugins-manage-pane > * + * {
+  margin-top: 12px;
+}
+.plugins-market-pane {
+  overflow: hidden;
+}
+.plugins-guide-pane {
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding-right: 2px;
   padding-bottom: 12px;
 }
 
@@ -1432,57 +1496,11 @@ onBeforeUnmount(() => {
   font-size: 10.5px;
   color: var(--text-3);
 }
-
-/* ========================================================
-   插件市场全屏弹窗：尺寸与高度链在文件末尾的非 scoped <style> 中
-   （el-dialog append-to-body 后节点在 body 下，scoped 规则无法命中）
-   ======================================================== */
-.pmd-head {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-.pmd-title {
-  font-size: 15px;
-  font-weight: 700;
-  color: var(--text);
-  display: inline-flex;
-  align-items: center;
-}
-.pmd-sub {
-  font-size: 11px;
-  color: var(--text-3);
-  line-height: 1.5;
-}
 </style>
 
 <style>
-/* 全局样式：用唯一弹窗类名限定作用范围。
-   el-dialog 开启 append-to-body 时根节点是 Teleport，父组件 scoped 的 data-v-* 不会落到 .el-dialog 上，
-   所以尺寸 / flex 高度链 / header / body 必须写在非 scoped 块里，否则内容会被 .el-dialog{overflow:hidden} 裁切且无法滚动。 */
-.el-dialog.ps-market-dialog {
-  max-width: calc(100vw - 32px);
-  max-height: calc(100vh - 32px);
-  display: flex;
-  flex-direction: column;
+/* 外置插件页：页壳不滚动，由内部「插件管理 / 插件市场」各自滚动，顶部 tab 与标题始终固定。 */
+.page.cfg-body.plugins-page {
   overflow: hidden;
-}
-.el-dialog.ps-market-dialog .el-dialog__header {
-  flex: none;
-  margin-right: 0;
-  padding: 16px 52px 12px 20px;
-  border-bottom: 1px solid var(--line);
-}
-.el-dialog.ps-market-dialog .el-dialog__headerbtn {
-  top: 14px;
-  right: 14px;
-}
-.el-dialog.ps-market-dialog .el-dialog__body {
-  flex: 1 1 0;
-  min-height: 0;
-  padding: 0;
-  overflow: hidden;
-  display: flex;
-  flex-direction: column;
 }
 </style>

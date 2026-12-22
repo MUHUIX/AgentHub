@@ -10,7 +10,7 @@
  */
 // 执行插件守卫：号池管家 / 本地网关里「必须由外置插件执行」的入口，在调用前先确认插件在。
 // 没有插件时后端只会回一句 503（执行插件未启用、未就绪或未打开该渠道），用户看不出该装什么；
-// 这里统一弹一句「需要安装 / 需要启用」，点确认直接落到「设置 · 外置插件」。
+// 这里统一弹一句「需要安装 / 需要启用」，点确认直接落到左栏「外置插件」板块。
 //
 // 判定口径：只认新版 schema 且声明了执行渠道（channels 非空）的已安装插件——
 // 老 schema 的桥接插件只同步号池数据，不提供模型执行，不能算数。
@@ -73,7 +73,7 @@ export async function requireExecutionPlugin(task: string): Promise<boolean> {
       <div>「${esc(task)}」${installed ? "需要外置插件执行，但插件当前未启用或未授权。" : "需要外置插件提供模型执行能力，当前还没有安装。"}</div>
       <div style="margin-top:8px;color:var(--text-2)">· 插件：${name}</div>
       <div style="margin-top:10px;color:var(--text-3);font-size:12px">
-        ${installed ? "在「设置 · 外置插件」里打开启用开关即可（启用时会自动补授权）；插件会自动接管它声明的渠道，只有同一渠道装了多个插件时才需要在插件「设置」里固定来源。" : "在「设置 · 外置插件」里导入插件包，安装后会自动启用。"}
+        ${installed ? "在左栏「外置插件」板块里打开启用开关即可（启用时会自动补授权）；插件会自动接管它声明的渠道，只有同一渠道装了多个插件时才需要在插件「设置」里固定来源。" : "在左栏「外置插件」板块里导入插件包，安装后会自动启用。"}
       </div>
     </div>`;
     try {
@@ -83,7 +83,7 @@ export async function requireExecutionPlugin(task: string): Promise<boolean> {
         cancelButtonText: "知道了",
         type: "warning",
       });
-      app.openSettings("plugins");
+      app.selectModule("plugins");
     } catch {
       /* 用户选择「知道了」：不打扰 */
     }

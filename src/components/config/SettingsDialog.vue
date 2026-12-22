@@ -24,7 +24,6 @@ import ConfigWebdavSection from "./ConfigWebdavSection.vue";
 import ConfigTimingSection from "./ConfigTimingSection.vue";
 import ConfigDataSection from "./ConfigDataSection.vue";
 import ConfigModelsSection from "./ConfigModelsSection.vue";
-import ConfigPluginsSection from "./ConfigPluginsSection.vue";
 import ConfigFeedbackSection from "./ConfigFeedbackSection.vue";
 import ConfigUpdateSection from "./ConfigUpdateSection.vue";
 
@@ -55,8 +54,8 @@ watch(
   (open) => { if (!open) app.refreshPlugins(); }
 );
 
-/** 设置导航：内置页签固定，「外置插件」常驻在「模型与网关」与「反馈与需求」之间（仅桌面端）。
- *  不能按「已安装插件数」显隐——没装插件时页签若消失，「导入插件」就没了入口，第一个插件永远装不上。 */
+/** 设置导航：内置页签固定（外置插件已迁出为左栏第七板块，不再占设置页签）。
+ *  容器形态隐藏「数据与备份」「检查更新」两个页签： */
 const webMode = isWebTransport();
 /** 这两个页签在容器形态**整块不渲染**（不是置灰）——理由与"灰 + 原因"不同：
  *   · 「数据与备份」整页都在问本机数据目录（getDataDirInfo / openDataDir / restoreBackup…），
@@ -67,18 +66,7 @@ const webMode = isWebTransport();
  *     `docker compose pull && up -d`，把这两个能力并排放着会让人以为容器能自更新。
  *  这两条的替代路径都写进 deploy/backup-restore.md 与 deploy/upgrade.md，不靠界面记。 */
 const WEB_HIDDEN_TABS: SettingsTab[] = ["data", "update"];
-const tabs = computed(() => {
-  const list = SETTINGS_TABS.filter((t) => !(webMode && WEB_HIDDEN_TABS.includes(t.key))).slice();
-  if (webMode) return list;
-  const at = list.findIndex((t) => t.key === "feedback");
-  list.splice(at < 0 ? list.length : at, 0, {
-    key: "plugins" as const,
-    name: "外置插件",
-    icon: "ph-puzzle-piece",
-    desc: "导入 · 启停 · 更新 · 卸载",
-  });
-  return list;
-});
+const tabs = computed(() => SETTINGS_TABS.filter((t) => !(webMode && WEB_HIDDEN_TABS.includes(t.key))));
 
 // 页签兜底：用户上次可能停在已隐藏的页（桌宠组件 2026-11-09 起暂时隐藏）。
 // 不做这层，打开设置会落在一个既没有左列按钮、也没有内容分支的空白页 —— 看起来像设置坏了。
@@ -169,10 +157,6 @@ const dialogHeight = computed(() => {
         <div v-if="visited.timing" v-show="app.settingsTab === 'timing'" class="sd-pane"><ConfigTimingSection /></div>
         <div v-if="visited.data" v-show="app.settingsTab === 'data'" class="sd-pane"><ConfigDataSection /></div>
         <div v-if="visited.models" v-show="app.settingsTab === 'models'" class="sd-pane"><ConfigModelsSection /></div>
-        <!-- 外置插件：独立页签常驻（桌面端），未安装时页内是空态导入引导 -->
-        <div v-if="visited.plugins" v-show="app.settingsTab === 'plugins'" class="sd-pane">
-          <ConfigPluginsSection />
-        </div>
         <div v-if="visited.feedback" v-show="app.settingsTab === 'feedback'" class="sd-pane"><ConfigFeedbackSection /></div>
         <!-- 检查更新：软件更新独立页签（原在通用内整体搬入），更新通知 / 托盘跳转也落到这里 -->
         <div v-if="visited.update" v-show="app.settingsTab === 'update'" class="sd-pane"><ConfigUpdateSection /></div>

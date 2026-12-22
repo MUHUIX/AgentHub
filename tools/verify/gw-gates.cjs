@@ -84,6 +84,9 @@ const KNOWN_UNREGISTERED = new Map([
   ["script_plugin_catalog", "桌面专属：脚本市场多源目录查询，依赖本机网络白名单与签名宿主，容器不提供"],
   ["script_plugin_list", "桌面专属：已装脚本包列表来自本机隔离目录，容器无此数据源"],
   ["script_plugin_install", "桌面专属：隔离安装脚本包（下载/解包/落盘本机），容器不提供"],
+  // v2.13.0 本地自制脚本包安装：读本机文件夹/压缩包并写入桌面宿主隔离目录，容器无本机文件选择与宿主控制面。
+  ["script_plugin_install_local", "桌面专属：从本机文件夹/zip/tgz 安装自制脚本包到宿主隔离目录，容器无本机文件与宿主进程"],
+  ["script_plugin_pick_local", "桌面专属：弹出本机文件/文件夹选择对话框（Electron dialog），容器无对话框与本机文件系统入口"],
   ["script_plugin_uninstall", "桌面专属：卸载本机隔离脚本包，容器不提供"],
   ["script_plugin_set_enabled", "桌面专属：启停本机脚本宿主渠道，容器无宿主进程"],
 ]);

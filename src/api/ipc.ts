@@ -847,6 +847,8 @@ export type PluginInfo = {
   reason: string;
   enabled: boolean;
   running: boolean;
+  /** 进程正在拉起 / 握手（启动完成前 running 仍为 false，侧栏据此自动补拉直到就绪） */
+  starting?: boolean;
   compatible: boolean;
   compatReason: string;
   lastError: string;
@@ -874,6 +876,8 @@ export type PluginInfo = {
   /** 签名清单已声明、自动授权快照还没覆盖的渠道（授权滞后）。
    *  自动更新会在版本相同时重下同版本包补齐；auto===false 的手选子集永远是空数组 */
   pendingChannels?: string[];
+  /** 插件内加载失败的渠道（空数组 = 全部正常） */
+  loadFailures?: { id: string; reason: string }[];
   publisherId?: string;
 };
 export type PluginInstallResult = {
@@ -996,7 +1000,7 @@ export type ScriptPluginEntry = {
   kind?: string; installable?: boolean; unavailableReason?: string;
   runtimeStatus?: "running" | "disabled" | "capacity" | "failed";
   source?: string; publisher?: string; summary?: Record<string, string>; installed?: boolean;
-  icon?: string; stars?: number; installs?: number; repository?: string; repositoryUrl?: string;
+  icon?: string; stars?: number; installs?: number; repository?: string; repositoryUrl?: string; homepage?: string;
   installedVersion?: string; installedSource?: string; updateAvailable?: boolean; error?: string; installedAt?: number;
 };
 export type ScriptPluginResult = { ok: boolean; updated?: boolean; enabled?: boolean; unchanged?: boolean; entries?: ScriptPluginEntry[]; packages?: ScriptPluginEntry[]; package?: ScriptPluginEntry; warning?: string; hostRestartFailed?: boolean; rolledBack?: boolean; message?: string };
@@ -1005,6 +1009,10 @@ export const scriptPluginCatalog = (args: { source?: string; query?: string; for
 export const scriptPluginList = () => call<ScriptPluginResult>("script_plugin_list");
 export const scriptPluginInstall = (args: { name?: string; source: string; selector?: string; providers?: string[] }) =>
   call<ScriptPluginResult>("script_plugin_install", args, 0);
+export const scriptPluginInstallLocal = (args: { path: string; providers?: string[] }) =>
+  call<ScriptPluginResult>("script_plugin_install_local", args, 0);
+export const scriptPluginPickLocal = (args: { kind: "folder" | "file" }) =>
+  call<{ ok: boolean; canceled?: boolean; path?: string | null; message?: string }>("script_plugin_pick_local", args, 120_000);
 export const scriptPluginUninstall = (args: { id?: string; name?: string }) =>
   call<ScriptPluginResult>("script_plugin_uninstall", args, 0);
 export const scriptPluginSetEnabled = (args: { id?: string; name?: string; enabled: boolean; retry?: boolean }) =>

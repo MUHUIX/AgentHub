@@ -30,10 +30,21 @@ import * as api from "../../api/ipc";
 
 const app = useAppStore();
 
+/**
+ * 嵌入模式（第七板块「外置插件」顶部 tab 直接承载 市场 / 已安装 / 历史）：
+ * 由父级控制当前 tab，隐藏本组件内部的重复页签；独立使用（弹窗）时行为不变。
+ */
+const props = defineProps<{
+  embedded?: boolean;
+  tab?: "market" | "installed" | "history";
+}>();
+const emit = defineEmits<{ (e: "update:tab", tab: "market" | "installed" | "history"): void }>();
+
 /** 当前内部 tab：市场 / 已安装 / 历史 */
-const activeTab = ref<"market" | "installed" | "history">("market");
-function switchTab(tab: "market" | "installed" | "history") {
+const activeTab = ref<"market" | "installed" | "history">(props.tab || "market");
+function selectTab(tab: "market" | "installed" | "history", notify = true) {
   activeTab.value = tab;
+  if (notify) emit("update:tab", tab);
   closeSourceMenu();
   if (tab === "market") {
     // 切回市场时保留上次的搜索词、分页与滚动位置；只有从未成功拉取过（首屏失败）才补拉一次。
@@ -52,6 +63,16 @@ function switchTab(tab: "market" | "installed" | "history") {
     void nextTick(ensureHistoryFilled);
   }
 }
+function switchTab(tab: "market" | "installed" | "history") {
+  selectTab(tab, true);
+}
+watch(
+  () => props.tab,
+  (tab) => {
+    if (!tab || tab === activeTab.value) return;
+    selectTab(tab, false);
+  }
+);
 
 /* ============ 来源定义：脚本市场渠道 + 主程序内置插件 ============ */
 type SourceId = "magpie" | "all" | "community" | "npm" | "github" | "builtin";
@@ -192,6 +213,234 @@ const scriptHostUnavailable = ref(false);
 const SCRIPT_HOST_MISSING_RE = /脚本宿主.*(未安装|尚未安装|不可用|未启用|未授权|尚未提供)|请先(?:启用|授权).*脚本宿主|script host/i;
 const scriptHostMissing = computed(() => SCRIPT_HOST_MISSING_RE.test(scriptError.value));
 const SCRIPT_HOST_ID = "com.agenthub.opencode-host";
+
+/* ============ 详情 / 配置弹窗 ============ */
+const detailDialog = ref<{
+  open: boolean;
+  kind: "builtin" | "script";
+  builtin?: api.PluginInfo | null;
+  builtinCatalog?: api.PluginCatalogEntry | null;
+  script?: api.ScriptPluginEntry | null;
+  scriptCatalog?: api.ScriptPluginEntry | null;
+}>({ open: false, kind: "builtin" });
+const configDialog = ref<{ open: boolean; pkg: api.ScriptPluginEntry | null }>({ open: false, pkg: null });
+const configServices = ref<api.LocalgwExecutionService[]>([]);
+const configLoading = ref(false);
+const configError = ref("");
+const configBusy = ref("");
+
+/* ============ 自定义安装（远程来源 / 本地自制脚本包） ============ */
+type CustomRemoteType = "magpie" | "npm" | "github" | "custom";
+const customDialog = ref<{ open: boolean; tab: "remote" | "local" }>({ open: false, tab: "remote" });
+const customRemote = ref({
+  type: "magpie" as CustomRemoteType,
+  packageName: "",
+  repo: "",
+  pkgName: "",
+  selector: "",
+  rawSource: "",
+  providers: "",
+});
+const customLocal = ref({ kind: "folder" as "folder" | "file", path: "", providers: "" });
+const customError = ref("");
+const customBusy = ref(false);
+const CUSTOM_PROVIDER_RE = /^[a-z][a-z0-9_-]{0,63}$/;
+
+function parseCustomProviders(raw: string): string[] {
+  const parts = String(raw || "").split(/[\s,，;；]+/).map(item => item.trim()).filter(Boolean);
+  const unique = [...new Set(parts)];
+  if (unique.length > 64) throw new Error("渠道 / Provider ID 最多填写 64 个");
+  const bad = unique.find(item => !CUSTOM_PROVIDER_RE.test(item));
+  if (bad) throw new Error(`渠道 / Provider ID「${bad}」格式无效：需以小写字母开头，只含小写字母、数字、_、-，最长 64 位`);
+  return unique;
+}
+
+function normalizeGithubRepoInput(input: string): { repo: string; ref: string } {
+  let raw = String(input || "").trim();
+  let embeddedRef = "";
+  if (raw.toLowerCase().startsWith("github:")) raw = raw.slice(7).trim();
+  const hashAt = raw.indexOf("#");
+  if (hashAt >= 0) {
+    embeddedRef = raw.slice(hashAt + 1).trim();
+    raw = raw.slice(0, hashAt).trim();
+  }
+  if (/^https?:\/\//i.test(raw)) {
+    let url: URL;
+    try { url = new URL(raw); } catch { throw new Error("GitHub 仓库地址无法解析"); }
+    if (url.hostname.toLowerCase() !== "github.com") throw new Error("仅支持 github.com 仓库地址，或直接填写 owner/repo");
+    raw = url.pathname;
+  }
+  raw = raw.replace(/^\/+|\/+$/g, "").replace(/\.git$/i, "");
+  const segments = raw.split("/");
+  if (segments.length !== 2 || segments.some(seg => !/^[A-Za-z0-9_.-]+$/.test(seg) || seg === "." || seg === "..")) {
+    throw new Error("GitHub 仓库格式应为 owner/repo 或 https://github.com/owner/repo");
+  }
+  if (embeddedRef && (embeddedRef.length > 120 || /[\s\x00-\x1f\x7f]/.test(embeddedRef))) throw new Error("GitHub 分支 / 标签 / 提交格式无效");
+  return { repo: segments.join("/"), ref: embeddedRef };
+}
+
+function validateCustomSelector(selector: string): string {
+  const value = String(selector || "").trim();
+  if (!value) return "";
+  if (value.length > 120 || /[\s\x00-\x1f\x7f]/.test(value)) throw new Error("版本 / 分支 / 提交不能包含空白或控制字符，最长 120 字符");
+  return value;
+}
+
+/** 把表单归一化成宿主 install 请求；同名规则与宿主 installOne 保持一致。 */
+function buildCustomRemoteRequest(): { name: string; source: string; selector?: string; providers?: string[] } {
+  const form = customRemote.value;
+  const selector = validateCustomSelector(form.selector);
+  let embeddedRef = "";
+  let name = "";
+  let source = "";
+  if (form.type === "magpie") {
+    const pkg = form.packageName.trim().replace(/^magpie:/, "");
+    if (!pkg) throw new Error("请填写 Magpie 包名，例如 @magpie-community/opencode-xxx");
+    name = pkg;
+    source = "magpie:" + pkg;
+  } else if (form.type === "npm") {
+    let pkg = form.packageName.trim();
+    if (pkg.startsWith("npm:")) pkg = pkg.slice(4);
+    if (!pkg) throw new Error("请填写 npm 包名，例如 opencode-foo 或 @scope/foo");
+    name = pkg;
+    source = pkg;
+  } else if (form.type === "github") {
+    const repo = normalizeGithubRepoInput(form.repo);
+    embeddedRef = repo.ref;
+    name = form.pkgName.trim() || repo.repo.split("/")[1];
+    source = "github:" + repo.repo;
+  } else {
+    const raw = form.rawSource.trim();
+    if (!raw) throw new Error("请填写来源字符串，例如 magpie:@magpie-community/opencode-xxx、github:owner/repo 或 npm 包名");
+    if (raw.startsWith("magpie:")) {
+      const pkg = raw.slice(7).trim();
+      if (!pkg) throw new Error("magpie: 后缺少包名");
+      name = pkg;
+      source = "magpie:" + pkg;
+    } else if (raw.startsWith("github:")) {
+      const repo = normalizeGithubRepoInput(raw);
+      embeddedRef = repo.ref;
+      name = form.pkgName.trim() || repo.repo.split("/")[1];
+      source = "github:" + repo.repo;
+    } else if (raw.startsWith("npm:")) {
+      const pkg = raw.slice(4).trim();
+      if (!pkg) throw new Error("npm: 后缺少包名");
+      name = pkg;
+      source = pkg;
+    } else if (/^(?:file|https?):/i.test(raw)) {
+      throw new Error("自定义来源串不支持本地 file: 或 http(s):// 地址；远程仅接受 magpie:、github: 或 npm 包名，本地自制插件请切到「本地自制插件」");
+    } else {
+      name = raw;
+      source = raw;
+    }
+  }
+  if (name.length > 180 || !name.trim()) throw new Error("包名不能为空且最长 180 字符");
+  const finalSelector = selector || embeddedRef || undefined;
+  const providers = parseCustomProviders(form.providers);
+  const request: { name: string; source: string; selector?: string; providers?: string[] } = { name, source };
+  if (finalSelector) request.selector = finalSelector;
+  if (providers.length) request.providers = providers;
+  return request;
+}
+
+const customRemotePreview = computed(() => {
+  try { return { ok: true as const, request: buildCustomRemoteRequest() }; }
+  catch (error) { return { ok: false as const, message: String((error as Error).message || error) }; }
+});
+
+function openCustomInstall(tab: "remote" | "local" = "remote") {
+  customDialog.value = { open: true, tab };
+  customError.value = "";
+}
+function switchCustomTab(tab: "remote" | "local") {
+  customDialog.value.tab = tab;
+  customError.value = "";
+}
+async function pickCustomLocal(kind: "folder" | "file") {
+  customError.value = "";
+  try {
+    const result = await api.scriptPluginPickLocal({ kind });
+    if (!result.ok) throw new Error(result.message || "无法打开本地文件选择窗口");
+    if (!result.canceled && result.path) customLocal.value = { ...customLocal.value, kind, path: result.path };
+  } catch (error) { customError.value = String((error as Error).message || error); }
+}
+function openGuideFromCustom() {
+  customDialog.value.open = false;
+  app.setPage("guide");
+}
+
+async function onSubmitCustomRemote() {
+  if (customBusy.value || busy.value) return;
+  let request: { name: string; source: string; selector?: string; providers?: string[] };
+  try { request = buildCustomRemoteRequest(); } catch (error) { customError.value = String((error as Error).message || error); return; }
+  try {
+    await ElMessageBox.confirm(
+      `即将从自定义来源安装 ${request.name}（${request.source}${request.selector ? " · " + request.selector : ""}）。脚本包未经 AgentHub 代码签名，安装后会在独立 Node worker 中以当前用户权限运行并可访问网络；如首次使用会先准备官方脚本宿主。只安装你信任的来源。继续？`,
+      "自定义来源安装", { type: "warning", confirmButtonText: "信任并安装", cancelButtonText: "取消" },
+    );
+  } catch { return; }
+  customBusy.value = true;
+  busy.value = "script-custom-install";
+  customError.value = "";
+  startScriptStage();
+  try {
+    await ensureScriptHost();
+    advanceScriptStage(1);
+    const result = await api.scriptPluginInstall(request);
+    advanceScriptStage(3);
+    if (!result.ok) throw new Error(result.message || "自定义来源安装失败");
+    if (result.hostRestartFailed) ElMessage.warning(result.warning || "插件已安装，但宿主未能重启");
+    else ElMessage.success(result.warning || (result.updated ? "自定义来源插件已更新，宿主已重新加载" : "自定义来源插件已安装，宿主已重新加载"));
+    customDialog.value.open = false;
+    await Promise.all([refreshScriptPackages(), app.refreshPlugins()]);
+    void loadScriptCatalog(false);
+  } catch (error) {
+    const message = String((error as Error).message || error);
+    customError.value = message;
+    ElMessage.error(message);
+  } finally {
+    stopScriptStage();
+    customBusy.value = false;
+    busy.value = "";
+  }
+}
+
+async function onSubmitCustomLocal() {
+  if (customBusy.value || busy.value) return;
+  const path = customLocal.value.path.trim();
+  let providers: string[] = [];
+  try {
+    if (!path) throw new Error("请先选择本地插件文件夹或 .zip / .tgz 压缩包");
+    providers = parseCustomProviders(customLocal.value.providers);
+  } catch (error) { customError.value = String((error as Error).message || error); return; }
+  try {
+    await ElMessageBox.confirm(
+      `本地自制插件 ${path} 会按 AgentHub 脚本包规则写入宿主登记并立即加载。安装会校验 package.json、入口与依赖，不执行 npm 生命周期脚本；脚本仍以当前用户权限运行并可访问网络。请确认来源可信。继续？`,
+      "安装本地自制插件", { type: "warning", confirmButtonText: "安装并加载", cancelButtonText: "取消" },
+    );
+  } catch { return; }
+  customBusy.value = true;
+  busy.value = "script-local-install";
+  customError.value = "";
+  try {
+    await ensureScriptHost();
+    const request: { path: string; providers?: string[] } = { path };
+    if (providers.length) request.providers = providers;
+    const result = await api.scriptPluginInstallLocal(request);
+    if (!result.ok) throw new Error(result.message || "本地自制插件安装失败");
+    ElMessage.success(result.warning || (result.updated ? "本地自制插件已更新并重新加载" : "本地自制插件已安装并加载"));
+    customDialog.value.open = false;
+    await Promise.all([refreshScriptPackages(), app.refreshPlugins()]);
+    void loadScriptCatalog(false);
+  } catch (error) {
+    const message = String((error as Error).message || error);
+    customError.value = message;
+    ElMessage.error(message);
+  } finally {
+    customBusy.value = false;
+    busy.value = "";
+  }
+}
 let scriptRequestGeneration = 0;
 let scriptPackagesGeneration = 0;
 let installedGeneration = 0;
@@ -374,10 +623,17 @@ const progressBanner = computed<ProgressBanner | null>(() => {
       }
     }
   }
-  if (busy.value.startsWith("script-install-")) {
-    const name = busy.value.slice("script-install-".length);
+  if (busy.value.startsWith("script-install-") || busy.value === "script-custom-install" || busy.value === "script-local-install") {
+    if (busy.value === "script-local-install") {
+      return {
+        title: "正在安装本地自制插件",
+        detail: "校验本地包 → 写入脚本包登记 → 重启脚本宿主并验证加载…",
+        percent: null,
+      };
+    }
+    const name = busy.value.startsWith("script-install-") ? busy.value.slice("script-install-".length) : "";
     return {
-      title: `正在安装脚本插件 ${name}`,
+      title: name ? `正在安装脚本插件 ${name}` : "正在安装自定义来源插件",
       detail: scriptInstallStage.value || SCRIPT_INSTALL_STAGES[0],
       percent: null,
     };
@@ -412,6 +668,7 @@ function sourceHost(source?: string) {
   if (text.startsWith("magpie:")) return "Magpie";
   if (text.startsWith("github:")) return text.slice(7).split("#")[0];
   if (text.startsWith("npm:")) return "npm";
+  if (text.startsWith("local:")) return "本地自制";
   return text || "脚本包";
 }
 function providerPreview(entry: api.ScriptPluginEntry) {
@@ -461,13 +718,13 @@ const marketCards = computed(() => {
     .filter((c) => !kw || [c.name, c.id, c.description, c.author].some(value => String(value || "").toLowerCase().includes(kw)));
 });
 
-/** 脚本插件卡片：未安装或可更新的条目；关键字由宿主按 query 查询 + 前端兜底过滤 */
+/** 脚本插件卡片：未安装、可更新，或 GitHub 来源（分支更新需回目录重新拉取最新提交核对） */
 const scriptEligible = computed(() => {
   const query = keyword.value.trim().toLowerCase();
   // npm / GitHub / 全部脚本源由宿主按关键词搜索（描述字段不一定含中文关键词），不再前端二次过滤丢结果。
   const trustServerResult = activeSource.value === "npm" || activeSource.value === "github" || activeSource.value === "all";
   return scriptCatalog.value
-    .filter(entry => !entry.installed || entry.updateAvailable)
+    .filter(entry => !entry.installed || entry.updateAvailable || isGithubSource(entry.source))
     .filter(entry => trustServerResult || !query || [entry.name, entry.label, entry.source, entry.summary?.description, entry.summary?.zh, entry.summary?.en, ...(entry.providers || [])].some(value => String(value || "").toLowerCase().includes(query)));
 });
 
@@ -512,6 +769,229 @@ const scriptEmptyDesc = computed(() => {
   if (keyword.value.trim()) return "换个关键词，或切换来源（Magpie 插件 / 社区目录 / 全部脚本源）再试。";
   return "可以切换其他来源，或在搜索框输入关键词搜索 npm / GitHub。";
 });
+
+/* ============ 详情 / 配置：数据装配（只展示已有安全字段，不新增远程接口） ============ */
+function isGithubSource(source?: string) {
+  return String(source || "").startsWith("github:");
+}
+function scriptCatalogMatch(name?: string, source?: string) {
+  if (!name) return undefined;
+  return scriptCatalog.value.find(entry => entry.name === name && (!source || entry.source === source))
+    || scriptCatalog.value.find(entry => entry.name === name);
+}
+function safeHttpsUrl(value?: string) {
+  try {
+    const url = new URL(String(value || ""));
+    return url.protocol === "https:" ? url.toString() : "";
+  } catch { return ""; }
+}
+function scriptRepoUrl(entry?: api.ScriptPluginEntry | null) {
+  if (!entry) return "";
+  const direct = safeHttpsUrl(entry.repositoryUrl) || safeHttpsUrl(entry.homepage);
+  if (direct) return direct;
+  const repo = typeof entry.repository === "string" ? entry.repository.trim() : "";
+  if (/^https:\/\//i.test(repo)) return safeHttpsUrl(repo);
+  if (/^[\w.-]+\/[\w.-]+$/.test(repo)) return "https://github.com/" + repo;
+  return "";
+}
+function scriptInstallLabel(entry: api.ScriptPluginEntry) {
+  if (entry.installable === false) return "暂不可安装";
+  if (isScriptInstalling(entry.name)) return entry.installed ? "更新中…" : "安装中…";
+  if (entry.updateAvailable) return "更新";
+  if (entry.installed && isGithubSource(entry.source)) return "检查更新";
+  return "信任并安装";
+}
+
+const detailScriptView = computed(() => {
+  const snapshot = detailDialog.value.script || null;
+  const base = detailDialog.value.scriptCatalog || null;
+  const liveInstalled = snapshot ? (scriptPackages.value.find(pkg => pkg.name === snapshot.name) || snapshot) : null;
+  const liveCatalog = base
+    ? (scriptCatalog.value.find(entry => entry.name === base.name && (!base.source || entry.source === base.source))
+      || scriptCatalog.value.find(entry => entry.name === base.name) || base)
+    : (liveInstalled ? scriptCatalogMatch(liveInstalled.name, liveInstalled.source) || null : null);
+  const merged: api.ScriptPluginEntry = { name: "", ...(liveCatalog || {}), ...(liveInstalled || {}) };
+  const installed = !!(liveInstalled || merged.installed);
+  return {
+    installed,
+    installedRecord: liveInstalled,
+    catalog: liveCatalog,
+    merged,
+    installedVersion: liveInstalled?.version || liveCatalog?.installedVersion || "",
+    catalogVersion: liveCatalog?.version || "",
+    description: scriptDescription(merged),
+    repositoryUrl: scriptRepoUrl(liveCatalog || liveInstalled),
+    warning: installed
+      ? (scriptPackageWarn(merged) || (merged.error ? `最近错误：${merged.error}` : ""))
+      : (merged.installable === false ? (merged.unavailableReason || "此条目暂不可安装") : ""),
+  };
+});
+
+const detailBuiltinInfo = computed(() => {
+  const snapshot = detailDialog.value.builtin || null;
+  if (!snapshot) return null;
+  return items.value.find(item => item.id === snapshot.id) || snapshot;
+});
+const detailBuiltinCatalog = computed(() => {
+  const snapshot = detailDialog.value.builtinCatalog || null;
+  if (!snapshot) return null;
+  return catalogById.value.get(snapshot.id) || snapshot;
+});
+const detailBuiltinView = computed(() => {
+  const info = detailBuiltinInfo.value;
+  const entry = detailBuiltinCatalog.value;
+  const invalid = !!info?.invalid;
+  const state = invalid ? "已损坏" : info
+    ? (info.running ? "运行中" : info.enabled ? "已启用" : "已停用")
+    : (entry?.installed ? "已安装" : "未安装");
+  return {
+    info,
+    entry,
+    id: info?.id || entry?.id || "",
+    name: info?.name || entry?.name || info?.id || entry?.id || "",
+    version: info?.version || entry?.version || "",
+    publisher: info?.publisherId || entry?.author || "agenthub",
+    state,
+    description: entry?.description || "",
+    homepage: safeHttpsUrl(entry?.homepage),
+    channels: info?.channels || [],
+    pendingChannels: info?.pendingChannels || [],
+    requiredPermissions: info?.requiredPermissions || [],
+    optionalPermissions: info?.optionalPermissions || [],
+    impliedPermissions: info?.impliedPermissions || [],
+    capabilities: info?.capabilities || [],
+    loadFailures: info?.loadFailures || [],
+    error: info?.lastError || info?.compatReason || entry?.reason || "",
+  };
+});
+
+function openBuiltinDetail(info?: api.PluginInfo | null, entry?: api.PluginCatalogEntry | null) {
+  detailDialog.value = {
+    open: true, kind: "builtin",
+    builtin: info || null, builtinCatalog: entry || (info ? catalogById.value.get(info.id) || null : null),
+    script: null, scriptCatalog: null,
+  };
+}
+function openMarketScriptDetail(entry: api.ScriptPluginEntry) {
+  detailDialog.value = { open: true, kind: "script", script: null, scriptCatalog: entry, builtin: null, builtinCatalog: null };
+}
+function openInstalledScriptDetail(pkg: api.ScriptPluginEntry) {
+  detailDialog.value = { open: true, kind: "script", script: pkg, scriptCatalog: scriptCatalogMatch(pkg.name, pkg.source) || null, builtin: null, builtinCatalog: null };
+}
+async function openDetailUrl(url?: string) {
+  if (!url) return;
+  try {
+    const result = await api.openExternalUrl(url);
+    if (!result?.ok) throw new Error(result?.message || "无法打开链接");
+  } catch (error) {
+    ElMessage.warning(String((error as Error).message || error));
+  }
+}
+
+const configPkg = computed(() => {
+  const selected = configDialog.value.pkg;
+  if (!selected) return null;
+  return scriptPackages.value.find(pkg => pkg.name === selected.name) || selected;
+});
+function configServiceFor(channel: string) {
+  return configServices.value.find(service => service.channel === channel && service.ref?.kind === "extension" && service.ref.pluginId === SCRIPT_HOST_ID) || null;
+}
+function configChannelStatus(channel: string) {
+  if (configLoading.value && !configServices.value.length) return "读取执行来源…";
+  const pkg = configPkg.value;
+  if (!pkg) return "";
+  const service = configServiceFor(channel);
+  if (!service) {
+    if (pkg.enabled === false) return "已停用，启用后宿主才会注册该渠道";
+    if (pkg.runtimeLoaded === false) return "宿主尚未注册该渠道（请先重试加载）";
+    return "暂无执行来源记录";
+  }
+  if (service.hint === "unauthorized") return "渠道未授权，无法执行";
+  if (!service.ready) return "执行来源不可用";
+  if (service.selected && service.bound) return "已固定由本包执行";
+  if (service.selected) return service.auto ? "自动接管（未固定）" : "当前由此包执行";
+  if (service.bound) return "已固定，但当前未执行";
+  return "由其它来源执行";
+}
+function configChannelTone(channel: string) {
+  if (configLoading.value && !configServices.value.length) return "muted";
+  const service = configServiceFor(channel);
+  if (!service || service.hint === "unauthorized" || !service.ready) return "warn";
+  return service.selected ? "ok" : "muted";
+}
+async function loadConfigServices() {
+  configLoading.value = true;
+  configError.value = "";
+  try {
+    const result = await api.localgwProvidersList();
+    if (!result.ok) throw new Error(result.message || "读取执行来源失败");
+    configServices.value = Array.isArray(result.services) ? result.services : [];
+  } catch (error) {
+    configError.value = String((error as Error).message || error);
+  } finally {
+    configLoading.value = false;
+  }
+}
+async function openScriptConfig(pkg: api.ScriptPluginEntry) {
+  configDialog.value = { open: true, pkg };
+  configServices.value = [];
+  configError.value = "";
+  configBusy.value = "";
+  await loadConfigServices();
+}
+async function onRefreshConfigServices() {
+  if (configLoading.value) return;
+  await loadConfigServices();
+}
+async function onBindConfigChannel(channel: string) {
+  if (configBusy.value) return;
+  const service = configServiceFor(channel);
+  if (!service?.ref) {
+    ElMessage.warning("该渠道还没有可固定的执行来源：请先启用脚本包并确认加载成功");
+    return;
+  }
+  configBusy.value = "bind-" + channel;
+  try {
+    const result = await api.localgwBindExecutionSource(channel, service.ref);
+    if (!result.ok) throw new Error(result.message || "固定执行来源失败");
+    ElMessage.success(`已将 ${channel} 固定到当前脚本包`);
+    await loadConfigServices();
+  } catch (error) {
+    ElMessage.error(String((error as Error).message || error));
+  } finally {
+    configBusy.value = "";
+  }
+}
+async function onUnbindConfigChannel(channel: string) {
+  if (configBusy.value) return;
+  configBusy.value = "unbind-" + channel;
+  try {
+    const result = await api.localgwUnbindExecutionSource(channel);
+    if (!result.ok) throw new Error(result.message || "取消固定失败");
+    ElMessage.success(`已取消固定 ${channel}`);
+    await loadConfigServices();
+  } catch (error) {
+    ElMessage.error(String((error as Error).message || error));
+  } finally {
+    configBusy.value = "";
+  }
+}
+async function onRefreshConfigChannel(channel: string) {
+  if (configBusy.value) return;
+  configBusy.value = "refresh-" + channel;
+  try {
+    const result = await api.localgwModelsRefreshChannels([channel]);
+    const row = (result.results || []).find(item => item.channel === channel);
+    if (row?.status === "failed") ElMessage.error(row.message || "拉取模型失败");
+    else if (row?.status === "skipped") ElMessage.warning(row.message || "该渠道当前不可用，未拉取模型");
+    else ElMessage.success(row?.count ? `已拉取 ${row.count} 个模型` : "模型目录已刷新");
+    await loadConfigServices();
+  } catch (error) {
+    ElMessage.error(String((error as Error).message || error));
+  } finally {
+    configBusy.value = "";
+  }
+}
 
 /* ============ 数据加载 ============ */
 /** 拉 AgentHub 内置插件目录；force 绕缓存重拉。失败回退上次缓存（后端已处理），仅记错误文案。 */
@@ -741,6 +1221,7 @@ function historyAction(op: string) {
     "plugin-authorize": "授权", "plugin-update-apply": "更新",
     "plugin-script-install": "脚本包安装", "plugin-script-uninstall": "脚本包卸载",
     "plugin-script-update": "脚本包更新",
+    "plugin-script-install-local": "本地脚本包安装", "plugin-script-update-local": "本地脚本包更新",
     "plugin-script-enable": "脚本包启用", "plugin-script-disable": "脚本包停用",
     "plugin-script-auth-login": "脚本渠道登录", "plugin-script-auth-start": "脚本渠道发起登录", "plugin-script-auth-usage": "脚本渠道额度查询",
     "plugin-script-auth-checkin": "脚本渠道签到", "plugin-script-auth-claim": "脚本渠道领取",
@@ -937,9 +1418,11 @@ async function onUninstall(p: api.PluginInfo) {
 async function onInstallScript(entry: api.ScriptPluginEntry) {
   if (busy.value) return;
   const updating = entry.installed === true;
+  const github = isGithubSource(entry.source);
+  const updateTarget = github ? `${entry.selector || "默认分支"} 最新提交（版本号不变时按文件指纹判断是否变化）` : (entry.version || "最新版本");
   try {
     await ElMessageBox.confirm(
-      `目录将此包标注为「${publisherLabel(entry.publisher)}」。该标注不是代码签名验证。${updating ? `将 ${entry.name} 从 ${entry.installedVersion || "当前版本"} 更新到 ${entry.version || "最新版本"}` : `安装 ${entry.name}`} 后，脚本将在当前用户权限下运行并可访问网络。如首次使用，会先安装并启用 AgentHub 官方脚本宿主。下载与依赖解包可能需要 10–60 秒，请保持窗口打开。只安装你信任的来源。继续？`,
+      `目录将此包标注为「${publisherLabel(entry.publisher)}」。该标注不是代码签名验证。${updating ? `将 ${entry.name} 从 ${entry.installedVersion || "当前版本"} 更新到 ${updateTarget}` : `安装 ${entry.name}`} 后，脚本将在当前用户权限下运行并可访问网络。如首次使用，会先安装并启用 AgentHub 官方脚本宿主。下载与依赖解包可能需要 10–60 秒，请保持窗口打开。只安装你信任的来源。继续？`,
       updating ? "更新脚本插件" : "安装脚本插件", { type: "warning", confirmButtonText: updating ? "确认更新" : "信任并安装", cancelButtonText: "取消" },
     );
   } catch { return; }
@@ -962,6 +1445,12 @@ async function onInstallScript(entry: api.ScriptPluginEntry) {
     void loadScriptCatalog(false);
   } catch (error) {
     const message = String((error as Error).message || error);
+    if (updating && /当前版本已安装/.test(message)) {
+      // GitHub 分支更新没有独立的 semver 版本号：同提交/同内容会由宿主拒绝覆盖。
+      ElMessage.info("已是最新版本，无需更新");
+      void loadScriptCatalog(false);
+      return;
+    }
     cardError.value[key] = message;
     ElMessage.error(message);
   } finally {
@@ -1269,10 +1758,10 @@ watch(publisherFilter, () => {
 </script>
 
 <template>
-  <div class="plugin-market">
-    <!-- 顶栏：左 tabs 切换，右搜索 + 来源选择 + 刷新（仅市场 tab 显示操作区） -->
-    <div class="pm-header">
-      <div class="pm-tabs" role="tablist" aria-label="插件市场导航">
+  <div class="plugin-market" :class="{ 'is-embedded': embedded }">
+    <!-- 顶栏：左 tabs 切换，右搜索 + 来源选择 + 刷新（仅市场 tab 显示操作区）；嵌入时页签由外层板块承载 -->
+    <div v-if="!embedded || activeTab === 'market'" class="pm-header">
+      <div v-if="!embedded" class="pm-tabs" role="tablist" aria-label="插件市场导航">
         <button type="button" class="pm-tab" :class="{ active: activeTab === 'market' }" role="tab" aria-controls="pm-panel-market" :aria-selected="activeTab === 'market'" @click="switchTab('market')">市场</button>
         <button type="button" class="pm-tab" :class="{ active: activeTab === 'installed' }" role="tab" aria-controls="pm-panel-installed" :aria-selected="activeTab === 'installed'" @click="switchTab('installed')">
           已安装<span v-if="installedTotal" class="pm-tab-badge">{{ installedTotal }}</span>
@@ -1372,6 +1861,17 @@ watch(publisherFilter, () => {
           @click="refreshCurrentSource"
         >
           <i class="ph ph-arrow-clockwise" :class="{ 'pm-spin': isLoadingCurrent }"></i>
+        </button>
+
+        <button
+          type="button"
+          class="btn btn-ghost pm-custom-open"
+          :disabled="!!busy"
+          title="从 Magpie / npm / GitHub 自定义来源安装，或安装本地自制脚本插件"
+          @click="openCustomInstall('remote')"
+        >
+          <i class="ph ph-magic-wand"></i>
+          <span>自定义安装</span>
         </button>
       </div>
     </div>
@@ -1544,6 +2044,9 @@ watch(publisherFilter, () => {
                 <div v-if="entry.updateAvailable" class="pm-note ok">
                   <i class="ph ph-arrow-clockwise" aria-hidden="true"></i>已安装 v{{ entry.installedVersion }}，可更新到 v{{ entry.version }}
                 </div>
+                <div v-else-if="entry.installed && isGithubSource(entry.source)" class="pm-note ok">
+                  <i class="ph ph-github-logo" aria-hidden="true"></i>已安装 GitHub 来源 v{{ entry.installedVersion || "当前版本" }}；「检查更新」会拉取 {{ entry.selector || "默认分支" }} 最新提交
+                </div>
                 <div v-if="cardError[scriptKey(entry)]" class="pm-note danger" role="alert">
                   <i class="ph ph-warning-circle" aria-hidden="true"></i>{{ cardError[scriptKey(entry)] }}
                 </div>
@@ -1553,6 +2056,7 @@ watch(publisherFilter, () => {
                 </div>
 
                 <div class="pm-card-foot">
+                  <button type="button" class="btn btn-ghost pm-btn" @click="openMarketScriptDetail(entry)">详情</button>
                   <button
                     type="button"
                     class="btn btn-cta pm-btn"
@@ -1561,11 +2065,7 @@ watch(publisherFilter, () => {
                     @click="onInstallScript(entry)"
                   >
                     <i v-if="isScriptInstalling(entry.name)" class="ph ph-spinner-gap pm-spin"></i>
-                    {{
-                      entry.installable === false ? "暂不可安装"
-                        : isScriptInstalling(entry.name) ? (entry.updateAvailable ? "更新中…" : "安装中…")
-                        : (entry.updateAvailable ? "更新" : "信任并安装")
-                    }}
+                    {{ scriptInstallLabel(entry) }}
                   </button>
                 </div>
               </article>
@@ -1652,6 +2152,7 @@ watch(publisherFilter, () => {
                 <span class="pm-inline-fill"></span>
               </div>
               <div class="pm-card-foot">
+                <button type="button" class="btn btn-ghost pm-btn" @click="openBuiltinDetail(null, c)">详情</button>
                 <button
                   type="button"
                   class="btn btn-cta pm-btn"
@@ -1806,6 +2307,8 @@ watch(publisherFilter, () => {
               </div>
 
               <div class="pm-card-foot">
+                <button type="button" class="btn btn-ghost pm-btn" @click="openInstalledScriptDetail(pkg)">详情</button>
+                <button type="button" class="btn btn-ghost pm-btn" @click="openScriptConfig(pkg)">配置</button>
                 <button
                   type="button"
                   class="btn btn-ghost pm-btn"
@@ -1863,6 +2366,7 @@ watch(publisherFilter, () => {
                 <i class="ph ph-warning-circle" aria-hidden="true"></i>{{ p.reason }}
               </div>
               <div class="pm-card-foot">
+                <button type="button" class="btn btn-ghost pm-btn" @click="openBuiltinDetail(p, catalogById.get(p.id))">详情</button>
                 <button v-if="p.ui && !p.invalid" type="button" class="btn btn-ghost pm-btn" :disabled="!!installedError || busy === 'open-' + p.id" @click="onOpen(p)">
                   {{ busy === 'open-' + p.id ? "打开中…" : "打开" }}
                 </button>
@@ -1947,6 +2451,373 @@ watch(publisherFilter, () => {
         <div v-else class="pm-all-loaded">已显示全部 {{ historyTotal }} 条操作</div>
       </div>
     </div>
+
+    <!-- ============ 详情弹窗 ============ -->
+    <el-dialog
+      v-model="detailDialog.open"
+      width="640px"
+      align-center
+      append-to-body
+      :title="detailDialog.kind === 'script' ? '脚本插件详情' : '内置插件详情'"
+    >
+      <div v-if="detailDialog.kind === 'script' && detailScriptView.merged.name" class="pm-detail">
+        <div class="pm-detail-head">
+          <div class="pm-icon"><i class="ph ph-code-block" aria-hidden="true"></i></div>
+          <div class="pm-detail-heading">
+            <div class="pm-detail-name">
+              {{ detailScriptView.merged.label || detailScriptView.merged.name }}
+              <span class="pm-ver">v{{ detailScriptView.installed ? (detailScriptView.installedVersion || detailScriptView.merged.version || "?") : (detailScriptView.merged.version || "latest") }}</span>
+            </div>
+            <div class="pm-detail-badges">
+              <span class="pm-badge" :class="publisherClass(detailScriptView.merged.publisher)">{{ publisherLabel(detailScriptView.merged.publisher) }}</span>
+              <span class="pm-detail-muted">{{ sourceHost(detailScriptView.merged.source) }}</span>
+              <span class="pm-detail-state" :class="{ ok: detailScriptView.installed && detailScriptView.merged.runtimeLoaded, warn: detailScriptView.installed && detailScriptView.merged.runtimeStatus === 'failed' }">
+                {{ detailScriptView.installed ? scriptRuntimeLabel(detailScriptView.merged) : "未安装" }}
+              </span>
+            </div>
+          </div>
+        </div>
+        <p v-if="detailScriptView.description" class="pm-detail-desc">{{ detailScriptView.description }}</p>
+        <dl class="pm-detail-grid">
+          <div><dt>包名</dt><dd>{{ detailScriptView.merged.name }}</dd></div>
+          <div><dt>来源</dt><dd class="pm-detail-break">{{ detailScriptView.merged.source || "—" }}</dd></div>
+          <div><dt>安装状态</dt><dd>{{ detailScriptView.installed ? `已安装 v${detailScriptView.installedVersion || detailScriptView.merged.version || "?"}` : "未安装" }}</dd></div>
+          <div v-if="detailScriptView.catalogVersion"><dt>目录版本</dt><dd>v{{ detailScriptView.catalogVersion }}</dd></div>
+          <div v-if="detailScriptView.installed && detailScriptView.installedRecord?.id"><dt>安装 ID</dt><dd class="pm-detail-break">{{ detailScriptView.installedRecord.id }}</dd></div>
+          <div v-if="detailScriptView.installed && detailScriptView.installedRecord?.installedAt"><dt>安装时间</dt><dd>{{ formatDateTime(detailScriptView.installedRecord.installedAt) }}</dd></div>
+          <div v-if="detailScriptView.merged.stars || detailScriptView.merged.installs"><dt>社区数据</dt><dd>{{ detailScriptView.merged.stars ? `★ ${detailScriptView.merged.stars}` : "" }}{{ detailScriptView.merged.stars && detailScriptView.merged.installs ? " · " : "" }}{{ detailScriptView.merged.installs ? `安装量 ${detailScriptView.merged.installs}` : "" }}</dd></div>
+          <div v-if="detailScriptView.merged.updateAvailable"><dt>可用更新</dt><dd>可更新至 v{{ detailScriptView.catalogVersion || detailScriptView.merged.version }}</dd></div>
+        </dl>
+        <div v-if="(detailScriptView.merged.providers || []).length" class="pm-detail-section">
+          <div class="pm-detail-label">渠道 / Provider</div>
+          <div class="pm-detail-chips">
+            <span v-for="provider in detailScriptView.merged.providers" :key="'dp-' + provider" class="pm-chip">{{ provider }}</span>
+          </div>
+        </div>
+        <div v-if="detailScriptView.warning" class="pm-note warn">
+          <i class="ph ph-warning-circle" aria-hidden="true"></i>{{ detailScriptView.warning }}
+        </div>
+        <div v-if="detailScriptView.installed && isGithubSource(detailScriptView.merged.source)" class="pm-note">
+          <i class="ph ph-github-logo" aria-hidden="true"></i>GitHub 来源未提供 semver 版本：在「市场」搜索对应仓库后点击「检查更新」，宿主会按默认分支最新提交重新下载并校验。
+        </div>
+        <div v-if="detailScriptView.repositoryUrl" class="pm-detail-links">
+          <button type="button" class="btn btn-ghost pm-btn" @click="openDetailUrl(detailScriptView.repositoryUrl)"><i class="ph ph-link"></i>打开项目仓库</button>
+          <span class="pm-detail-url">{{ detailScriptView.repositoryUrl }}</span>
+        </div>
+        <div class="pm-detail-note">脚本包未经 AgentHub 代码签名，将在独立 Node worker 子进程中以当前用户权限运行并可访问网络；请只安装你信任的来源。</div>
+      </div>
+
+      <div v-else-if="detailDialog.kind === 'builtin' && detailBuiltinView.id" class="pm-detail">
+        <div class="pm-detail-head">
+          <div class="pm-icon"><i class="ph ph-puzzle-piece" aria-hidden="true"></i></div>
+          <div class="pm-detail-heading">
+            <div class="pm-detail-name">
+              {{ detailBuiltinView.name }}
+              <span class="pm-ver">v{{ detailBuiltinView.version || "?" }}</span>
+            </div>
+            <div class="pm-detail-badges">
+              <span class="pm-badge official">AgentHub 内置</span>
+              <span class="pm-detail-muted">{{ detailBuiltinView.publisher }}</span>
+              <span class="pm-detail-state" :class="{ ok: detailBuiltinView.info?.running, warn: detailBuiltinView.info?.invalid || detailBuiltinView.info?.compatible === false }">{{ detailBuiltinView.state }}</span>
+            </div>
+          </div>
+        </div>
+        <p v-if="detailBuiltinView.description" class="pm-detail-desc">{{ detailBuiltinView.description }}</p>
+        <dl class="pm-detail-grid">
+          <div><dt>插件 ID</dt><dd class="pm-detail-break">{{ detailBuiltinView.id }}</dd></div>
+          <div><dt>发布者</dt><dd>{{ detailBuiltinView.publisher }}</dd></div>
+          <div v-if="detailBuiltinView.info?.schema"><dt>Schema</dt><dd>{{ detailBuiltinView.info.schema }}</dd></div>
+          <div v-if="detailBuiltinView.info"><dt>系统兼容</dt><dd>{{ detailBuiltinView.info.compatible ? "兼容" : (detailBuiltinView.info.compatReason || "不兼容") }}</dd></div>
+          <div v-if="detailBuiltinView.info?.schema === 2"><dt>权限授权</dt><dd>{{ detailBuiltinView.info.authorized ? "已授权" : "未授权" }}</dd></div>
+          <div v-if="detailBuiltinView.info?.minAppVersion || detailBuiltinView.info?.maxAppVersion"><dt>版本范围</dt><dd>{{ detailBuiltinView.info.minAppVersion || "*" }} ~ {{ detailBuiltinView.info.maxAppVersion || "*" }}</dd></div>
+        </dl>
+        <div v-if="detailBuiltinView.description === '' && detailBuiltinView.entry?.reason" class="pm-note warn">
+          <i class="ph ph-warning-circle" aria-hidden="true"></i>{{ detailBuiltinView.entry.reason }}
+        </div>
+        <div v-if="detailBuiltinView.capabilities.length" class="pm-detail-section">
+          <div class="pm-detail-label">能力</div>
+          <div class="pm-detail-chips"><span v-for="cap in detailBuiltinView.capabilities" :key="'cap-' + cap" class="pm-chip">{{ cap }}</span></div>
+        </div>
+        <div v-if="detailBuiltinView.channels.length" class="pm-detail-section">
+          <div class="pm-detail-label">声明 / 动态渠道（{{ detailBuiltinView.channels.length }}）</div>
+          <div class="pm-detail-chips"><span v-for="channel in detailBuiltinView.channels.slice(0, 24)" :key="'bc-' + channel" class="pm-chip">{{ channel }}</span><span v-if="detailBuiltinView.channels.length > 24" class="pm-chip more">+{{ detailBuiltinView.channels.length - 24 }}</span></div>
+        </div>
+        <div v-if="detailBuiltinView.requiredPermissions.length || detailBuiltinView.optionalPermissions.length || detailBuiltinView.impliedPermissions.length" class="pm-detail-section">
+          <div class="pm-detail-label">权限</div>
+          <div class="pm-detail-chips">
+            <span v-for="perm in detailBuiltinView.requiredPermissions" :key="'pr-' + perm" class="pm-chip">{{ perm }}</span>
+            <span v-for="perm in detailBuiltinView.optionalPermissions" :key="'po-' + perm" class="pm-chip">{{ perm }}（可选）</span>
+            <span v-for="perm in detailBuiltinView.impliedPermissions" :key="'pi-' + perm" class="pm-chip">{{ perm }}（随声明授权）</span>
+          </div>
+        </div>
+        <div v-if="detailBuiltinView.pendingChannels.length" class="pm-note warn">
+          <i class="ph ph-warning-circle" aria-hidden="true"></i>授权滞后渠道（更新或修复插件后补授权）：{{ detailBuiltinView.pendingChannels.join("、") }}
+        </div>
+        <div v-if="detailBuiltinView.loadFailures.length" class="pm-note warn">
+          <i class="ph ph-warning-circle" aria-hidden="true"></i>未就绪渠道：{{ detailBuiltinView.loadFailures.map(item => item.id + (item.reason ? `（${item.reason}）` : "")).join("；") }}
+        </div>
+        <div v-if="detailBuiltinView.error" class="pm-note danger">
+          <i class="ph ph-warning-circle" aria-hidden="true"></i>{{ detailBuiltinView.error }}
+        </div>
+        <div v-if="detailBuiltinView.homepage" class="pm-detail-links">
+          <button type="button" class="btn btn-ghost pm-btn" @click="openDetailUrl(detailBuiltinView.homepage)"><i class="ph ph-link"></i>打开主页</button>
+          <span class="pm-detail-url">{{ detailBuiltinView.homepage }}</span>
+        </div>
+        <div class="pm-detail-note">内置插件由 AgentHub 官方公钥验签；启停、执行来源分配与卸载也可在首页「外置插件」板块操作。</div>
+      </div>
+
+      <template #footer>
+        <button v-if="detailDialog.kind === 'script' && detailScriptView.installed" type="button" class="btn btn-ghost pm-btn" @click="openScriptConfig(detailScriptView.installedRecord || detailScriptView.merged); detailDialog.open = false">配置</button>
+        <button type="button" class="btn btn-ghost pm-btn" @click="detailDialog.open = false">关闭</button>
+      </template>
+    </el-dialog>
+
+    <!-- ============ 脚本插件配置弹窗 ============ -->
+    <el-dialog
+      v-model="configDialog.open"
+      width="680px"
+      align-center
+      append-to-body
+      :title="`${configPkg?.label || configPkg?.name || '脚本插件'} · 配置`"
+    >
+      <div v-if="configPkg" class="pm-detail">
+        <div class="pm-detail-head">
+          <div class="pm-icon"><i class="ph ph-code-block" aria-hidden="true"></i></div>
+          <div class="pm-detail-heading">
+            <div class="pm-detail-name">
+              {{ configPkg.label || configPkg.name }}
+              <span class="pm-ver">v{{ configPkg.version || "?" }}</span>
+            </div>
+            <div class="pm-detail-badges">
+              <span class="pm-detail-state" :class="{ ok: configPkg.runtimeLoaded, warn: configPkg.enabled !== false && configPkg.runtimeLoaded === false }">{{ scriptRuntimeLabel(configPkg) }}</span>
+              <span class="pm-detail-muted">{{ sourceHost(configPkg.source) }}</span>
+            </div>
+          </div>
+        </div>
+        <div v-if="configPkg.enabled === false" class="pm-note warn">
+          <i class="ph ph-warning-circle" aria-hidden="true"></i>脚本包当前已停用：启用并加载成功后才能登录渠道或拉取模型。
+        </div>
+        <div v-else-if="configPkg.runtimeLoaded === false" class="pm-note warn">
+          <i class="ph ph-warning-circle" aria-hidden="true"></i>脚本包尚未被宿主加载成功：请先回到已安装列表点击「重试加载」。
+        </div>
+        <div v-if="configError" class="pm-alert warn" role="alert">
+          <span class="pm-alert-main"><i class="ph ph-warning-circle"></i>读取执行来源失败：{{ configError }}</span>
+          <button type="button" class="btn btn-ghost pm-btn" :disabled="configLoading" @click="onRefreshConfigServices">重试</button>
+        </div>
+        <div v-if="!(configPkg.providers || []).length" class="pm-note warn">
+          <i class="ph ph-warning-circle" aria-hidden="true"></i>该脚本包没有登记可配置渠道。
+        </div>
+        <div v-for="channel in configPkg.providers || []" :key="'cfg-' + channel" class="pm-config-row">
+          <div class="pm-config-main">
+            <div class="pm-config-name"><i class="ph ph-plugs-connected" aria-hidden="true"></i>{{ channel }}</div>
+            <div class="pm-config-state" :class="configChannelTone(channel)">{{ configChannelStatus(channel) }}</div>
+          </div>
+          <div class="pm-config-actions">
+            <button
+              type="button"
+              class="btn btn-ghost pm-btn pm-btn-xs"
+              :disabled="!!busy || configBusy !== '' || configPkg.enabled === false || configPkg.runtimeLoaded === false"
+              @click="onScriptLogin(channel, configPkg.name)"
+            >
+              <i v-if="busy === 'login-' + channel + '@' + configPkg.name" class="ph ph-spinner-gap pm-spin"></i>
+              登录 / 更新凭据
+            </button>
+            <button
+              type="button"
+              class="btn btn-ghost pm-btn pm-btn-xs"
+              :disabled="configLoading || configBusy !== '' || configPkg.enabled === false || configPkg.runtimeLoaded === false"
+              @click="onRefreshConfigChannel(channel)"
+            >
+              <i v-if="configBusy === 'refresh-' + channel" class="ph ph-spinner-gap pm-spin"></i>
+              {{ configBusy === 'refresh-' + channel ? "拉取中…" : "拉取模型" }}
+            </button>
+            <button
+              v-if="configServiceFor(channel)?.ref && !configServiceFor(channel)?.bound"
+              type="button"
+              class="btn btn-ghost pm-btn pm-btn-xs"
+              :disabled="configLoading || configBusy !== ''"
+              @click="onBindConfigChannel(channel)"
+            >
+              <i v-if="configBusy === 'bind-' + channel" class="ph ph-spinner-gap pm-spin"></i>
+              {{ configBusy === 'bind-' + channel ? "固定中…" : "固定由本包执行" }}
+            </button>
+            <button
+              v-if="configServiceFor(channel)?.bound"
+              type="button"
+              class="btn btn-ghost pm-btn pm-btn-xs"
+              :disabled="configLoading || configBusy !== ''"
+              @click="onUnbindConfigChannel(channel)"
+            >
+              <i v-if="configBusy === 'unbind-' + channel" class="ph ph-spinner-gap pm-spin"></i>
+              {{ configBusy === 'unbind-' + channel ? "取消中…" : "取消固定" }}
+            </button>
+          </div>
+        </div>
+        <div class="pm-detail-note">登录凭据由签名宿主加密保存在本机；固定执行来源后，其它插件不会自动接管该渠道。修改登录后请在模型目录拉取最新模型。</div>
+      </div>
+
+      <template #footer>
+        <button type="button" class="btn btn-ghost pm-btn" :disabled="configLoading" @click="onRefreshConfigServices">{{ configLoading ? "刷新中…" : "刷新状态" }}</button>
+        <button type="button" class="btn btn-ghost pm-btn" @click="configDialog.open = false">关闭</button>
+      </template>
+    </el-dialog>
+
+    <!-- ============ 自定义安装：远程来源 / 本地自制插件 ============ -->
+    <el-dialog
+      v-model="customDialog.open"
+      width="720px"
+      align-center
+      append-to-body
+      class="pm-custom-dialog"
+      title="自定义安装插件"
+    >
+      <div class="pm-custom">
+        <div class="pm-custom-tabs" role="tablist" aria-label="自定义安装方式">
+          <button
+            type="button"
+            class="pm-custom-tab"
+            :class="{ active: customDialog.tab === 'remote' }"
+            role="tab"
+            :aria-selected="customDialog.tab === 'remote'"
+            @click="switchCustomTab('remote')"
+          >
+            <i class="ph ph-globe"></i>
+            <span>远程来源</span>
+            <small>Magpie / npm / GitHub</small>
+          </button>
+          <button
+            type="button"
+            class="pm-custom-tab"
+            :class="{ active: customDialog.tab === 'local' }"
+            role="tab"
+            :aria-selected="customDialog.tab === 'local'"
+            @click="switchCustomTab('local')"
+          >
+            <i class="ph ph-folder-open"></i>
+            <span>本地自制插件</span>
+            <small>文件夹 / .zip / .tgz</small>
+          </button>
+        </div>
+
+        <div v-if="customDialog.tab === 'remote'" class="pm-custom-panel">
+          <div class="pm-custom-field">
+            <label class="pm-custom-label" for="pm-custom-type">来源类型</label>
+            <select id="pm-custom-type" v-model="customRemote.type" class="pm-custom-select">
+              <option value="magpie">Magpie 包（magpie:包名）</option>
+              <option value="npm">npm 包（裸 npm 包名）</option>
+              <option value="github">GitHub 仓库（github:owner/repo）</option>
+              <option value="custom">自定义来源串（高级）</option>
+            </select>
+            <div class="pm-custom-hint">
+              <template v-if="customRemote.type === 'magpie'">填写 Magpie 社区包名，例如 <code>@magpie-community/opencode-xxx</code>；宿主会先查 npm，再回退到 Magpie 官方分发表。</template>
+              <template v-else-if="customRemote.type === 'npm'">填写 npm 上的包名，例如 <code>opencode-xxx</code> 或 <code>@scope/opencode-xxx</code>；宿主会下载 tarball 并自动安装依赖（不执行生命周期脚本）。</template>
+              <template v-else-if="customRemote.type === 'github'">填写 <code>owner/repo</code> 或完整 GitHub 地址；宿主默认使用 <code>main</code> 分支，可在下方指定分支、标签或提交。</template>
+              <template v-else>支持 <code>magpie:包名</code>、<code>github:owner/repo#ref</code> 或裸 npm 包名（兼容 <code>npm:包名</code> 写法）；不接受本地 <code>file:</code> 与任意 HTTP 地址，本地安装请切到「本地自制插件」。</template>
+            </div>
+          </div>
+
+          <div class="pm-custom-grid">
+            <div v-if="customRemote.type === 'magpie' || customRemote.type === 'npm'" class="pm-custom-field">
+              <label class="pm-custom-label" for="pm-custom-package">包名</label>
+              <input id="pm-custom-package" v-model="customRemote.packageName" type="text" class="pm-custom-input" :placeholder="customRemote.type === 'magpie' ? '@magpie-community/opencode-xxx' : 'opencode-xxx 或 @scope/opencode-xxx'" spellcheck="false" autocomplete="off" />
+            </div>
+            <div v-else-if="customRemote.type === 'github'" class="pm-custom-field">
+              <label class="pm-custom-label" for="pm-custom-repo">GitHub 仓库</label>
+              <input id="pm-custom-repo" v-model="customRemote.repo" type="text" class="pm-custom-input" placeholder="owner/repo 或 https://github.com/owner/repo" spellcheck="false" autocomplete="off" />
+            </div>
+            <div v-else class="pm-custom-field">
+              <label class="pm-custom-label" for="pm-custom-raw">来源字符串</label>
+              <input id="pm-custom-raw" v-model="customRemote.rawSource" type="text" class="pm-custom-input" placeholder="magpie:@magpie-community/opencode-xxx / github:owner/repo#main / npm 包名" spellcheck="false" autocomplete="off" />
+            </div>
+
+            <div v-if="customRemote.type === 'github' || customRemote.type === 'custom'" class="pm-custom-field">
+              <label class="pm-custom-label" for="pm-custom-name">包名（可选）</label>
+              <input id="pm-custom-name" v-model="customRemote.pkgName" type="text" class="pm-custom-input" placeholder="留空按仓库名；建议与 package.json 的 name 一致" spellcheck="false" autocomplete="off" />
+            </div>
+            <div class="pm-custom-field">
+              <label class="pm-custom-label" for="pm-custom-selector">版本 / 分支 / 提交（可选）</label>
+              <input id="pm-custom-selector" v-model="customRemote.selector" type="text" class="pm-custom-input" placeholder="留空 = 最新；npm 可填版本号 / tag，GitHub 可填分支 / tag / commit" spellcheck="false" autocomplete="off" />
+            </div>
+          </div>
+
+          <div class="pm-custom-field">
+            <label class="pm-custom-label" for="pm-custom-providers">渠道 / Provider ID（可选，逗号或空格分隔）</label>
+            <input id="pm-custom-providers" v-model="customRemote.providers" type="text" class="pm-custom-input" placeholder="留空自动推导，例如 doubao-work 或 my-provider,my-provider-cn" spellcheck="false" autocomplete="off" />
+            <div class="pm-custom-hint">格式：小写字母开头，仅含 <code>a-z 0-9 _ -</code>，最长 64 位，可填多个。入口里的 <code>provider.id</code> 与包名推导结果不同时请在此显式填写。</div>
+          </div>
+
+          <div class="pm-custom-preview" :class="{ error: !customRemotePreview.ok }">
+            <div class="pm-custom-preview-title">
+              <i class="ph" :class="customRemotePreview.ok ? 'ph-check-circle' : 'ph-info'"></i>
+              将发送给脚本宿主的安装请求
+            </div>
+            <pre v-if="customRemotePreview.ok">{{ JSON.stringify(customRemotePreview.request, null, 2) }}</pre>
+            <div v-else class="pm-custom-preview-error">{{ customRemotePreview.message }}</div>
+          </div>
+        </div>
+
+        <div v-else class="pm-custom-panel">
+          <div class="pm-custom-callout">
+            <b>本地自制插件要求：</b>根目录（或压缩包内唯一顶层目录）包含 <code>package.json</code> 与可运行入口（<code>exports["./server"]</code> / <code>exports["."]</code> / <code>main</code> / <code>server.*</code> / <code>index.*</code>）。本地安装不会联网安装依赖：如声明普通依赖，请把 <code>node_modules</code> 一并放入包内，或把依赖内联进入口文件。无需 AgentHub 签名。
+          </div>
+          <div class="pm-custom-field">
+            <label class="pm-custom-label" for="pm-custom-local-path">本地路径</label>
+            <div class="pm-custom-pick-row">
+              <input id="pm-custom-local-path" v-model="customLocal.path" type="text" class="pm-custom-input" placeholder="选择或粘贴插件文件夹 / .zip / .tgz / .tar.gz 的绝对路径" spellcheck="false" autocomplete="off" />
+              <button type="button" class="btn btn-ghost pm-btn pm-btn-xs" :disabled="customBusy" @click="pickCustomLocal('folder')">
+                <i class="ph ph-folder-open"></i>选择文件夹
+              </button>
+              <button type="button" class="btn btn-ghost pm-btn pm-btn-xs" :disabled="customBusy" @click="pickCustomLocal('file')">
+                <i class="ph ph-file-zip"></i>选择压缩包
+              </button>
+            </div>
+            <div class="pm-custom-hint">
+              当前选择：{{ customLocal.kind === "folder" ? "文件夹" : "压缩包" }}；支持 <code>.zip</code> / <code>.tgz</code> / <code>.tar.gz</code>。本地校验上限：文件 4096 个、解包 128 MiB、压缩包 32 MiB；不允许符号链接、绝对路径或 <code>..</code> 穿越，<code>.git</code> 自动跳过。
+            </div>
+          </div>
+          <div class="pm-custom-field">
+            <label class="pm-custom-label" for="pm-custom-local-providers">渠道 / Provider ID（可选，逗号或空格分隔）</label>
+            <input id="pm-custom-local-providers" v-model="customLocal.providers" type="text" class="pm-custom-input" placeholder="留空按包名自动推导" spellcheck="false" autocomplete="off" />
+            <div class="pm-custom-hint">安装时会校验 <code>package.json</code>、入口、依赖，把包写入 <code>script-packages</code> 与宿主登记文件，重启脚本宿主并确认该包已运行加载；同包名再次安装视为更新并保留启用状态，失败自动回滚登记与宿主。</div>
+          </div>
+        </div>
+
+        <div v-if="customError" class="pm-custom-error" role="alert">
+          <i class="ph ph-warning-circle"></i>
+          <span>{{ customError }}</span>
+        </div>
+        <div class="pm-custom-footer-note">
+          <button type="button" class="pm-custom-link" @click="openGuideFromCustom">
+            <i class="ph ph-book-open-text"></i>查看完整插件格式与协议说明
+          </button>
+          <span>安装完成可在「已安装」页登录渠道、拉取模型或重试加载。</span>
+        </div>
+      </div>
+
+      <template #footer>
+        <button type="button" class="btn btn-ghost pm-btn" :disabled="customBusy" @click="customDialog.open = false">取消</button>
+        <button
+          v-if="customDialog.tab === 'remote'"
+          type="button"
+          class="btn btn-primary pm-btn"
+          :disabled="customBusy || !!busy || !customRemotePreview.ok"
+          @click="onSubmitCustomRemote"
+        >
+          <i v-if="customBusy" class="ph ph-spinner-gap pm-spin"></i>
+          {{ customBusy ? "安装中…" : "开始安装" }}
+        </button>
+        <button
+          v-else
+          type="button"
+          class="btn btn-primary pm-btn"
+          :disabled="customBusy || !!busy || !customLocal.path.trim()"
+          @click="onSubmitCustomLocal"
+        >
+          <i v-if="customBusy" class="ph ph-spinner-gap pm-spin"></i>
+          {{ customBusy ? "安装中…" : "安装并加载" }}
+        </button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -1960,6 +2831,13 @@ watch(publisherFilter, () => {
   padding: 12px 20px 16px;
   color: var(--text);
   overflow: hidden;
+}
+/* 嵌入「外置插件」页签：外层页面已提供留白，高度由父级 flex 分配 */
+.plugin-market.is-embedded {
+  padding: 0;
+}
+.plugin-market.is-embedded .pm-header {
+  padding-bottom: 10px;
 }
 
 /* 动画 */
@@ -3032,12 +3910,264 @@ watch(publisherFilter, () => {
   margin: 12px auto 0;
 }
 
+/* ---- 详情 / 配置弹窗 ---- */
+.pm-detail { display: flex; flex-direction: column; gap: 12px; color: var(--text); }
+.pm-detail-head { display: flex; align-items: flex-start; gap: 12px; }
+.pm-detail-heading { min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+.pm-detail-name { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; font-size: 15px; font-weight: 700; color: var(--text); }
+.pm-detail-badges { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 11.5px; color: var(--text-3); }
+.pm-detail-muted { color: var(--text-3); overflow-wrap: anywhere; }
+.pm-detail-state {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 7px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-pill);
+  background: var(--bg-soft);
+  color: var(--text-2);
+  font-size: 11px;
+  line-height: 1;
+  white-space: nowrap;
+}
+.pm-detail-state.ok { color: var(--accent-strong); border-color: var(--accent-line); background: var(--accent-dim); }
+.pm-detail-state.warn { color: var(--warn); border-color: var(--warn); }
+.pm-detail-desc { margin: 0; font-size: 12.5px; line-height: 1.65; color: var(--text-2); white-space: pre-wrap; overflow-wrap: anywhere; }
+.pm-detail-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1px;
+  margin: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--line);
+  overflow: hidden;
+}
+.pm-detail-grid > div { display: flex; flex-direction: column; gap: 3px; min-width: 0; padding: 8px 10px; background: var(--bg-soft); }
+.pm-detail-grid dt { font-size: 10.5px; color: var(--text-3); }
+.pm-detail-grid dd { margin: 0; font-size: 12px; color: var(--text); }
+.pm-detail-break { overflow-wrap: anywhere; word-break: break-all; }
+.pm-detail-section { display: flex; flex-direction: column; gap: 6px; }
+.pm-detail-label { font-size: 11px; font-weight: 600; color: var(--text-3); }
+.pm-detail-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+.pm-detail-links { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.pm-detail-url { font-size: 11px; color: var(--text-3); overflow-wrap: anywhere; }
+.pm-detail-note {
+  padding: 8px 10px;
+  border: 1px dashed var(--line);
+  border-radius: var(--r-md);
+  background: var(--bg-soft);
+  color: var(--text-3);
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+.pm-config-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--bg-soft);
+}
+.pm-config-main { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; }
+.pm-config-name { display: flex; align-items: center; gap: 6px; font-size: 12.5px; font-weight: 600; color: var(--text); }
+.pm-config-state { font-size: 11.5px; color: var(--text-3); }
+.pm-config-state.ok { color: var(--accent-strong); }
+.pm-config-state.warn { color: var(--warn); }
+.pm-config-state.muted { color: var(--text-3); }
+.pm-config-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+
+/* ============ 自定义安装 ============ */
+.pm-custom-open {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 32px;
+  padding: 0 10px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.pm-custom {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.pm-custom-tabs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.pm-custom-tab {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  grid-template-rows: auto auto;
+  column-gap: 9px;
+  row-gap: 2px;
+  align-items: center;
+  text-align: left;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--bg-soft, transparent);
+  color: var(--text-2);
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s, color 0.15s;
+}
+.pm-custom-tab .ph { grid-row: 1 / 3; font-size: 19px; color: var(--text-3); }
+.pm-custom-tab span { font-size: 13px; font-weight: 600; color: var(--text); }
+.pm-custom-tab small { font-size: 11px; color: var(--text-3); }
+.pm-custom-tab:hover { border-color: var(--line-strong, var(--line)); }
+.pm-custom-tab.active {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+.pm-custom-tab.active .ph { color: var(--accent-strong, var(--accent)); }
+.pm-custom-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+.pm-custom-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+.pm-custom-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+.pm-custom-input,
+.pm-custom-select {
+  width: 100%;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--bg-input, var(--bg-soft, rgba(0, 0, 0, 0.18)));
+  color: var(--text);
+  font-size: 12.5px;
+  outline: none;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+.pm-custom-input:focus,
+.pm-custom-select:focus {
+  border-color: color-mix(in srgb, var(--accent) 65%, var(--line));
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 16%, transparent);
+}
+.pm-custom-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 11px;
+}
+.pm-custom-hint {
+  font-size: 11.5px;
+  line-height: 1.65;
+  color: var(--text-3);
+  overflow-wrap: anywhere;
+}
+.pm-custom-hint code,
+.pm-custom-callout code,
+.pm-custom-preview code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  color: var(--text);
+}
+.pm-custom-callout {
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--line));
+  background: color-mix(in srgb, var(--accent) 7%, transparent);
+  font-size: 12px;
+  line-height: 1.75;
+  color: var(--text-2);
+}
+.pm-custom-callout b { color: var(--text); }
+.pm-custom-pick-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.pm-custom-pick-row .pm-custom-input { flex: 1 1 240px; min-width: 0; }
+.pm-custom-preview {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--bg-soft, rgba(0, 0, 0, 0.15));
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.pm-custom-preview.error { border-color: color-mix(in srgb, var(--warn) 35%, var(--line)); }
+.pm-custom-preview-title {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+.pm-custom-preview-title .ph { color: var(--accent-strong, var(--accent)); }
+.pm-custom-preview pre {
+  margin: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.pm-custom-preview-error { font-size: 12px; line-height: 1.6; color: var(--warn); }
+.pm-custom-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--danger, #e55353) 38%, var(--line));
+  background: color-mix(in srgb, var(--danger, #e55353) 8%, transparent);
+  color: var(--danger, #e55353);
+  font-size: 12px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.pm-custom-footer-note {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+.pm-custom-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--accent-strong, var(--accent));
+  font-size: 12px;
+  cursor: pointer;
+}
+.pm-custom-link:hover { text-decoration: underline; }
+
 @media (max-width: 720px) {
   .plugin-market { padding: 10px 12px 12px; }
   .pm-search input { width: 128px; }
   .pm-grid { grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); }
   .pm-picker-menu { width: 300px; }
   .pm-guide-flow { display: none; }
+  .pm-detail-grid { grid-template-columns: 1fr; }
+  .pm-custom-grid,
+  .pm-custom-tabs { grid-template-columns: 1fr; }
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -138,17 +138,18 @@ function toggleCursor(v: string | number | boolean | undefined) {
   app.setFxCursor(v === true);
 }
 
-// 板块顺序列表展示全部六个板块（含本地网关，可拖动 / 上移下移换位）；
+// 板块顺序列表展示全部七个桌面板块（含本地网关、外置插件，可拖动 / 上移下移换位）；
 // 启停同样对本地网关开放（后端 module_toggle 分支会对 localgw 执行 lgw.shutdown()/lgw.boot()），
-// 因此不能再用 computed 过滤 localgw —— 一过滤它就不出现在顺序里，列表只剩五个板块
+// 因此不能再用 computed 过滤 localgw —— 一过滤它就不出现在顺序里，列表只剩六个板块
 const orderList = computed(() => app.orderedModules);
 
 /** 这一块在当前形态能不能排序。
- *  容器里的 Web 专属板块（服务总览 / 用量中心 / 插件）**不在 moduleOrder 白名单内** ——
- *  后端 FRAMEWORK_MODULE_KEYS 只认那六块，硬排会被整次写入拒绝；而它们的先后由 capabilities
+ *  容器里的 Web 专属板块（服务总览 / 用量中心）**不在 moduleOrder 白名单内** ——
+ *  后端 FRAMEWORK_MODULE_KEYS 只认桌面七板块，硬排会被整次写入拒绝；而它们的先后由 capabilities
  *  固定（服务总览在首屏是产品决定）。所以这里如实告诉用户"这块位置固定"，
  *  而不是让按钮看着能点、点下去 move() 因 indexOf()<0 直接 return —— 那是静默失效。
- *  桌面形态六块全在 moduleOrder 里 ⇒ 恒 true ⇒ 与今天完全一致。 */
+ *  外置插件已并入桌面七板块（moduleOrder 白名单内）⇒ 桌面与容器都可排序。
+ *  桌面形态七块全在 moduleOrder 里 ⇒ 恒 true ⇒ 与今天完全一致。 */
 const movable = (key: string) => app.config.moduleOrder.includes(key as never);
 const FIXED_TIP = "容器专属板块的位置由服务端能力清单固定（服务总览在首屏），不参与排序";
 /** 模块顺序上移 / 下移一位（顺序落盘由 store 负责）。
@@ -186,6 +187,11 @@ function toggleHint(mod: { key: string; name: string; enabled: boolean }) {
     return mod.enabled
       ? `停用「${mod.name}」：本机回环 API 立即停止监听，正在调用（127.0.0.1）的客户端会断开`
       : `启用「${mod.name}」：重新开始监听本机回环地址，立即生效`;
+  }
+  if (mod.key === "plugins") {
+    return mod.enabled
+      ? `停用「${mod.name}」：左栏入口置灰不可点（已装插件的后台进程与插件市场不受影响）`
+      : `启用「${mod.name}」：恢复左栏入口，立即生效`;
   }
   return mod.enabled
     ? `停用「${mod.name}」：定时同步/自动感知停止${mod.key === "usage" ? "、本地用量库释放" : ""}，左上角置灰不可点`
@@ -471,7 +477,7 @@ onMounted(() => {
       <div class="set-row set-row-head">
         <div class="set-info">
           <div class="set-name">模块顺序</div>
-          <div class="set-desc">左栏模块顺序，拖动可换位；右侧开关控制板块启停，停用后后台完全停止运行与统计</div>
+          <div class="set-desc">左栏七个板块的顺序，拖动可换位；右侧开关控制板块启停，停用后后台完全停止运行与统计</div>
         </div>
       </div>
       <div class="rows">

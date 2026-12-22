@@ -83,3 +83,6 @@ gateway/public/
 # 本机分析资料与任务指南（不入库）
 .parser/
 bohrium/
+
+# 本机界面检查截图（不入库）
+bohr/

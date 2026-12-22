@@ -87,7 +87,9 @@ import LocalgwProvidersView from "./views/localgw/LocalgwProvidersView.vue";
 import LocalgwCcSwitchView from "./views/localgw/LocalgwCcSwitchView.vue";
 import LocalgwNetProxyView from "./views/localgw/LocalgwNetProxyView.vue";
 import ConfigLocalgwSection from "./components/config/ConfigLocalgwSection.vue";
-// 容器（Docker 网关托管）专属板块：这三个视图只在 capabilities 下发对应 module key 时才会被
+// 外置插件（第七板块，桌面形态）：原「设置 · 外置插件」页整体迁出，作为独立模块页面渲染
+import ConfigPluginsSection from "./components/config/ConfigPluginsSection.vue";
+// 容器（Docker 网关托管）专属板块：这些视图只在 capabilities 下发对应 module key 时才会被
 // seen()/on() 命中，桌面形态左栏根本没有入口 ⇒ 分支常驻模板里也不会被挂载、不会发请求
 import ContainerOverviewView from "./views/container/ContainerOverview.vue";
 import InsightsUsageView from "./views/insights/InsightsUsageView.vue";
@@ -584,6 +586,10 @@ onMounted(() => {
   usageData.startDayWatcher(); // 跨天换日守护：过 0 点自动把「今日/本月」口径的数据换到新一天
   app.refreshUpdateStatus(); // 启动拉一次更新状态，维护设置齿轮红点
   app.refreshPlugins(); // 外置插件清单：侧栏入口据此显隐（无插件时为空数组）
+  // 插件宿主在主进程 setImmediate 后台恢复启用，首轮清单可能早于宿主拉起完成：
+  // 侧栏「外置插件」卡片要显示真实运行数，稍后再对齐一次
+  const pluginBootTimer = window.setTimeout(() => { void app.refreshPlugins(); }, 3000);
+  dispose.push(() => window.clearTimeout(pluginBootTimer));
   // 更新事件全局唯一监听：focus-update 打开设置弹窗 · 检查更新并自增信号（滚动高亮由
   // ConfigUpdateSection 据 configFocusUpdate 执行）；state 回流顺带维护红点（浏览器预览无桥接返回 undefined）
   const offFocusUpdate = api.onUpdateEvent((e) => {
@@ -793,12 +799,22 @@ const pageValid = computed(
         <LocalgwNetProxyView v-if="seen('localgw', 'netproxy')" v-show="on('localgw', 'netproxy')" :class="{ 'page-anim': on('localgw', 'netproxy') }" />
         <LocalgwLogView v-if="seen('localgw', 'log')" v-show="on('localgw', 'log')" :class="{ 'page-anim': on('localgw', 'log') }" />
         <LocalgwAccessView v-if="seen('localgw', 'access')" v-show="on('localgw', 'access')" :class="{ 'page-anim': on('localgw', 'access') }" />
-        <!-- 容器专属三板块（服务总览 / 用量中心 / 外置插件）：数据全部来自容器管理面 REST 与 localgw_* RPC，
+        <!-- 外置插件（第七板块）：桌面渲染完整的插件管理页（原设置弹窗「外置插件」页迁出）；
+             容器形态 capabilities 仍含 plugins，由下方 PluginsView 走管理面 REST 渲染 -->
+        <div
+          v-if="!webMode && (seen('plugins', 'list') || seen('plugins', 'market') || seen('plugins', 'installed') || seen('plugins', 'history') || seen('plugins', 'guide'))"
+          v-show="on('plugins', 'list') || on('plugins', 'market') || on('plugins', 'installed') || on('plugins', 'history') || on('plugins', 'guide')"
+          class="page cfg-body plugins-page"
+          :class="{ 'page-anim': on('plugins', 'list') || on('plugins', 'market') || on('plugins', 'installed') || on('plugins', 'history') || on('plugins', 'guide') }"
+        >
+          <ConfigPluginsSection :page="app.activePage" />
+        </div>
+        <!-- 容器专属两板块（服务总览 / 用量中心）与外置插件容器版：数据全部来自容器管理面 REST 与 localgw_* RPC，
              桌面形态拿不到 capabilities ⇒ 这些分支永远 false ⇒ 一行都不挂载 -->
         <ContainerOverviewView v-if="seen('container', 'overview')" v-show="on('container', 'overview')" class="page" :class="{ 'page-anim': on('container', 'overview') }" />
         <InsightsUsageView v-if="seen('insights', 'usage')" v-show="on('insights', 'usage')" class="page" :class="{ 'page-anim': on('insights', 'usage') }" />
         <InsightsPricingView v-if="seen('insights', 'pricing')" v-show="on('insights', 'pricing')" class="page" :class="{ 'page-anim': on('insights', 'pricing') }" />
-        <PluginsView v-if="seen('plugins', 'list')" v-show="on('plugins', 'list')" class="page" :class="{ 'page-anim': on('plugins', 'list') }" />
+        <PluginsView v-if="webMode && seen('plugins', 'list')" v-show="on('plugins', 'list')" class="page" :class="{ 'page-anim': on('plugins', 'list') }" />
         <!-- 各模块的配置页：右上「配置」按钮切换到这里的页面（page + cfg-body 组合出页壳与留白）；
              配置页内部的二级子板块 tab 由各 section 自己渲染 -->
         <div v-if="seen('skills', 'config')" v-show="on('skills', 'config')" class="page cfg-body" :class="{ 'page-anim': on('skills', 'config') }">

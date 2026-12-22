@@ -1,3 +1,45 @@
+# v2.13.0 更新说明
+
+> 外置插件从「设置」迁出为左栏第七板块（插件管理 / 插件市场 / 已安装 / 操作历史 / 说明）；新增本地自制 Magpie / OpenCode 脚本包安装（文件夹或 zip / tgz）、脚本插件详情与配置弹窗；为脚本宿主注入出网代理引导并解决并发操作被拒；修复开发模式启动语法错误。需配合 `AgentHub_skill` v0.3.1 使用。覆盖安装即可，配置与数据无需迁移。
+
+## 新增（外置插件 · 第七板块）
+
+- **独立板块**：原「设置 · 外置插件」页迁出为左栏第七板块「外置插件」，默认排在「本地网关」下方；桌面形态渲染完整插件管理页（`ConfigPluginsSection`），容器形态仍走管理面 REST 的 `PluginsView`。
+- **五个页面**：顶栏 PageTabs 切换 插件管理 / 插件市场 / 已安装 / 操作历史 / 说明；插件市场由弹窗改为嵌入式页面（`PluginMarketSection` 支持 `embedded` 与受控 `tab`，切页保活）。
+- **配置与迁移**：`moduleOrder` 默认插入 `plugins` 并紧随 `localgw`（`MODULE_ORDER_ANCHORS`），六板块默认指纹纳入 `LEGACY_MODULE_ORDERS` 自动迁移；新增 `modules.plugins.enabled` 开关；网关 `FRAMEWORK_WHITELIST` / `FRAMEWORK_MODULE_KEYS` 同步支持容器启停与排序。
+- **侧栏与设置**：侧栏新增第七板块卡片（已装 / 运行中 / 计划数与概况清单来自 `app.plugins`，启动后 3 秒补拉对齐宿主就绪），七卡紧凑布局；设置移除「外置插件」页签，「通用 → 模块顺序」支持七板块；无「配置」页的板块不再显示「配置」按钮；各入口引导文案改为左栏「外置插件」。
+
+## 新增（本地自制脚本包安装）
+
+- **插件市场 · 自定义安装**：弹窗分「远程来源」（`magpie:` / npm / `github:`）与「本地自制插件」两栏；本地可选文件夹或 `.zip / .tgz` 压缩包，经新 IPC `script_plugin_install_local` 校验后写入宿主 `script-packages` 与 `opencode-packages.json`，重启脚本宿主并确认加载；同包名可更新版本，失败时回滚登记并恢复宿主状态。`script_plugin_pick_local` 提供本机文件 / 文件夹选择对话框。
+- **`electron/backend/extensions/script-local.cjs`**：校验 `package.json` / 入口导出 / 依赖；限制 4096 文件、128MB 解包、32MB 压缩包；不执行 npm 生命周期脚本、不跟随符号链接、拒绝路径穿越；依赖须随包自带 `node_modules`。
+- **操作历史**：新增「本地脚本包安装」「本地脚本包更新」操作记录。
+
+## 新增（插件说明页 · PluginDevGuide）
+
+- 外置插件「说明」页：快速结论、支持矩阵、脚本插件定位、`package.json` 与打包、入口与导出形态、钩子契约、最小可用示例、AgentHub 原生插件 schema2、不可直接安装的格式、排错手册；支持一键跳转到管理 / 市场 / 已安装 / 历史。
+
+## 新增（插件详情与配置）
+
+- 脚本插件与内置插件的「详情」弹窗（版本、发布者、来源、运行态、描述与安装信息）及脚本渠道配置弹窗；市场卡片与已安装条目均可进入。
+
+## 优化（插件宿主稳定性与网络）
+
+- **脚本宿主出网代理引导**（`script-proxy-bootstrap.cjs`）：主进程探测插件更新器记住的代理或环境变量代理（仅 http/https 且 TCP 可达），经 `--require` 注入脚本宿主；宿主市场白名单域名与 worker 的全部 http(s) 请求改走 ProxyAgent，代理失败回落原始 `fetch`。修复 Electron 自带 Node 不认 `NODE_USE_ENV_PROXY`、宿主最小权限环境无代理变量导致目录拉取 / 安装挂起、第三方渠道上游请求不可达的问题。
+- **插件操作 FIFO 排队**：同一插件的管理操作由直接拒绝改为按提交顺序排队（`installGate` + 按插件 id 的队列），首次打开插件市场时已装列表与脚本目录并发请求不再报「插件管理操作正在进行」。
+- **启动状态与匹配**：`PluginInfo` 增加 `starting`（启动 / 握手态）与 `loadFailures`（渠道加载失败）；侧栏与插件页自动补拉至就绪。
+- **脚本包安装 RPC 超时**：300 秒 → 660 秒（宿主下载总预算 10 分钟，留出余量，避免还在下载就被判超时回滚）。
+
+## 修复
+
+- **开发模式启动语法错误**：`ProfileView.vue` 脚本内用 `\x3c!--` 替代字面量 `<!--`，避开 Vite 4 依赖预扫描把 `.vue` 中 HTML 注释整段替换后吞掉后续代码的问题（运行时取值不变）。
+- **图标补全**：`phosphor-used.css` 补充 `book-open-text / compass / file-zip / prohibit / sign-in / table / wrench`，覆盖新页面所用图标。
+- **文档与门禁**：同步更新 `gateway/README.md`、`deploy/remote-access.md`、`deploy/caddy/Caddyfile` 中漂移的行号引用与旧表述；`doc-anchors-check.cjs` 关键字表同步 `gateway/src/index.cjs:1145`；`gw-gates.cjs` T4 白名单登记 `script_plugin_install_local`、`script_plugin_pick_local`（桌面专属）。
+
+## 验证口径
+
+- `npm run build`（vue-tsc + vite）通过；`modules-mount-check`（7 个桌面板块 / 58 页与挂载一一对应）、`doc-anchors-check --self-test` + 扫描、`gw-gates`、`gateway-closure-check`、`gateway-deps-purity`、`gateway-headless-smoke` 通过。
+
 # v2.12.1 更新说明
 
 > 修复设置 / 免责声明 / 插件市场三个弹窗的尺寸与滚动：`el-dialog` 开启 `append-to-body` 后被 Teleport 到 body，scoped 规则命不中弹窗本体，现已改为非 scoped 全局样式；同时打磨 v2.12.0 插件市场页（键盘导航与 ARIA、引导状态记忆、星标/安装量、已安装分区、竞态防护）。无需更新插件，覆盖安装即可，配置与数据无需迁移。

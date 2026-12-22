@@ -8,17 +8,18 @@
  *    此注释为版权与授权声明，禁止删除。
  * ============================================================
  */
-// 全局类型与常量：六大模块 / 子页面 / 应用配置 / 技能仓库数据结构
+// 全局类型与常量：七大模块 / 子页面 / 应用配置 / 技能仓库数据结构
 // MODULES 是左栏导航的唯一事实源，App.vue 据此装配各模块视图组件
 //
 // 板块分成两拨，这一点必须写在类型上而不是靠注释自觉：
-//  · DesktopModuleKey —— 桌面与容器都有的六个，用户可关（config.modules 的那份开关）；
-//  · WebModuleKey    —— **只有容器（Docker 网关托管）才有**的板块：服务总览 / 用量中心 / 插件。
+//  · DesktopModuleKey —— 桌面与容器都有的七个（含第七板块「外置插件」），用户可关（config.modules 的那份开关）；
+//  · WebModuleKey    —— **只有容器（Docker 网关托管）才有**的板块：服务总览 / 用量中心。
 //    它们同样声明在 MODULES 里（这样 App.vue 能按同一套 seen/on 分支挂载它们），但 stores/app.ts
-//    的 orderedModules 在探不到 capabilities 时**一律不渲染**它们，于是桌面左栏一个字都不变。
-//    而它们不进 config.modules：容器里板块显隐的唯一依据是 capabilities，写进配置会变成两份说法。
-export type WebModuleKey = "container" | "insights" | "plugins";
-export type DesktopModuleKey = "skills" | "sync" | "proxy" | "memory" | "prompts" | "localgw";
+//    的 orderedModules 在探不到 capabilities 时**一律不渲染**它们，于是桌面左栏不会出现这两个板块。
+//    「外置插件」原先也是 WebModuleKey，迁到桌面第七板块后改为 DesktopModuleKey：
+//    容器 capabilities 仍下发 plugins，容器形态照常显示（渲染 PluginsView）。
+export type WebModuleKey = "container" | "insights";
+export type DesktopModuleKey = "skills" | "sync" | "proxy" | "memory" | "prompts" | "localgw" | "plugins";
 export type ModuleKey = DesktopModuleKey | WebModuleKey;
 export type Theme = "dark" | "light";
 
@@ -271,7 +272,7 @@ export type WebDavEvent = { event: "webdav"; stage: string; detail: string; pct?
 
 // ===== 全局设置弹窗：左下角设置按钮打开的模块（弹窗左列按钮切换） =====
 
-export type SettingsTab = "general" | "pet" | "webdav" | "data" | "models" | "timing" | "feedback" | "update" | "plugins";
+export type SettingsTab = "general" | "pet" | "webdav" | "data" | "models" | "timing" | "feedback" | "update";
 
 export const SETTINGS_TABS: { key: SettingsTab; name: string; icon: string; desc: string }[] = [
   { key: "general", name: "通用", icon: "ph-sliders-horizontal", desc: "" },
@@ -309,7 +310,7 @@ export interface AppConfig {
       关闭后恢复系统指针，业务逻辑不受影响 */
   fxCursor: boolean;
   moduleOrder: ModuleKey[];
-  /** 四大板块启用开关（issue #91）：关闭后左上角置灰不可点、后台完全不运行；
+  /** 桌面板块启用开关（issue #91）：关闭后左上角置灰不可点、后台完全不运行；
       唯一写入口是 module_toggle IPC，这里的值只作展示同步。
       ⚠️ 只覆盖桌面板块：Web 专属板块的显隐唯一依据是 capabilities.modules，
       再给它存一份 enabled 等于造出第二个真相来源（改一边不改另一边就是 bug）。 */
@@ -1795,10 +1796,10 @@ export interface UpdateEvent extends UpdateStatus {
   event: "state" | "focus-update" | "usage-local-synced" | "usage-synced";
 }
 
-/** 六大模块 → 子页面映射（内置顺序即默认导航顺序，可在「设置 · 通用」中调整）
- *  **内置顺序（产品定义，勿随意改动）**：用量统计 → 记忆中枢 → 提示词库 → 号池管家 → 本地网关 → 技能仓库。
- *  这是「数据 → 记忆 → 提示词 → 账号 → 对外接口 → 技能资产」的使用链路顺序：
- *  先看用量，再看记忆与提示词，然后管号池，最后把号池包成对外网关，技能仓库收尾。
+/** 七大模块 → 子页面映射（内置顺序即默认导航顺序，可在「设置 · 通用」中调整）
+ *  **内置顺序（产品定义，勿随意改动）**：用量统计 → 记忆中枢 → 提示词库 → 号池管家 → 本地网关 → 外置插件 → 技能仓库。
+ *  这是「数据 → 记忆 → 提示词 → 账号 → 对外接口 → 插件扩展 → 技能资产」的使用链路顺序：
+ *  先看用量，再看记忆与提示词，然后管号池，把号池包成对外网关，外置插件扩展能力，技能仓库收尾。
  *  改动这里会同时改变 electron/backend/config.cjs 的默认 moduleOrder 语义（那边有一次性迁移指纹）。
  *  skills 的 skill-detail 为技能详情页：从技能库点卡片进入，不在横条菜单中展示；
  *  各模块的「配置」是隐藏页面（id=config，不走横条菜单），由横条右侧「配置」按钮切换 */
@@ -1894,6 +1895,20 @@ export const MODULES: ModuleDef[] = [
     ],
   },
   {
+    // 外置插件（原「设置 · 外置插件」页迁出为第七板块）：桌面渲染 ConfigPluginsSection（导入 / 启停 / 插件市场），
+    // 默认顺序排在「本地网关」下方；容器 capabilities 仍含 plugins ⇒ 容器形态照常渲染 PluginsView。
+    key: "plugins",
+    name: "外置插件",
+    // 五个页面共用 ConfigPluginsSection：顶栏 PageTabs 负责切换，容器形态只保留「插件管理」（PluginsView）。
+    pages: [
+      { id: "list", name: "插件管理" },
+      { id: "market", name: "插件市场" },
+      { id: "installed", name: "已安装" },
+      { id: "history", name: "操作历史" },
+      { id: "guide", name: "说明" },
+    ],
+  },
+  {
     key: "skills",
     name: "技能仓库",
     pages: [
@@ -1908,8 +1923,8 @@ export const MODULES: ModuleDef[] = [
     ],
   },
   {
-    // ── 以下三个板块只在容器（Docker 网关托管）形态渲染：webOnly + 后端 capabilities 下发 ──
-    // 桌面形态探不到 capabilities ⇒ orderedModules 直接滤掉 ⇒ 桌面左栏与今天逐字相同。
+    // ── 以下两个板块只在容器（Docker 网关托管）形态渲染：webOnly + 后端 capabilities 下发 ──
+    // 桌面形态探不到 capabilities ⇒ orderedModules 直接滤掉 ⇒ 桌面左栏只含七大桌面板块。
     // 顺序也有讲究：capabilities.modules 里 container 在最前，容器登录后第一屏就是它。
     key: "container",
     name: "服务总览",
@@ -1927,15 +1942,6 @@ export const MODULES: ModuleDef[] = [
       { id: "usage", name: "用量与成本" },
       { id: "pricing", name: "单价表" },
     ],
-  },
-  {
-    // 容器里插件的唯一入口：后端 /api/plugins* 十条路由早就齐了（install/toggle/authorize/
-    // update check·apply·status/feed get·put），此前前端一处都没接（桌面那个面板在 Web 形态
-    // 是 v-if="!webMode" 整块不渲染），于是"能装"这件事对用户完全不可见。
-    key: "plugins",
-    name: "外置插件",
-    webOnly: true,
-    pages: [{ id: "list", name: "插件管理" }],
   },
 ];
 

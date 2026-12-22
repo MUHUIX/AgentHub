@@ -18,10 +18,12 @@
 const { spawn } = require("node:child_process");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
+const net = require("node:net");
 const path = require("node:path");
 const config = require("./config.cjs");
 const extensionManifest = require("./extensions/manifest.cjs");
 const extensionPackage = require("./extensions/package.cjs");
+const scriptLocal = require("./extensions/script-local.cjs");
 const { StdioTransport } = require("./extensions/stdio-transport.cjs");
 const { loadTrustStore } = require("./extensions/trust.cjs");
 const { officialTrustStore, keyFingerprint } = require("./extensions/official-keys.cjs");
@@ -58,13 +60,42 @@ let state = null; // { plugins: { id: { enabled, secret, token } } }
 let installing = false;
 const procs = new Map(); // id -> { child, starting, stopping, restarts, lastError }
 const windows = new Map(); // id -> BrowserWindow
-const pluginOperations = new Set();
 let nextGeneration = 0;
 
-async function pluginOperation(id, operation) {
-  if (installing || pluginOperations.has(id)) return { ok: false, message: "插件管理操作正在进行，请稍后重试" };
-  pluginOperations.add(id);
-  try { return await operation(); } finally { pluginOperations.delete(id); }
+/** 同一个插件的管理操作按提交顺序排队（不再直接拒绝）：首次打开插件市场时
+ *  「已装列表」与「脚本目录」会并发发出，两边都要过 OpenCode 脚本宿主的控制面 ——
+ *  旧实现一撞就回「插件管理操作正在进行，请稍后重试」，用户点一下重试又好了。
+ *  这里改为按插件 id 串成 FIFO，等待前一个操作收尾后继续执行。 */
+const operationQueues = new Map(); // plugin id -> 队尾 promise（永不 reject）
+function createGate() {
+  let busy = false;
+  const waiters = [];
+  return {
+    acquire() {
+      if (!busy) { busy = true; return Promise.resolve(); }
+      return new Promise(resolve => waiters.push(resolve));
+    },
+    release() {
+      const next = waiters.shift();
+      if (next) next();
+      else busy = false;
+    },
+  };
+}
+/** 插件 zip 安装与任意插件操作互斥（安装会读改写 plugins.json 并唤醒/停止进程）：
+ *  旧实现用 `installing` 直接拒绝后来的操作，现在改为排队等待，避免并发请求被平白打断。 */
+const installGate = createGate();
+
+function pluginOperation(id, operation) {
+  const previous = operationQueues.get(id) || Promise.resolve();
+  const task = previous.catch(() => {}).then(async () => {
+    await installGate.acquire();
+    try { return await operation(); } finally { installGate.release(); }
+  });
+  const tail = task.catch(() => {});
+  operationQueues.set(id, tail);
+  tail.then(() => { if (operationQueues.get(id) === tail) operationQueues.delete(id); });
+  return task;
 }
 
 // 内置官方公钥 + 本地信任库。本地可以用同一个 keyId 声明撤销或有效期，
@@ -435,7 +466,7 @@ function list() {
     if (item.invalid) {
       return {
         id: item.id, name: item.id, version: "", installed: false, invalid: true,
-        reason: item.reason, enabled: false, running: false, compatible: false,
+        reason: item.reason, enabled: false, running: false, starting: false, compatible: false,
         compatReason: item.reason, lastError: "", ui: null, sidebar: null,
         bridgeKinds: [], embed: false,
       };
@@ -454,6 +485,7 @@ function list() {
       reason: "",
       enabled: !!st.enabled,
       running: isRunning(m.id),
+      starting: !!p?.starting,
       compatible: !reason,
       compatReason: reason,
       lastError: p ? p.lastError : "",
@@ -672,6 +704,56 @@ async function start(id) {
   }
 }
 
+/** 脚本宿主下载/目录请求的出网代理：优先复用插件更新器记住的最近可用代理（plugin-update.json），
+ *  其次系统代理环境变量。Electron 自带 Node 不认 NODE_USE_ENV_PROXY，且宿主按最小权限环境启动
+ *  不透传代理；这里探测到可用代理后经 `--require` 引导只把市场下载白名单域名改走代理。
+ *  只接受 http(s) 代理，且必须先 TCP 探测可达 —— 不把不可用的代理传给宿主。 */
+const SCRIPT_PROXY_ENV_KEYS = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"];
+function normalizeProxy(value) {
+  const text = String(value || "").trim().replace(/\/+$/, "");
+  return /^https?:\/\/[^\s/]+$/i.test(text) ? text : "";
+}
+function probeProxy(rule, timeoutMs = 500) {
+  return new Promise((resolve) => {
+    let url;
+    try { url = new URL(rule); } catch { resolve(false); return; }
+    const port = Number(url.port) || (url.protocol === "https:" ? 443 : 80);
+    const socket = net.connect({ host: url.hostname, port });
+    let done = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      socket.destroy();
+      resolve(ok);
+    };
+    socket.setTimeout(timeoutMs);
+    socket.once("connect", () => finish(true));
+    socket.once("timeout", () => finish(false));
+    socket.once("error", () => finish(false));
+  });
+}
+async function scriptHostLaunchOptions(m) {
+  if (!m?.capabilities?.includes("ai.opencode-host@1")) return {};
+  const candidates = [];
+  try {
+    const saved = JSON.parse(fs.readFileSync(path.join(config.dataDir(), "plugin-update.json"), "utf8"));
+    const remembered = normalizeProxy(saved && saved.lastGoodProxy);
+    if (remembered) candidates.push(remembered);
+  } catch { /* 没有更新器状态时只看环境变量 */ }
+  for (const key of SCRIPT_PROXY_ENV_KEYS) {
+    const value = normalizeProxy(process.env[key]);
+    if (value && !candidates.includes(value)) candidates.push(value);
+  }
+  for (const rule of candidates) {
+    if (!(await probeProxy(rule))) continue;
+    return {
+      nodeArgs: ["--require", path.join(__dirname, "extensions", "script-proxy-bootstrap.cjs")],
+      extraEnv: { AGENTHUB_SCRIPT_PROXY: rule },
+    };
+  }
+  return {};
+}
+
 async function startExtension(item) {
   const m = item.manifest, st = pluginState(m.id);
   if (pruneAuthorization(m, st)) writeState();
@@ -691,9 +773,12 @@ async function startExtension(item) {
   clearTimeout(previous?.restartTimer);
   if (previous?.transport) await previous.transport.stop();
   if (p.stopping || procs.get(m.id) !== p) { p.starting = false; return { ok: false, message: "已取消启动" }; }
+  const launch = await scriptHostLaunchOptions(m);
   const transport = p.transport = new StdioTransport({
     directory: item.dir, dataDir: dataDir(m.id), privateStoreKey: privateStoreKeyOf(m), generation,
     verification: extensionVerification(), killTree,
+    nodeArgs: launch.nodeArgs || [],
+    extraEnv: launch.extraEnv || {},
     bindSession: (peer, identity) => ctx?.bindExtensionSession?.(peer, identity, m) || (() => {}),
     onExit: event => {
       if (procs.get(m.id) !== p || p.transport !== transport || event.generation !== generation) return;
@@ -780,6 +865,78 @@ function providerSessions() {
   return snapshotView();
 }
 
+/** 本地自制脚本包安装：签名宿主只开放 npm / magpie / GitHub 来源；本地目录、zip、tgz
+ *  由主程序按宿主登记格式落盘为 script-packages 条目，再经宿主正常启动流程验证加载。
+ *  失败时恢复登记文件并重启旧宿主；不执行包内脚本，不跟随符号链接。 */
+async function installLocalScriptPackage(id, payload, { restoreRegistry } = {}) {
+  const data = dataDir(id);
+  const registryPath = path.join(data, "opencode-packages.json");
+  let staged = null;
+  let stagedName = "";
+  let committedDir = "";
+  let registryTouched = false;
+  let wasEnabled = false;
+  try {
+    if (typeof payload?.path !== "string" || !payload.path.trim()) {
+      return { ok: false, message: "请先选择本地插件文件夹或压缩包" };
+    }
+    staged = await scriptLocal.stageLocalPackage({ sourcePath: payload.path, dataDir: data, providers: payload.providers });
+    stagedName = staged.name;
+    const registry = scriptLocal.readRegistry(registryPath);
+    const existing = registry.packages.find(item => item && item.name === staged.name) || null;
+    if (existing && existing.version === staged.version && existing.sha256 === staged.sha256) {
+      scriptLocal.cleanupStage(staged.stageDir);
+      staged = null;
+      return { ok: false, message: "该本地插件的当前版本与内容已安装，无需重复安装" };
+    }
+    if (!existing && registry.packages.length >= 64) throw new Error("脚本包数量已达 64 个上限，请先卸载一个");
+    wasEnabled = !!readState().plugins[id]?.enabled;
+    if (wasEnabled) await stop(id);
+    const committed = scriptLocal.commitLocalPackage({ staged, registry, existing, sourcePath: payload.path });
+    committedDir = committed.destDir;
+    staged = null;
+    scriptLocal.writeRegistry(registryPath, registry);
+    registryTouched = true;
+    if (!wasEnabled) return { ok: true, updated: !!existing, package: committed.pkg };
+    pluginState(id).enabled = true;
+    writeState();
+    const restarted = await start(id);
+    if (!restarted.ok) throw new Error(restarted.message || "脚本宿主重启失败");
+    let installed = null;
+    try {
+      const live = procs.get(id);
+      const state = await live?.transport?.session?.manageScriptHost({ method: "list", payload: {} });
+      installed = (state?.packages || []).find(item => item.name === stagedName || item.id === committed.pkg.id) || null;
+    } catch { installed = null; }
+    if (installed && (installed.enabled === false || installed.runtimeLoaded === true)) {
+      if (committed.previousDir && path.resolve(committed.previousDir) !== path.resolve(committed.destDir)) {
+        try { fs.rmSync(committed.previousDir, { recursive: true, force: true }); } catch { /* 旧版本目录清理失败不影响安装结果 */ }
+      }
+      return { ok: true, updated: !!existing, package: installed };
+    }
+    throw new Error("脚本包已登记但宿主未能加载它；请检查 package.json 入口、依赖与包名");
+  } catch (error) {
+    if (staged) { scriptLocal.cleanupStage(staged.stageDir); staged = null; }
+    if (committedDir) {
+      try { fs.rmSync(committedDir, { recursive: true, force: true }); } catch { /* 失败目录清理失败不覆盖原始错误 */ }
+      committedDir = "";
+    }
+    let rolledBack = false;
+    if (registryTouched && typeof restoreRegistry === "function") {
+      if (wasEnabled) { pluginState(id).enabled = true; writeState(); }
+      rolledBack = await restoreRegistry();
+    } else if (wasEnabled) {
+      pluginState(id).enabled = true;
+      writeState();
+      try { rolledBack = (await start(id)).ok; } catch { rolledBack = false; }
+    } else {
+      rolledBack = true;
+    }
+    return { ok: false, message: "本地自制插件安装失败：" + String(error?.message || error).slice(0, 500), rolledBack,
+      ...(rolledBack ? { warning: "已恢复安装前的脚本包登记与宿主状态。" } : { warning: "安装失败且宿主恢复未完成，请重启 AgentHub 检查。" }) };
+  }
+}
+
 /** Signed script-host package manager entry. Package operations are control
  * plane calls and remain separate from provider execution and account grants. */
 async function manageScriptHost(id, method, payload = {}) {
@@ -790,7 +947,7 @@ async function manageScriptHost(id, method, payload = {}) {
     return { ok: false, message: "OpenCode 脚本宿主未安装或不可用" };
   }
   if (!extensionAuthorized(item.manifest, pluginState(id))) return { ok: false, message: "请先授权 OpenCode 脚本宿主" };
-  if (!["catalog", "list", "install", "uninstall", "setEnabled", "auth"].includes(method)) {
+  if (!["catalog", "list", "install", "installLocal", "uninstall", "setEnabled", "auth"].includes(method)) {
     return { ok: false, message: "Unknown script host operation" };
   }
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
@@ -800,7 +957,7 @@ async function manageScriptHost(id, method, payload = {}) {
     return { ok: false, message: readState().plugins[id]?.enabled ? "OpenCode 脚本宿主正在启动或尚未就绪，请稍后重试" : "请先启用 OpenCode 脚本宿主" };
   }
   const registryPath = path.join(dataDir(id), "opencode-packages.json");
-  const mutating = ["install", "uninstall", "setEnabled"].includes(method);
+  const mutating = ["install", "installLocal", "uninstall", "setEnabled"].includes(method);
   const restoreRegistry = async () => {
     if (!mutating) return false;
     let rolledBack = false;
@@ -830,9 +987,13 @@ async function manageScriptHost(id, method, payload = {}) {
           previousRegistry = fs.readFileSync(registryPath);
         } catch (error) { if (error.code !== "ENOENT") return { ok: false, message: "无法备份脚本包登记文件，已取消操作" }; }
       }
-      // 安装/卸载要下载与解包依赖，给 5 分钟余量；其余控制面 60s。
+      // 安装/卸载要下载与解包依赖：宿主内部下载总预算 10 分钟，RPC 超时要留出余量，
+      // 否则宿主还在下载，这边已先判超时并回滚（旧值 5 分钟短于宿主自身预算）。
+      if (method === "installLocal") {
+        return await installLocalScriptPackage(id, payload, { restoreRegistry });
+      }
       const result = await p.transport.session.manageScriptHost({ method, payload },
-        { timeoutMs: method === "install" || method === "uninstall" ? 300000 : 60000 });
+        { timeoutMs: method === "install" || method === "uninstall" ? 660000 : 60000 });
       const retryFailedPackage = method === "setEnabled" && payload?.enabled === true && payload?.retry === true;
       if (!result.ok || (result.unchanged && !retryFailedPackage) || !mutating) return result;
       const wasEnabled = !!readState().plugins[id]?.enabled;
@@ -963,14 +1124,14 @@ async function renameRetry(from, to, tries = 5) {
 }
 
 async function install(zipPath) {
-  if (installing || pluginOperations.size) return { ok: false, message: "插件管理操作正在进行" };
-  ensureClean();
-  installing = true;
+  await installGate.acquire();
   let stage;
   let hadOld = false;
   let transaction, installedId, wasRunning = false;
   const restoreState = (id, enabled) => { pluginState(id).enabled = enabled; writeState(); };
   try {
+    ensureClean();
+    installing = true;
     recoverActivation(pluginsRoot(), restoreState);
     const size = fs.statSync(zipPath).size;
     if (size > MAX_ZIP_BYTES) return { ok: false, message: "插件包超过 200MB" };
@@ -1064,6 +1225,7 @@ async function install(zipPath) {
     return { ok: false, message: String((e && e.message) || e) };
   } finally {
     installing = false;
+    installGate.release();
     if (stage) { try { fs.rmSync(stage, { recursive: true, force: true }); } catch { /* 忽略 */ } }
   }
 }

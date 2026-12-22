@@ -393,6 +393,8 @@ const ALLOWED_COMMANDS = new Set([
   "script_plugin_catalog",
   "script_plugin_list",
   "script_plugin_install",
+  "script_plugin_install_local",
+  "script_plugin_pick_local",
   "script_plugin_uninstall",
   "script_plugin_set_enabled",
   "script_plugin_auth",

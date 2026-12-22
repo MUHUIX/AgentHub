@@ -79,6 +79,9 @@
 .ph.ph-book-open:before {
   content: "\e0e6";
 }
+.ph.ph-book-open-text:before {
+  content: "\e8f2";
+}
 .ph.ph-bookmark-simple:before {
   content: "\e0ea";
 }
@@ -175,6 +178,9 @@
 .ph.ph-command:before {
   content: "\e1c4";
 }
+.ph.ph-compass:before {
+  content: "\e1c8";
+}
 .ph.ph-copy:before {
   content: "\e1ca";
 }
@@ -228,6 +234,9 @@
 }
 .ph.ph-file-x:before {
   content: "\e23c";
+}
+.ph.ph-file-zip:before {
+  content: "\e958";
 }
 .ph.ph-fingerprint:before {
   content: "\e23e";
@@ -385,6 +394,9 @@
 .ph.ph-plus-circle:before {
   content: "\e3d6";
 }
+.ph.ph-prohibit:before {
+  content: "\e3de";
+}
 .ph.ph-push-pin:before {
   content: "\e3e2";
 }
@@ -424,6 +436,9 @@
 .ph.ph-shield-warning:before {
   content: "\e412";
 }
+.ph.ph-sign-in:before {
+  content: "\e428";
+}
 .ph.ph-sliders:before {
   content: "\e432";
 }
@@ -453,6 +468,9 @@
 }
 .ph.ph-sun:before {
   content: "\e472";
+}
+.ph.ph-table:before {
+  content: "\e476";
 }
 .ph.ph-terminal-window:before {
   content: "\eae8";
@@ -489,6 +507,9 @@
 }
 .ph.ph-warning-octagon:before {
   content: "\e4e4";
+}
+.ph.ph-wrench:before {
+  content: "\e5d4";
 }
 .ph.ph-x:before {
   content: "\e4f6";

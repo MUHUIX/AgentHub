@@ -77,7 +77,7 @@ function parseMounts(src) {
 
 // 容器专属板块（与 src/types/index.ts 里 webOnly:true 的那几块一一对应）。
 // 声明在使用之前——const 有暂时性死区，放在下面那一段里引用会直接 ReferenceError。
-const WEB_ONLY = ["container", "insights", "plugins"];
+const WEB_ONLY = ["container", "insights"];
 
 const modules = parseModules(typesSrc);
 const mounts = parseMounts(appSrc);
@@ -88,10 +88,11 @@ for (const m of modules) for (const p of m.pages) declared.add(`${m.key}/${p}`);
 // 各模块的隐藏配置页：`id=config` 刻意不进 MODULES（见数组上方注释「配置是隐藏页面，
 // 由横条右侧「配置」按钮切换」），而 App.vue 的 pageValid 明确放行 activePage==="config"。
 // 两侧本就不是一一对应 —— 把它算成"不一致"是检查器自己的假红，第 3 次了，写死在这里。
-// ⚠️ 只给**桌面板块**补这条：配置页要能打开，取决于该板块在 App.vue 有没有那个隐藏分支，
-// 而容器专属三块（服务总览 / 用量中心 / 插件）本来就没有配置页 —— 给它们补 config
-// 等于凭空发明一个不存在的入口，那才是真错。
-for (const m of modules) if (!WEB_ONLY.includes(m.key)) declared.add(`${m.key}/config`);
+// ⚠️ 只给**有隐藏配置页的桌面板块**补这条：配置页要能打开，取决于该板块在 App.vue 有没有那个隐藏分支；
+// 容器专属两块（服务总览 / 用量中心）本来就没有配置页，外置插件（第七板块）也是单页管理没有配置页 ——
+// 给它们补 config 等于凭空发明一个不存在的入口，那才是真错。
+const NO_CONFIG_PAGES = new Set([...WEB_ONLY, "plugins"]);
+for (const m of modules) if (!NO_CONFIG_PAGES.has(m.key)) declared.add(`${m.key}/config`);
 
 let bad = 0;
 console.log(`MODULES 声明 ${declared.size} 页；App.vue 挂载块 ${mounts.size} 处`);
@@ -101,15 +102,15 @@ for (const d of [...declared].sort()) {
 for (const mt of [...mounts].sort()) {
   if (!declared.has(mt)) { console.error(`❌ ${mt}：App.vue 挂了，MODULES 里却没声明 ⇒ pageValid 判假，会与「页面不存在」兜底卡同屏`); bad++; }
 }
-// 桌面板块数量是"桌面不变"的一条硬护栏：容器专属板块必须带 webOnly 且只有三个
+// 桌面板块数量是左栏结构的硬护栏：容器专属板块必须带 webOnly 且只有两块，桌面板块为七块（含外置插件）
 const webOnlyDeclared = modules.filter((m) => WEB_ONLY.includes(m.key)).map((m) => m.key).sort();
 if (webOnlyDeclared.join(",") !== [...WEB_ONLY].sort().join(",")) {
   console.error(`❌ Web 专属板块集合不符：期望 ${WEB_ONLY.join(",")}，实得 ${webOnlyDeclared.join(",")}`);
   bad++;
 }
 const desktopKeys = modules.filter((m) => !WEB_ONLY.includes(m.key)).map((m) => m.key);
-if (desktopKeys.length !== 6) {
-  console.error(`❌ 桌面板块必须是 6 个（左栏逐字不变的判据），实得 ${desktopKeys.length}：${desktopKeys.join(",")}`);
+if (desktopKeys.length !== 7) {
+  console.error(`❌ 桌面板块必须是 7 个（含第七板块外置插件），实得 ${desktopKeys.length}：${desktopKeys.join(",")}`);
   bad++;
 }
 console.log(`桌面板块 ${desktopKeys.length} 个：${desktopKeys.join(" / ")}`);

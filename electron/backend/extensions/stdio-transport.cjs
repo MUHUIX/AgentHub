@@ -38,8 +38,8 @@ function pluginEnvironment({ id, dataDir, privateStoreKey, electron = !!process.
 }
 
 class StdioTransport {
-  constructor({ directory, dataDir, privateStoreKey, generation, verification, killTree, bindSession = () => () => {}, onExit = () => {}, executable = process.execPath }) {
-    Object.assign(this, { directory, dataDir, privateStoreKey, generation, verification, killTree, bindSession, onExit, executable });
+  constructor({ directory, dataDir, privateStoreKey, generation, verification, killTree, bindSession = () => () => {}, onExit = () => {}, executable = process.execPath, nodeArgs = [], extraEnv = {} }) {
+    Object.assign(this, { directory, dataDir, privateStoreKey, generation, verification, killTree, bindSession, onExit, executable, nodeArgs, extraEnv });
     this.closed = false;
     this.ready = false;
     this.stopping = false;
@@ -57,9 +57,12 @@ class StdioTransport {
     if (this.closed) throw new Error("Plugin start cancelled");
     const native = this.manifest.runtime.kind === "native";
     const entry = path.join(verified.root, ...this.manifest.runtime.entry.split("/"));
-    const child = spawn(native ? entry : this.executable, native ? [] : [entry], {
+    const child = spawn(native ? entry : this.executable, native ? [] : [...this.nodeArgs, entry], {
       cwd: verified.root,
-      env: pluginEnvironment({ id: this.manifest.id, dataDir: this.dataDir, privateStoreKey: this.privateStoreKey, electron: !native && !!process.versions.electron, allowSpawn: this.manifest.permissions?.required?.includes("script.spawn") === true }),
+      env: {
+        ...pluginEnvironment({ id: this.manifest.id, dataDir: this.dataDir, privateStoreKey: this.privateStoreKey, electron: !native && !!process.versions.electron, allowSpawn: this.manifest.permissions?.required?.includes("script.spawn") === true }),
+        ...(native ? {} : this.extraEnv),
+      },
       windowsHide: true, stdio: ["pipe", "pipe", "pipe"], shell: false,
     });
     this.child = child;
