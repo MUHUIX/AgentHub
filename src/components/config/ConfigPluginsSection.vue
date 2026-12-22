@@ -812,7 +812,7 @@ onBeforeUnmount(() => {
       <template #header>
         <div class="pmd-head">
           <div class="pmd-title"><i class="ph ph-storefront" style="margin-right: 6px; color: var(--accent);"></i>插件市场</div>
-          <div class="pmd-sub">默认展示 Magpie 官方脚本插件；支持社区目录、npm / GitHub 搜索与 AgentHub 内置插件，一键安装、授权、登录与卸载。</div>
+          <div class="pmd-sub">默认展示 Magpie 插件（官方包优先排序）；支持社区目录、全部脚本源、npm / GitHub 搜索与 AgentHub 内置插件，一键安装、授权、登录与卸载。</div>
         </div>
       </template>
       <PluginMarketSection v-if="marketDialog" />
@@ -1434,27 +1434,9 @@ onBeforeUnmount(() => {
 }
 
 /* ========================================================
-   插件市场全屏弹窗
+   插件市场全屏弹窗：尺寸与高度链在文件末尾的非 scoped <style> 中
+   （el-dialog append-to-body 后节点在 body 下，scoped 规则无法命中）
    ======================================================== */
-.ps-market-dialog {
-  max-width: calc(100vw - 32px);
-  max-height: calc(100vh - 32px);
-  display: flex;
-  flex-direction: column;
-}
-.ps-market-dialog :deep(.el-dialog__header) {
-  flex: none;
-  margin-right: 0;
-}
-.ps-market-dialog :deep(.el-dialog__body) {
-  flex: 1 1 auto;
-  min-height: 0;
-  padding: 0;
-  overflow: hidden;
-  /* 让子组件 PluginMarketSection 的 flex 高度链成立，内部 .pm-body 才能正确滚动 */
-  display: flex;
-  flex-direction: column;
-}
 .pmd-head {
   display: flex;
   flex-direction: column;
@@ -1471,5 +1453,36 @@ onBeforeUnmount(() => {
   font-size: 11px;
   color: var(--text-3);
   line-height: 1.5;
+}
+</style>
+
+<style>
+/* 全局样式：用唯一弹窗类名限定作用范围。
+   el-dialog 开启 append-to-body 时根节点是 Teleport，父组件 scoped 的 data-v-* 不会落到 .el-dialog 上，
+   所以尺寸 / flex 高度链 / header / body 必须写在非 scoped 块里，否则内容会被 .el-dialog{overflow:hidden} 裁切且无法滚动。 */
+.el-dialog.ps-market-dialog {
+  max-width: calc(100vw - 32px);
+  max-height: calc(100vh - 32px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.el-dialog.ps-market-dialog .el-dialog__header {
+  flex: none;
+  margin-right: 0;
+  padding: 16px 52px 12px 20px;
+  border-bottom: 1px solid var(--line);
+}
+.el-dialog.ps-market-dialog .el-dialog__headerbtn {
+  top: 14px;
+  right: 14px;
+}
+.el-dialog.ps-market-dialog .el-dialog__body {
+  flex: 1 1 0;
+  min-height: 0;
+  padding: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
 }
 </style>

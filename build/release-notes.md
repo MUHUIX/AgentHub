@@ -1,3 +1,29 @@
+# v2.12.1 更新说明
+
+> 修复设置 / 免责声明 / 插件市场三个弹窗的尺寸与滚动：`el-dialog` 开启 `append-to-body` 后被 Teleport 到 body，scoped 规则命不中弹窗本体，现已改为非 scoped 全局样式；同时打磨 v2.12.0 插件市场页（键盘导航与 ARIA、引导状态记忆、星标/安装量、已安装分区、竞态防护）。无需更新插件，覆盖安装即可，配置与数据无需迁移。
+
+## 修复（弹窗尺寸与滚动）
+
+- **根因**：`el-dialog` 的 `append-to-body` 把 `.el-dialog` 节点 Teleport 到 body，scoped 的 `data-v-*` 不会落到它身上，`max-height` / flex 高度链 / header / body 规则全部失效（此前设置弹窗 dialog 高 675px 而 body 高达 1180px）。
+- **SettingsDialog.vue**：弹窗本体规则移入文件末尾非 scoped `<style>`（`.el-dialog.settings-dialog` / `.el-dialog.sd-dialog` 唯一类名限定），max-width、max-height、flex 高度链、padding 等全部生效；`.sd-layout` 锁定单行 `grid-template-rows: minmax(0, 1fr)`、`flex: 1 1 0; min-height: 0`，右列 `.sd-scroll` 获得固定高度可独立滚动（含 `overscroll-behavior: contain`）。
+- **ConfigGeneralSection.vue（免责声明弹窗）**：同样改为非 scoped 全局样式，弹窗 flex 列布局 + header/footer 固定，body 保持 `flex: 0 1 auto` + `max-height` + `overflow-y: auto`（高度随内容时避免 body 被压成 0）。
+- **ConfigPluginsSection.vue（插件市场弹窗）**：`.el-dialog.ps-market-dialog` 尺寸 / 高度链 / header（底边线与关闭按钮位置）/ body（`flex: 1 1 0; overflow: hidden`）改到非 scoped 块，市场内容正常铺满且内部 `.pm-body` 滚动。
+
+## 打磨（插件市场页）
+
+- **键盘与无障碍**：来源选择器支持 ↑/↓ 方向键循环选择与焦点管理（role=listbox/option）；市场 / 已安装 / 历史 tab 补 role=tab、aria-controls、aria-selected；装饰图标 aria-hidden。
+- **引导状态记忆**：使用说明的展开/收起状态持久化到 localStorage（`agenthub.pluginMarket.guideOpen`），切换 tab 不再回到默认结果；折叠按钮带 aria-expanded。
+- **卡片增强**：脚本卡片展示星标与安装量（1200 → 1.2k 缩写）；图标加载失败自动兜底回退（记住失败项，不再反复请求）；已安装脚本包显示运行态与告警标签。
+- **已安装分区**：已安装 tab 将脚本插件与 AgentHub 内置插件分区展示。
+- **分页与竞态**：切换来源 / 搜索后内容不足一屏自动补页（市场与历史）；已安装与脚本包列表刷新带 generation 序号，旧请求晚到不会覆盖新状态。
+- **空态与文案**：清空搜索后自动聚焦搜索框；空态区分「发布者筛选无结果」与「来源 / 关键词无结果」；信任确认弹窗的发布者标注统一为 Magpie 官方 / 推荐 / 第三方。
+- **入口副文案**：插件市场标题副文案改为「默认展示 Magpie 插件（官方包优先排序）……」。
+- **图标集**：`phosphor-used.css` 补 `storefront / code-block / gear / plus-circle / bell`，移除未再使用的 `hand-tap`。
+
+## 验证口径
+
+- `npm run build`（vue-tsc + vite）通过；`doc-anchors-check` 通过。无后端与插件改动，`AgentHub_skill` 保持 v0.3.1。
+
 # v2.12.0 更新说明
 
 > 插件市场页全面改版：默认打开 Magpie 脚本插件源，新增来源选择器（Magpie 插件 / 全部脚本源 / 社区目录 / npm 搜索 / GitHub 搜索 / AgentHub 内置插件）、发布者筛选与分页加载；脚本包卡片展示图标、版本、来源与发布者徽标，安装过程给出阶段进度横幅。无需更新插件，覆盖安装即可，配置与数据无需迁移。

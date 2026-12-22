@@ -73,6 +73,9 @@
 .ph.ph-article:before {
   content: "\e0a8";
 }
+.ph.ph-bell:before {
+  content: "\e0ce";
+}
 .ph.ph-book-open:before {
   content: "\e0e6";
 }
@@ -163,6 +166,9 @@
 .ph.ph-code:before {
   content: "\e1bc";
 }
+.ph.ph-code-block:before {
+  content: "\eafe";
+}
 .ph.ph-columns:before {
   content: "\e546";
 }
@@ -250,6 +256,9 @@
 .ph.ph-funnel-simple-x:before {
   content: "\e26a";
 }
+.ph.ph-gear:before {
+  content: "\e270";
+}
 .ph.ph-gear-six:before {
   content: "\e272";
 }
@@ -267,9 +276,6 @@
 }
 .ph.ph-globe-hemisphere-east:before {
   content: "\e28a";
-}
-.ph.ph-hand-tap:before {
-  content: "\ec90";
 }
 .ph.ph-hard-drives:before {
   content: "\e2a0";
@@ -376,6 +382,9 @@
 .ph.ph-plus:before {
   content: "\e3d4";
 }
+.ph.ph-plus-circle:before {
+  content: "\e3d6";
+}
 .ph.ph-push-pin:before {
   content: "\e3e2";
 }
@@ -438,6 +447,9 @@
 }
 .ph.ph-stop-circle:before {
   content: "\e46e";
+}
+.ph.ph-storefront:before {
+  content: "\e470";
 }
 .ph.ph-sun:before {
   content: "\e472";

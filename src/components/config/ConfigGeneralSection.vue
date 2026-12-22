@@ -679,13 +679,8 @@ onMounted(() => {
 }
 
 /* ===== 免责声明弹窗 ===== */
-.disclaimer-dialog {
-  max-width: calc(100vw - 48px);
-}
-.disclaimer-dialog :deep(.el-dialog__body) {
-  max-height: min(52vh, 460px);
-  overflow-y: auto;
-}
+/* 弹窗本体尺寸与 body 滚动写在文件末尾的非 scoped <style>：
+   el-dialog 开启 append-to-body 后根节点被 Teleport 到 body，scoped 选择器命不中 .el-dialog。 */
 .dc-title {
   font-size: 15px;
   font-weight: 700;
@@ -739,4 +734,32 @@ onMounted(() => {
   padding: 2px 8px;
   cursor: help;
   white-space: nowrap;
-}</style>
+}
+</style>
+
+<style>
+/* 全局样式：仅限定 .disclaimer-dialog。
+   el-dialog append-to-body 时 .el-dialog 不在组件根节点内，scoped 的 data-v-* 不会附加到它上面。 */
+.el-dialog.disclaimer-dialog {
+  max-width: calc(100vw - 48px);
+  max-height: calc(100vh - 32px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.el-dialog.disclaimer-dialog .el-dialog__header {
+  flex: none;
+}
+.el-dialog.disclaimer-dialog .el-dialog__body {
+  /* 该弹窗高度随内容（只有 max-height），所以不能用 flex-basis:0：否则无确定高度的容器会把 body 压成 0。
+     保持 basis:auto 让内容决定高度，再由 max-height + overflow 截断滚动。 */
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: min(52vh, 460px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.el-dialog.disclaimer-dialog .el-dialog__footer {
+  flex: none;
+}
+</style>

@@ -10,16 +10,18 @@
 -->
 <!--
   插件市场（桌面用户可见入口）：市场 / 已安装 / 历史 三个内部 tab。
-  · 市场：搜索框 + 自定义来源选择器 + 卡片网格，支持滚动加载更多。
+  · 市场：搜索框 + 自定义来源选择器 + 卡片网格，支持滚动到底自动加载与「加载更多」。
     - 默认来源为「Magpie 插件」（脚本市场 magpie 源，官方包优先排序并按发布者筛选），不再默认打开空的 AgentHub 内置插件目录。
     - 脚本渠道：Magpie 插件 / 全部脚本源 / 社区目录 / npm 搜索 / GitHub 搜索（npm、GitHub 需关键词）。
     - 内置插件：AgentHub 随主程序发布的签名插件（模型增强执行器、脚本宿主）。
-  · 已安装：普通插件与脚本包列表，支持启停、卸载、渠道登录/额度/签到与重试加载。
+  · 已安装：脚本插件与内置插件分区展示，支持启停、卸载、渠道登录/额度/签到与重试加载。
   · 历史：从本机脱敏操作日志读取，支持滚动加载更多与失败重试。
-  仅内容区，填满父容器（弹窗 3/4 缩放由外层处理）；颜色一律走 global.css 的 :root token。
+  · 布局：高度链由外层弹窗（.ps-market-dialog，样式写在 ConfigPluginsSection.vue 的非 scoped 块）
+    提供；本组件只让当前 tab 的 .pm-body 滚动，顶栏 / 进度横幅固定，市场页的使用指引随内容滚动。
+  颜色一律走 global.css 的 :root token。
 -->
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { ElMessageBox } from "element-plus";
 import { toast as ElMessage } from "../../utils/toast";
 import { useAppStore } from "../../stores/app";
@@ -33,9 +35,22 @@ const activeTab = ref<"market" | "installed" | "history">("market");
 function switchTab(tab: "market" | "installed" | "history") {
   activeTab.value = tab;
   closeSourceMenu();
-  if (tab === "market") resetPaging();
-  if (tab === "installed") { refreshInstalled(); refreshScriptPackages(); }
-  if (tab === "history") loadHistory();
+  if (tab === "market") {
+    // 切回市场时保留上次的搜索词、分页与滚动位置；只有从未成功拉取过（首屏失败）才补拉一次。
+    if (isScriptSource.value) {
+      if (!needsKeyword.value && !scriptCatalogLoaded.value && !scriptLoading.value) void loadScriptCatalog();
+    } else if (!catalogLoaded.value && !catalogLoading.value) {
+      void loadCatalog();
+    }
+    void nextTick(ensureMarketFilled);
+  } else if (tab === "installed") {
+    void refreshInstalled();
+    void refreshScriptPackages();
+  } else if (!historyLoaded.value || historyError.value) {
+    void loadHistory();
+  } else {
+    void nextTick(ensureHistoryFilled);
+  }
 }
 
 /* ============ 来源定义：脚本市场渠道 + 主程序内置插件 ============ */
@@ -91,41 +106,84 @@ const searchPlaceholder = computed(() => {
 /* ============ 下拉选择器状态 ============ */
 const sourceMenuOpen = ref(false);
 const sourcePickerRef = ref<HTMLElement | null>(null);
-function toggleSourceMenu() { sourceMenuOpen.value = !sourceMenuOpen.value; }
+const sourceTriggerRef = ref<HTMLButtonElement | null>(null);
+const sourceMenuRef = ref<HTMLElement | null>(null);
+const searchInputRef = ref<HTMLInputElement | null>(null);
 function closeSourceMenu() { sourceMenuOpen.value = false; }
+function toggleSourceMenu() { sourceMenuOpen.value = !sourceMenuOpen.value; }
+async function openSourceMenu(focusFirst = false) {
+  if (sourceMenuOpen.value) return;
+  sourceMenuOpen.value = true;
+  if (focusFirst) {
+    await nextTick();
+    sourceMenuRef.value?.querySelector<HTMLElement>(".pm-picker-option")?.focus();
+  }
+}
 function selectSource(id: SourceId) {
   activeSource.value = id;
   closeSourceMenu();
+  void nextTick(() => sourceTriggerRef.value?.focus());
+}
+function onPickerKeydown(event: KeyboardEvent) {
+  if (!sourceMenuOpen.value) return;
+  if (event.key === "Escape") {
+    event.preventDefault();
+    event.stopPropagation();
+    closeSourceMenu();
+    sourceTriggerRef.value?.focus();
+    return;
+  }
+  if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+  const options = Array.from(sourceMenuRef.value?.querySelectorAll<HTMLElement>(".pm-picker-option") || []);
+  if (!options.length) return;
+  event.preventDefault();
+  const current = options.indexOf(document.activeElement as HTMLElement);
+  const delta = event.key === "ArrowDown" ? 1 : -1;
+  const next = current < 0 ? 0 : (current + delta + options.length) % options.length;
+  options[next]?.focus();
 }
 function onDocPointerDown(event: PointerEvent) {
   const root = sourcePickerRef.value;
   if (root && !root.contains(event.target as Node)) closeSourceMenu();
 }
 
-/** 使用说明默认展开，用户可收起。 */
-const guideOpen = ref(true);
+/** 使用指引：默认折叠为一行四步流程，展开状态记到本机（避免每次打开都占掉半个可视区）。 */
+const GUIDE_STORAGE_KEY = "agenthub.pluginMarket.guideOpen";
+function readGuideOpen() {
+  try { return localStorage.getItem(GUIDE_STORAGE_KEY) === "1"; } catch { return false; }
+}
+const guideOpen = ref(readGuideOpen());
+function toggleGuide() {
+  guideOpen.value = !guideOpen.value;
+  try { localStorage.setItem(GUIDE_STORAGE_KEY, guideOpen.value ? "1" : "0"); } catch { /* 隐私模式下忽略 */ }
+}
 
 /* ============ 数据：目录（市场） / 已装列表 ============ */
 /** AgentHub 内置插件全量目录（未装项也在内） */
 const catalog = ref<api.PluginCatalogEntry[]>([]);
 const catalogLoading = ref(false);
+const catalogLoaded = ref(false);
 const catalogError = ref("");
 /** 已安装普通插件（走 pluginList，已装 tab 的数据源） */
 const items = ref<api.PluginInfo[]>([]);
 const installedError = ref("");
+const installedLoaded = ref(false);
 /** 正在执行操作的唯一 key（busy 锁：一次只允许一个安装 / 卸载 / 登录等动作） */
 const busy = ref("");
 const history = ref<api.PluginMarketHistoryEntry[]>([]);
 const historyLoading = ref(false);
 const historyError = ref("");
+const historyLoaded = ref(false);
 /** 下次读取的真实游标；失败时保持不动，重试不会跳页或回到第一页。 */
 const historyCursor = ref(0);
 const historyTotal = ref(0);
 const historyLimit = 50;
 const historyRetryMode = ref<"refresh" | "more">("refresh");
 const scriptCatalog = ref<api.ScriptPluginEntry[]>([]);
+const scriptCatalogLoaded = ref(false);
 const scriptPackages = ref<api.ScriptPluginEntry[]>([]);
 const scriptPackagesError = ref("");
+const scriptPackagesLoaded = ref(false);
 const scriptLoading = ref(false);
 const scriptError = ref("");
 const scriptHostPreparing = ref(false);
@@ -135,10 +193,13 @@ const SCRIPT_HOST_MISSING_RE = /脚本宿主.*(未安装|尚未安装|不可用|
 const scriptHostMissing = computed(() => SCRIPT_HOST_MISSING_RE.test(scriptError.value));
 const SCRIPT_HOST_ID = "com.agenthub.opencode-host";
 let scriptRequestGeneration = 0;
+let scriptPackagesGeneration = 0;
+let installedGeneration = 0;
 let searchTimer: number | undefined;
 
-/* ============ 卡片内反馈：错误提示 + 安装完成高亮 ============ */
+/* ============ 卡片内反馈：错误提示 + 安装完成高亮 + 失效图标兜底 ============ */
 const cardError = ref<Record<string, string>>({});
+const brokenIcons = ref<Record<string, true>>({});
 const installedPulse = ref("");
 let pulseTimer: number | undefined;
 const builtinKey = (id: string) => "b-" + id;
@@ -148,30 +209,99 @@ function pulseInstalled(key: string) {
   if (pulseTimer) clearTimeout(pulseTimer);
   pulseTimer = window.setTimeout(() => { installedPulse.value = ""; pulseTimer = undefined; }, 1400);
 }
+function scriptIconKey(entry: Pick<api.ScriptPluginEntry, "name" | "source">) {
+  return "s:" + entry.name + "|" + (entry.source || "");
+}
+function scriptIconUrl(entry: api.ScriptPluginEntry) {
+  if (brokenIcons.value[scriptIconKey(entry)]) return "";
+  return safeIconUrl(entry.icon);
+}
+function onScriptIconError(entry: api.ScriptPluginEntry) {
+  brokenIcons.value = { ...brokenIcons.value, [scriptIconKey(entry)]: true };
+}
+function builtinIconUrl(entry: Pick<api.PluginCatalogEntry, "id" | "icon">) {
+  if (brokenIcons.value["b:" + entry.id]) return "";
+  return safeIconUrl(entry.icon);
+}
+function onBuiltinIconError(entry: Pick<api.PluginCatalogEntry, "id">) {
+  brokenIcons.value = { ...brokenIcons.value, ["b:" + entry.id]: true };
+}
 
 /* ============ 分页与滚动加载 ============ */
 const PAGE_SIZE = 24;
 const visibleCount = ref(PAGE_SIZE);
 const marketBodyRef = ref<HTMLElement | null>(null);
 const historyBodyRef = ref<HTMLElement | null>(null);
+let marketMoreLocked = false;
+let fillingMarket = false;
+let fillingHistory = false;
+let resizeObserver: ResizeObserver | undefined;
+
+/** 重新分页并回到顶部；只在市场 tab 可见时调用（隐藏态写 scrollTop 会被浏览器忽略）。 */
 function resetPaging() {
   visibleCount.value = PAGE_SIZE;
   if (marketBodyRef.value) marketBodyRef.value.scrollTop = 0;
 }
 function loadMoreCards() {
-  if (visibleCount.value >= currentTotal.value) return;
+  if (!hasMore.value) return;
   visibleCount.value += PAGE_SIZE;
 }
 function onMarketScroll() {
   const el = marketBodyRef.value;
-  if (!el) return;
-  if (el.scrollTop + el.clientHeight >= el.scrollHeight - 140) loadMoreCards();
+  if (!el || marketMoreLocked || !hasMore.value) return;
+  if (el.scrollTop + el.clientHeight >= el.scrollHeight - 140) {
+    marketMoreLocked = true;
+    loadMoreCards();
+    // 等这一页 DOM 落地后再解锁，避免一次快速滚动连续吞掉好几页
+    void nextTick(() => { marketMoreLocked = false; });
+  }
+}
+/**
+ * 首屏卡片不足一屏时不会产生 scroll 事件，自动加载永远不会触发。
+ * 只要当前内容高度还没填满可视区且还有下一页，就主动补页（带上限防异常数据死循环）。
+ */
+async function ensureMarketFilled() {
+  if (fillingMarket || activeTab.value !== "market") return;
+  fillingMarket = true;
+  try {
+    await nextTick();
+    let guard = 0;
+    while (guard < 20) {
+      const el = marketBodyRef.value;
+      if (!el || !hasMore.value || el.clientHeight <= 0) break;
+      if (el.scrollHeight > el.clientHeight + 32) break;
+      visibleCount.value += PAGE_SIZE;
+      guard += 1;
+      await nextTick();
+    }
+  } finally {
+    fillingMarket = false;
+  }
 }
 function onHistoryScroll() {
   const el = historyBodyRef.value;
-  if (!el || historyLoading.value) return;
+  if (!el || historyLoading.value || historyError.value) return;
   if (historyCursor.value >= historyTotal.value) return;
-  if (el.scrollTop + el.clientHeight >= el.scrollHeight - 140) historyMore();
+  if (el.scrollTop + el.clientHeight >= el.scrollHeight - 140) void historyMore();
+}
+/** 历史首屏同样可能填不满容器；不足一屏时自动续读下一页。 */
+async function ensureHistoryFilled() {
+  if (fillingHistory || activeTab.value !== "history") return;
+  fillingHistory = true;
+  try {
+    let guard = 0;
+    while (guard < 20) {
+      if (historyLoading.value || historyError.value) break;
+      if (historyCursor.value >= historyTotal.value) break;
+      const el = historyBodyRef.value;
+      if (!el || el.clientHeight <= 0 || el.scrollHeight > el.clientHeight + 32) break;
+      await historyMore();
+      await nextTick();
+      guard += 1;
+    }
+  } finally {
+    fillingHistory = false;
+  }
 }
 
 /* ============ 进度与安装阶段 ============ */
@@ -290,6 +420,27 @@ function providerPreview(entry: api.ScriptPluginEntry) {
 function providerRest(entry: api.ScriptPluginEntry) {
   return Math.max(0, (entry.providers || []).length - 4);
 }
+/** 卡片上的星标 / 安装量缩写（1200 → 1.2k，12000 → 12k）。 */
+function formatStat(value?: number) {
+  const n = Number(value) || 0;
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1).replace(/\.0$/, "")}m`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(n >= 10_000 ? 0 : 1).replace(/\.0$/, "")}k`;
+  return String(n);
+}
+function hasStat(value?: number) {
+  return Number.isFinite(Number(value)) && Number(value) > 0;
+}
+function scriptRuntimeLabel(pkg: api.ScriptPluginEntry) {
+  if (pkg.enabled === false || pkg.runtimeStatus === "disabled") return "已停用";
+  if (pkg.runtimeStatus === "capacity") return "超过宿主并发包数上限";
+  if (pkg.runtimeStatus === "failed") return "加载失败";
+  return pkg.runtimeLoaded ? "运行中" : "等待宿主加载";
+}
+function scriptPackageWarn(pkg: api.ScriptPluginEntry) {
+  if (pkg.runtimeStatus === "capacity") return "已超过宿主并发包数上限：停用不用的脚本包后，再点击「重试加载」。";
+  if (pkg.runtimeStatus === "failed") return "脚本加载失败：可点击「重试加载」让宿主重新启动该包。";
+  return "";
+}
 function isScriptInstalling(name: string) {
   return busy.value === "script-install-" + name;
 }
@@ -331,7 +482,7 @@ const publisherOptions = computed(() => ([
   { id: "official" as PublisherFilter, label: "官方", count: publisherCounts.value.official },
   { id: "recommended" as PublisherFilter, label: "推荐", count: publisherCounts.value.recommended },
   { id: "third-party" as PublisherFilter, label: "第三方", count: publisherCounts.value["third-party"] },
-]).filter(option => option.id === "all" || option.count > 0));
+]).filter(option => option.id === "all" || option.count > 0 || option.id === publisherFilter.value));
 
 /** 市场网格：先按发布者筛选，再按「官方 → 推荐 → 第三方」排序（默认第一页优先看到 Magpie 官方包）。 */
 const scriptMarketCards = computed(() => {
@@ -350,6 +501,18 @@ const currentTotal = computed(() => isScriptSource.value ? scriptMarketCards.val
 const hasMore = computed(() => visibleCount.value < currentTotal.value);
 const isLoadingCurrent = computed(() => isScriptSource.value ? scriptLoading.value : catalogLoading.value);
 
+/** 空态文案：区分「发布者筛选后为空」与「当前来源 / 搜索词本来就没有结果」。 */
+const scriptEmptyTitle = computed(() => {
+  if (publisherFilter.value !== "all" && scriptEligible.value.length) return "当前发布者筛选下没有匹配项";
+  if (keyword.value.trim()) return "没有匹配的脚本插件";
+  return "当前来源暂无可安装的脚本插件";
+});
+const scriptEmptyDesc = computed(() => {
+  if (publisherFilter.value !== "all" && scriptEligible.value.length) return "切回「全部」发布者，或更换来源与关键词再试。";
+  if (keyword.value.trim()) return "换个关键词，或切换来源（Magpie 插件 / 社区目录 / 全部脚本源）再试。";
+  return "可以切换其他来源，或在搜索框输入关键词搜索 npm / GitHub。";
+});
+
 /* ============ 数据加载 ============ */
 /** 拉 AgentHub 内置插件目录；force 绕缓存重拉。失败回退上次缓存（后端已处理），仅记错误文案。 */
 async function loadCatalog(force = false) {
@@ -358,29 +521,38 @@ async function loadCatalog(force = false) {
     const r = await api.pluginCatalog(force);
     catalog.value = Array.isArray(r.entries) ? r.entries : catalog.value;
     catalogError.value = r.ok ? r.lastError || "" : r.message || r.lastError || "AgentHub 内置插件目录暂不可用";
+    if (r.ok) catalogLoaded.value = true;
   } catch (error) {
     catalogError.value = String((error as Error).message || error);
   } finally {
     catalogLoading.value = false;
+    if (isScriptSource.value === false) void ensureMarketFilled();
   }
 }
 
-/** 刷新已装普通插件列表 */
+/** 刷新已装普通插件列表；旧请求晚于新请求返回时丢弃，避免覆盖更新状态。 */
 async function refreshInstalled() {
+  const generation = ++installedGeneration;
   try {
     const list = await api.pluginList();
+    if (generation !== installedGeneration) return;
     if (!Array.isArray(list)) throw new Error("插件状态响应格式无效");
     items.value = list;
     installedError.value = "";
   } catch (error) {
+    if (generation !== installedGeneration) return;
     // 网络或宿主暂不可达时保留最近一次可信列表，避免把失败误显示成「未安装」。
     installedError.value = String((error as Error).message || error || "读取插件状态失败");
+  } finally {
+    if (generation === installedGeneration) installedLoaded.value = true;
   }
 }
 
 async function refreshScriptPackages() {
+  const generation = ++scriptPackagesGeneration;
   try {
     const result = await api.scriptPluginList();
+    if (generation !== scriptPackagesGeneration) return;
     if (!result.ok) {
       const message = String(result.message || "读取脚本包列表失败");
       if (SCRIPT_HOST_MISSING_RE.test(message)) {
@@ -396,9 +568,12 @@ async function refreshScriptPackages() {
     scriptHostUnavailable.value = false;
     scriptPackagesError.value = "";
   } catch (error) {
+    if (generation !== scriptPackagesGeneration) return;
     // 保留上次成功数据供用户识别，但不可在宿主不可达时继续发送状态变更。
     scriptHostUnavailable.value = false;
     scriptPackagesError.value = String((error as Error).message || error || "脚本包列表暂不可用");
+  } finally {
+    if (generation === scriptPackagesGeneration) scriptPackagesLoaded.value = true;
   }
 }
 
@@ -414,10 +589,14 @@ async function loadScriptCatalog(force = false) {
     if (generation !== scriptRequestGeneration) return;
     if (!result.ok) throw new Error(result.message || "脚本插件目录暂不可用");
     scriptCatalog.value = Array.isArray(result.entries) ? result.entries : [];
+    scriptCatalogLoaded.value = true;
   } catch (error) {
     if (generation === scriptRequestGeneration) scriptError.value = String((error as Error).message || error);
   } finally {
-    if (generation === scriptRequestGeneration) scriptLoading.value = false;
+    if (generation === scriptRequestGeneration) {
+      scriptLoading.value = false;
+      if (activeTab.value === "market") void ensureMarketFilled();
+    }
   }
 }
 
@@ -428,11 +607,16 @@ function scheduleScriptSearch(delay = 350) {
   if (needsKeyword.value) {
     scriptRequestGeneration += 1;
     scriptCatalog.value = [];
+    scriptCatalogLoaded.value = false;
     scriptError.value = "";
     scriptLoading.value = false;
     return;
   }
-  searchTimer = window.setTimeout(() => { searchTimer = undefined; loadScriptCatalog(); }, delay);
+  searchTimer = window.setTimeout(() => { searchTimer = undefined; void loadScriptCatalog(); }, delay);
+}
+function clearKeyword() {
+  keyword.value = "";
+  void nextTick(() => searchInputRef.value?.focus());
 }
 function onSearchEnter() {
   if (searchTimer) { clearTimeout(searchTimer); searchTimer = undefined; }
@@ -440,6 +624,7 @@ function onSearchEnter() {
 }
 function refreshCurrentSource() {
   if (isLoadingCurrent.value) return;
+  if (searchTimer) { clearTimeout(searchTimer); searchTimer = undefined; }
   resetPaging();
   if (isScriptSource.value) {
     if (needsKeyword.value) return;
@@ -525,18 +710,29 @@ async function loadHistory() {
   historyRetryMode.value = "refresh";
   historyLoading.value = true;
   historyError.value = "";
+  let loadedOk = false;
   try {
     const result = await api.pluginMarketHistory(historyLimit, 0);
     if (!result.ok) throw new Error(result.message || "读取插件操作历史失败");
     const rows = Array.isArray(result.entries) ? result.entries : [];
     history.value = rows;
     historyCursor.value = rows.length;
-    historyTotal.value = Number(result.total) || 0;
+    historyTotal.value = Number(result.total) || rows.length;
+    historyLoaded.value = true;
+    loadedOk = true;
+    // 刷新后从顶部开始读，避免旧滚动位置停在新首屏的中部
+    await nextTick();
+    if (historyBodyRef.value) historyBodyRef.value.scrollTop = 0;
   } catch (error) {
     historyError.value = String((error as Error).message || error || "读取插件操作历史失败");
   } finally {
     historyLoading.value = false;
   }
+  // 必须等 historyLoading 释放后再检查是否缺页，否则 ensureHistoryFilled 会因 loading 守卫直接返回
+  if (loadedOk && activeTab.value === "history") void ensureHistoryFilled();
+}
+function refreshHistory() {
+  return loadHistory();
 }
 
 function historyAction(op: string) {
@@ -743,7 +939,7 @@ async function onInstallScript(entry: api.ScriptPluginEntry) {
   const updating = entry.installed === true;
   try {
     await ElMessageBox.confirm(
-      `目录将此包标注为「${entry.publisher || "第三方"}」。该标注不是代码签名验证。${updating ? `将 ${entry.name} 从 ${entry.installedVersion || "当前版本"} 更新到 ${entry.version || "最新版本"}` : `安装 ${entry.name}`} 后，脚本将在当前用户权限下运行并可访问网络。如首次使用，会先安装并启用 AgentHub 官方脚本宿主。下载与依赖解包可能需要 10–60 秒，请保持窗口打开。只安装你信任的来源。继续？`,
+      `目录将此包标注为「${publisherLabel(entry.publisher)}」。该标注不是代码签名验证。${updating ? `将 ${entry.name} 从 ${entry.installedVersion || "当前版本"} 更新到 ${entry.version || "最新版本"}` : `安装 ${entry.name}`} 后，脚本将在当前用户权限下运行并可访问网络。如首次使用，会先安装并启用 AgentHub 官方脚本宿主。下载与依赖解包可能需要 10–60 秒，请保持窗口打开。只安装你信任的来源。继续？`,
       updating ? "更新脚本插件" : "安装脚本插件", { type: "warning", confirmButtonText: updating ? "确认更新" : "信任并安装", cancelButtonText: "取消" },
     );
   } catch { return; }
@@ -997,54 +1193,78 @@ async function onOpen(p: api.PluginInfo) {
 }
 
 onMounted(() => {
-  refreshInstalled();
-  refreshScriptPackages();
-  loadCatalog();
+  void refreshInstalled();
+  void refreshScriptPackages();
+  void loadCatalog();
   // 默认就是 Magpie 插件源：直接拉脚本目录，不再先等空的 AgentHub 内置插件目录。
-  loadScriptCatalog();
+  void loadScriptCatalog();
   document.addEventListener("pointerdown", onDocPointerDown, true);
   offUpdate = api.onUpdateEvent((payload: unknown) => {
     const ev = payload as { event?: string; status?: api.PluginUpdateStatus };
     if (ev?.event === "plugin-update" && ev.status) updateEvent.value = ev.status;
   });
+  // 窗口 / 弹窗尺寸变化后可视高度变大：若当前页仍未填满一屏，自动续页
+  if (typeof ResizeObserver !== "undefined") {
+    resizeObserver = new ResizeObserver(() => {
+      if (activeTab.value === "market") void ensureMarketFilled();
+      else if (activeTab.value === "history") void ensureHistoryFilled();
+    });
+    if (marketBodyRef.value) resizeObserver.observe(marketBodyRef.value);
+    if (historyBodyRef.value) resizeObserver.observe(historyBodyRef.value);
+  }
 });
 onBeforeUnmount(() => {
   document.removeEventListener("pointerdown", onDocPointerDown, true);
   offUpdate?.();
+  resizeObserver?.disconnect();
+  resizeObserver = undefined;
   if (stageTimer) clearInterval(stageTimer);
   if (pulseTimer) clearTimeout(pulseTimer);
   if (searchTimer) clearTimeout(searchTimer);
 });
 
-watch(activeSource, () => {
+watch(activeSource, async () => {
   closeSourceMenu();
+  if (searchTimer) { clearTimeout(searchTimer); searchTimer = undefined; }
+  scriptRequestGeneration += 1;
+  scriptCatalogLoaded.value = false;
   resetPaging();
   publisherFilter.value = "all";
   if (isScriptSource.value) {
     if (needsKeyword.value) {
-      scriptRequestGeneration += 1;
       scriptCatalog.value = [];
       scriptError.value = "";
       scriptLoading.value = false;
+      await nextTick();
+      searchInputRef.value?.focus();
       return;
     }
     scriptCatalog.value = [];
     scriptError.value = "";
-    void loadScriptCatalog();
-  } else if (!catalog.value.length && !catalogLoading.value) {
-    void loadCatalog();
+    await loadScriptCatalog();
+  } else if (!catalogLoaded.value && !catalogLoading.value) {
+    await loadCatalog();
   }
+  if (activeTab.value === "market") void ensureMarketFilled();
 });
 
 watch(keyword, () => {
   resetPaging();
-  publisherFilter.value = "all";
-  if (!isScriptSource.value) return;
+  if (!isScriptSource.value) {
+    void nextTick(ensureMarketFilled);
+    return;
+  }
   scheduleScriptSearch();
+  // magpie / community 会走前端兜底过滤，列表高度立即变化，需要马上检查是否缺页；
+  // npm / github / all 以服务端结果为准，等 loadScriptCatalog 收尾后再检查。
+  if (activeSource.value !== "npm" && activeSource.value !== "github" && activeSource.value !== "all") {
+    void nextTick(ensureMarketFilled);
+  }
 });
 
 watch(publisherFilter, () => {
   resetPaging();
+  void nextTick(ensureMarketFilled);
 });
 </script>
 
@@ -1053,46 +1273,52 @@ watch(publisherFilter, () => {
     <!-- 顶栏：左 tabs 切换，右搜索 + 来源选择 + 刷新（仅市场 tab 显示操作区） -->
     <div class="pm-header">
       <div class="pm-tabs" role="tablist" aria-label="插件市场导航">
-        <button class="pm-tab" :class="{ active: activeTab === 'market' }" role="tab" :aria-selected="activeTab === 'market'" @click="switchTab('market')">市场</button>
-        <button class="pm-tab" :class="{ active: activeTab === 'installed' }" role="tab" :aria-selected="activeTab === 'installed'" @click="switchTab('installed')">
+        <button type="button" class="pm-tab" :class="{ active: activeTab === 'market' }" role="tab" aria-controls="pm-panel-market" :aria-selected="activeTab === 'market'" @click="switchTab('market')">市场</button>
+        <button type="button" class="pm-tab" :class="{ active: activeTab === 'installed' }" role="tab" aria-controls="pm-panel-installed" :aria-selected="activeTab === 'installed'" @click="switchTab('installed')">
           已安装<span v-if="installedTotal" class="pm-tab-badge">{{ installedTotal }}</span>
         </button>
-        <button class="pm-tab" :class="{ active: activeTab === 'history' }" role="tab" :aria-selected="activeTab === 'history'" @click="switchTab('history')">历史</button>
+        <button type="button" class="pm-tab" :class="{ active: activeTab === 'history' }" role="tab" aria-controls="pm-panel-history" :aria-selected="activeTab === 'history'" @click="switchTab('history')">历史</button>
       </div>
 
       <div v-show="activeTab === 'market'" class="pm-toolbar">
         <div class="pm-search">
-          <i class="ph ph-magnifying-glass"></i>
+          <i class="ph ph-magnifying-glass" aria-hidden="true"></i>
           <input
+            ref="searchInputRef"
             v-model="keyword"
             type="text"
             :placeholder="searchPlaceholder"
+            aria-label="搜索插件"
+            spellcheck="false"
+            autocomplete="off"
             @keyup.enter="onSearchEnter"
           />
-          <button v-if="keyword" type="button" class="pm-search-clear" aria-label="清空搜索" @click="keyword = ''">
+          <button v-if="keyword" type="button" class="pm-search-clear" aria-label="清空搜索" @click="clearKeyword">
             <i class="ph ph-x"></i>
           </button>
         </div>
 
         <div ref="sourcePickerRef" class="pm-picker" :class="{ open: sourceMenuOpen }">
           <button
+            ref="sourceTriggerRef"
             type="button"
             class="pm-picker-trigger"
             aria-haspopup="listbox"
             :aria-expanded="sourceMenuOpen"
             aria-label="选择插件来源"
             @click="toggleSourceMenu"
-            @keydown.down.prevent="sourceMenuOpen = true"
+            @keydown="onPickerKeydown"
+            @keydown.down.prevent="openSourceMenu(true)"
             @keydown.esc="closeSourceMenu"
           >
-            <i class="ph" :class="activeSourceMeta.icon"></i>
+            <i class="ph" :class="activeSourceMeta.icon" aria-hidden="true"></i>
             <span class="pm-picker-label">{{ activeSourceMeta.label }}</span>
             <span v-if="!needsKeyword && !isLoadingCurrent" class="pm-picker-count">{{ currentTotal }}</span>
-            <i class="ph ph-caret-down pm-picker-caret"></i>
+            <i class="ph ph-caret-down pm-picker-caret" aria-hidden="true"></i>
           </button>
 
           <transition name="pm-pop">
-            <div v-if="sourceMenuOpen" class="pm-picker-menu" role="listbox" aria-label="插件来源" @keydown.esc.stop="closeSourceMenu">
+            <div v-if="sourceMenuOpen" ref="sourceMenuRef" class="pm-picker-menu" role="listbox" aria-label="插件来源" @keydown="onPickerKeydown">
               <div class="pm-picker-group-title">脚本插件渠道</div>
               <button
                 v-for="s in SCRIPT_SOURCES"
@@ -1166,60 +1392,65 @@ watch(publisherFilter, () => {
     </transition>
 
     <!-- ============ 市场 tab ============ -->
-    <div v-show="activeTab === 'market'" class="pm-market-wrap">
-      <!-- 如何使用 -->
-      <div class="pm-guide">
-        <div class="pm-guide-head">
-          <div class="pm-guide-title"><i class="ph ph-lightbulb"></i>如何使用插件市场</div>
-          <button type="button" class="pm-guide-toggle" @click="guideOpen = !guideOpen">
-            {{ guideOpen ? "收起" : "展开" }}
-            <i class="ph ph-caret-down" :style="{ transform: guideOpen ? 'rotate(180deg)' : 'none' }"></i>
-          </button>
+    <div v-show="activeTab === 'market'" id="pm-panel-market" class="pm-market-wrap" role="tabpanel" aria-label="插件市场">
+      <div ref="marketBodyRef" class="pm-body pm-market-body" @scroll.passive="onMarketScroll">
+        <!-- 使用指引：放进滚动区，滚轮落在指引上也能整页滚动；默认只占一行，可展开四步说明 -->
+        <div class="pm-guide" :class="{ open: guideOpen }">
+          <div class="pm-guide-head">
+            <div class="pm-guide-title">
+              <i class="ph ph-lightbulb" aria-hidden="true"></i>
+              <span>使用指引</span>
+              <span class="pm-guide-flow">选择来源 → 安装插件 → 登录渠道 → 拉取模型</span>
+            </div>
+            <button type="button" class="pm-guide-toggle" :aria-expanded="guideOpen" @click="toggleGuide">
+              {{ guideOpen ? "收起" : "展开" }}
+              <i class="ph ph-caret-down" :style="{ transform: guideOpen ? 'rotate(180deg)' : 'none' }"></i>
+            </button>
+          </div>
+          <div v-show="guideOpen" class="pm-guide-steps">
+            <div class="pm-guide-step">
+              <span class="pm-guide-num">1</span>
+              <div class="pm-guide-text">
+                <b>选择来源</b>
+                <p>默认展示 <strong>Magpie 插件</strong>，可按发布者筛选「官方 / 推荐 / 第三方」；也可切换社区目录、全部脚本源，或输入关键词搜索 npm / GitHub。</p>
+              </div>
+            </div>
+            <div class="pm-guide-step">
+              <span class="pm-guide-num">2</span>
+              <div class="pm-guide-text">
+                <b>信任并安装</b>
+                <p>点击卡片上的「信任并安装」自动完成下载、校验、授权与启用；首次安装脚本插件会先准备 OpenCode 脚本宿主，进度显示在顶部横幅。</p>
+              </div>
+            </div>
+            <div class="pm-guide-step">
+              <span class="pm-guide-num">3</span>
+              <div class="pm-guide-text">
+                <b>登录渠道</b>
+                <p>安装后切到「已安装」，在脚本插件卡片上点击「登录」保存凭据；部分包还支持查额度、签到、领取与重试加载。</p>
+              </div>
+            </div>
+            <div class="pm-guide-step">
+              <span class="pm-guide-num">4</span>
+              <div class="pm-guide-text">
+                <b>开始使用</b>
+                <p>到本地网关「模型」页点击「拉取最新模型」，新登录渠道的模型即可用于路由与调用；操作记录可在「历史」中查看。</p>
+              </div>
+            </div>
+          </div>
         </div>
-        <div v-show="guideOpen" class="pm-guide-steps">
-          <div class="pm-guide-step">
-            <span class="pm-guide-num">1</span>
-            <div class="pm-guide-text">
-              <b>选择来源</b>
-              <p>默认展示 <strong>Magpie 插件</strong>（官方包优先排序，可按发布者筛选「官方 / 推荐 / 第三方」）；可切换社区目录、全部脚本源，或输入关键词搜索 npm / GitHub；「AgentHub 内置插件」仅包含随主程序发布的签名插件。</p>
-            </div>
-          </div>
-          <div class="pm-guide-step">
-            <span class="pm-guide-num">2</span>
-            <div class="pm-guide-text">
-              <b>一键安装</b>
-              <p>点击「安装」自动完成下载、校验、安装、授权与启用；首次安装脚本插件会先准备 OpenCode 脚本宿主，顶部会显示下载与安装进度。</p>
-            </div>
-          </div>
-          <div class="pm-guide-step">
-            <span class="pm-guide-num">3</span>
-            <div class="pm-guide-text">
-              <b>登录渠道</b>
-              <p>安装后切到「已安装」，点击「登录 渠道」保存凭据；部分包还支持查额度、签到、领取和启停。凭据保存在本机加密存储中。</p>
-            </div>
-          </div>
-          <div class="pm-guide-step">
-            <span class="pm-guide-num">4</span>
-            <div class="pm-guide-text">
-              <b>开始使用</b>
-              <p>到本地网关「模型」页点击「拉取最新模型」，新登录渠道的模型即可用于路由与调用；操作记录可在「历史」中查看。</p>
-            </div>
-          </div>
-        </div>
-      </div>
 
-      <div ref="marketBodyRef" class="pm-body" @scroll.passive="onMarketScroll">
         <!-- 脚本插件来源 -->
         <template v-if="isScriptSource">
           <!-- npm / GitHub 未输入关键词 -->
           <div v-if="needsKeyword" class="pm-empty pm-empty-rich">
-            <i class="ph" :class="activeSourceMeta.icon"></i>
+            <i class="ph" :class="activeSourceMeta.icon" aria-hidden="true"></i>
             <div class="pm-empty-title">在搜索框输入关键词开始搜索 {{ activeSourceMeta.label }}</div>
             <div class="pm-empty-desc">{{ activeSourceMeta.desc }}。输入后自动搜索，按 Enter 可立即查询。</div>
           </div>
+
           <template v-else>
             <div v-if="scriptLoading && !scriptCatalog.length" class="pm-grid" aria-label="正在加载脚本插件目录">
-              <div v-for="n in 6" :key="'pm-sk-' + n" class="pm-card pm-skeleton">
+              <div v-for="n in 8" :key="'pm-sk-' + n" class="pm-card pm-skeleton" aria-hidden="true">
                 <div class="pm-sk-row">
                   <span class="pm-sk-block"></span>
                   <div class="pm-sk-lines">
@@ -1233,21 +1464,24 @@ watch(publisherFilter, () => {
             </div>
 
             <div v-if="scriptError" class="pm-alert warn" role="alert">
-              <span class="pm-alert-main"><i class="ph ph-warning-circle"></i>{{ scriptError }}</span>
+              <span class="pm-alert-main">
+                <i class="ph ph-warning-circle" aria-hidden="true"></i>
+                {{ scriptCatalog.length ? `刷新失败，仍显示上次结果：${scriptError}` : scriptError }}
+              </span>
               <span class="pm-alert-actions">
-                <button v-if="scriptHostMissing" class="btn btn-ghost pm-btn" :disabled="scriptHostPreparing || !!busy" @click="prepareScriptHost">
+                <button v-if="scriptHostMissing" type="button" class="btn btn-ghost pm-btn" :disabled="scriptHostPreparing || !!busy" @click="prepareScriptHost">
                   <i v-if="scriptHostPreparing" class="ph ph-spinner-gap pm-spin"></i>
                   {{ scriptHostPreparing ? "准备中…" : "安装并启用 OpenCode 脚本宿主" }}
                 </button>
-                <button class="btn btn-ghost pm-btn" :disabled="scriptLoading" @click="loadScriptCatalog(true)">重试</button>
+                <button type="button" class="btn btn-ghost pm-btn" :disabled="scriptLoading" @click="loadScriptCatalog(true)">重试</button>
               </span>
             </div>
 
             <div v-if="scriptLoading && scriptCatalog.length" class="pm-loading-line" role="status">
-              <i class="ph ph-spinner-gap pm-spin"></i>正在刷新 {{ activeSourceMeta.label }} 目录…
+              <i class="ph ph-spinner-gap pm-spin" aria-hidden="true"></i>正在刷新 {{ activeSourceMeta.label }} 目录…
             </div>
 
-            <!-- 发布者筛选：Magpie 目录里官方与第三方混排，可按 publisher 收窄 -->
+            <!-- 发布者筛选：吸顶在滚动区顶部，长列表滚到下方仍可直接切换 -->
             <div v-if="scriptEligible.length" class="pm-filters" role="group" aria-label="按发布者筛选">
               <span class="pm-filters-label">发布者</span>
               <button
@@ -1276,36 +1510,42 @@ watch(publisherFilter, () => {
               >
                 <div class="pm-card-head">
                   <div class="pm-icon">
-                    <img v-if="safeIconUrl(entry.icon)" :src="safeIconUrl(entry.icon)" alt="" loading="lazy" @error="($event.target as HTMLImageElement).remove()" />
-                    <i v-else class="ph ph-code-block"></i>
+                    <img v-if="scriptIconUrl(entry)" :src="scriptIconUrl(entry)" alt="" loading="lazy" @error="onScriptIconError(entry)" />
+                    <i v-else class="ph ph-code-block" aria-hidden="true"></i>
                   </div>
                   <div class="pm-card-text">
                     <div class="pm-name-row">
-                      <span class="pm-name">{{ entry.label || entry.name }}</span>
+                      <span class="pm-name" :title="entry.label || entry.name">{{ entry.label || entry.name }}</span>
                       <span class="pm-ver">v{{ entry.version || "latest" }}</span>
                     </div>
                     <div class="pm-sub">
                       <span class="pm-badge" :class="publisherClass(entry.publisher)">{{ publisherLabel(entry.publisher) }}</span>
                       <span class="pm-sub-src" :title="entry.source || ''">{{ sourceHost(entry.source) }}</span>
+                      <span v-if="hasStat(entry.stars)" class="pm-stat" :title="`GitHub 星标 ${entry.stars}`">
+                        <i class="ph ph-star" aria-hidden="true"></i>{{ formatStat(entry.stars) }}
+                      </span>
+                      <span v-if="hasStat(entry.installs)" class="pm-stat" :title="`安装量 ${entry.installs}`">
+                        <i class="ph ph-download-simple" aria-hidden="true"></i>{{ formatStat(entry.installs) }}
+                      </span>
                     </div>
                   </div>
                 </div>
 
                 <div v-if="scriptDescription(entry)" class="pm-description">{{ scriptDescription(entry) }}</div>
 
-                <div v-if="providerPreview(entry).length" class="pm-chips">
+                <div v-if="providerPreview(entry).length" class="pm-chips" :title="(entry.providers || []).join('、')">
                   <span v-for="p in providerPreview(entry)" :key="'prov-' + p" class="pm-chip">{{ p }}</span>
                   <span v-if="providerRest(entry)" class="pm-chip more">+{{ providerRest(entry) }}</span>
                 </div>
 
                 <div v-if="entry.installable === false" class="pm-note warn">
-                  <i class="ph ph-warning-circle"></i>{{ entry.unavailableReason || "此条目暂不可安装" }}
+                  <i class="ph ph-warning-circle" aria-hidden="true"></i>{{ entry.unavailableReason || "此条目暂不可安装" }}
                 </div>
                 <div v-if="entry.updateAvailable" class="pm-note ok">
-                  <i class="ph ph-arrow-clockwise"></i>已安装 v{{ entry.installedVersion }}，可更新到 v{{ entry.version }}
+                  <i class="ph ph-arrow-clockwise" aria-hidden="true"></i>已安装 v{{ entry.installedVersion }}，可更新到 v{{ entry.version }}
                 </div>
                 <div v-if="cardError[scriptKey(entry)]" class="pm-note danger" role="alert">
-                  <i class="ph ph-warning-circle"></i>{{ cardError[scriptKey(entry)] }}
+                  <i class="ph ph-warning-circle" aria-hidden="true"></i>{{ cardError[scriptKey(entry)] }}
                 </div>
 
                 <div v-if="isScriptInstalling(entry.name)" class="pm-inline-progress" role="progressbar" aria-label="正在安装">
@@ -1314,6 +1554,7 @@ watch(publisherFilter, () => {
 
                 <div class="pm-card-foot">
                   <button
+                    type="button"
                     class="btn btn-cta pm-btn"
                     :class="{ 'is-loading': isScriptInstalling(entry.name) }"
                     :disabled="!!busy || entry.installable === false"
@@ -1331,19 +1572,18 @@ watch(publisherFilter, () => {
             </div>
 
             <div v-if="!scriptLoading && !scriptError && !scriptMarketCards.length" class="pm-empty pm-empty-rich">
-              <i class="ph ph-magnifying-glass"></i>
-              <div class="pm-empty-title">
-                {{ publisherFilter !== 'all' ? "当前发布者筛选下没有匹配项" : keyword.trim() ? "没有匹配的脚本插件" : "当前来源暂无可安装的脚本插件" }}
+              <i class="ph ph-magnifying-glass" aria-hidden="true"></i>
+              <div class="pm-empty-title">{{ scriptEmptyTitle }}</div>
+              <div class="pm-empty-desc">{{ scriptEmptyDesc }}</div>
+              <div v-if="publisherFilter !== 'all' || keyword.trim() || activeSource !== 'magpie'" class="pm-empty-actions">
+                <button v-if="publisherFilter !== 'all'" type="button" class="btn btn-ghost pm-btn" @click="publisherFilter = 'all'">重置发布者筛选</button>
+                <button v-if="keyword.trim()" type="button" class="btn btn-ghost pm-btn" @click="clearKeyword">清空搜索</button>
+                <button v-if="activeSource !== 'magpie'" type="button" class="btn btn-ghost pm-btn" @click="selectSource('magpie')">切换到 Magpie 插件</button>
+                <button v-else-if="!keyword.trim()" type="button" class="btn btn-ghost pm-btn" @click="refreshCurrentSource">重新刷新目录</button>
               </div>
-              <div class="pm-empty-desc">
-                {{ publisherFilter !== 'all'
-                  ? "切回「全部」发布者，或更换来源与关键词再试。"
-                  : keyword.trim() ? "换个关键词，或切换来源（Magpie 插件 / 社区目录 / 全部脚本源）再试。" : "可以切换其他来源，或在搜索框输入关键词搜索 npm / GitHub。" }}
-              </div>
-              <button v-if="publisherFilter !== 'all'" type="button" class="btn btn-ghost pm-btn" @click="publisherFilter = 'all'">重置发布者筛选</button>
             </div>
 
-            <button v-if="hasMore" type="button" class="pm-more" :disabled="scriptLoading" @click="loadMoreCards">
+            <button v-if="hasMore" type="button" class="pm-more" :disabled="isLoadingCurrent" @click="loadMoreCards">
               加载更多 <span>已显示 {{ visibleScriptCards.length }} / {{ scriptMarketCards.length }}</span>
             </button>
             <div v-else-if="scriptMarketCards.length" class="pm-all-loaded">已显示全部 {{ scriptMarketCards.length }} 个脚本插件</div>
@@ -1353,7 +1593,7 @@ watch(publisherFilter, () => {
         <!-- AgentHub 内置插件来源 -->
         <template v-else>
           <div v-if="catalogLoading && !catalog.length" class="pm-grid" aria-label="正在加载内置插件目录">
-            <div v-for="n in 2" :key="'pm-bsk-' + n" class="pm-card pm-skeleton">
+            <div v-for="n in 2" :key="'pm-bsk-' + n" class="pm-card pm-skeleton" aria-hidden="true">
               <div class="pm-sk-row">
                 <span class="pm-sk-block"></span>
                 <div class="pm-sk-lines">
@@ -1366,12 +1606,12 @@ watch(publisherFilter, () => {
           </div>
 
           <div v-if="catalogError && !catalog.length" class="pm-alert warn" role="alert">
-            <span class="pm-alert-main"><i class="ph ph-warning-circle"></i>{{ catalogError }}</span>
-            <button class="btn btn-ghost pm-btn" :disabled="catalogLoading" @click="loadCatalog(true)">重试</button>
+            <span class="pm-alert-main"><i class="ph ph-warning-circle" aria-hidden="true"></i>{{ catalogError }}</span>
+            <button type="button" class="btn btn-ghost pm-btn" :disabled="catalogLoading" @click="loadCatalog(true)">重试</button>
           </div>
           <div v-else-if="catalogError && catalog.length" class="pm-alert warn" role="status">
-            <span class="pm-alert-main"><i class="ph ph-warning-circle"></i>目录暂不可达，正在显示上次缓存。{{ catalogError }}</span>
-            <button class="btn btn-ghost pm-btn" :disabled="catalogLoading" @click="loadCatalog(true)">重试</button>
+            <span class="pm-alert-main"><i class="ph ph-warning-circle" aria-hidden="true"></i>目录暂不可达，正在显示上次缓存。{{ catalogError }}</span>
+            <button type="button" class="btn btn-ghost pm-btn" :disabled="catalogLoading" @click="loadCatalog(true)">重试</button>
           </div>
 
           <div v-if="visibleBuiltinCards.length" class="pm-grid">
@@ -1387,12 +1627,12 @@ watch(publisherFilter, () => {
             >
               <div class="pm-card-head">
                 <div class="pm-icon">
-                  <img v-if="safeIconUrl(c.icon)" :src="safeIconUrl(c.icon)" alt="" loading="lazy" @error="($event.target as HTMLImageElement).remove()" />
-                  <i v-else class="ph ph-puzzle-piece"></i>
+                  <img v-if="builtinIconUrl(c)" :src="builtinIconUrl(c)" alt="" loading="lazy" @error="onBuiltinIconError(c)" />
+                  <i v-else class="ph ph-puzzle-piece" aria-hidden="true"></i>
                 </div>
                 <div class="pm-card-text">
                   <div class="pm-name-row">
-                    <span class="pm-name">{{ c.name }}</span>
+                    <span class="pm-name" :title="c.name">{{ c.name }}</span>
                     <span class="pm-ver">v{{ c.version }}</span>
                   </div>
                   <div class="pm-sub">
@@ -1403,16 +1643,17 @@ watch(publisherFilter, () => {
               </div>
               <div v-if="c.description" class="pm-description">{{ c.description }}</div>
               <div v-if="c.reason" class="pm-note warn">
-                <i class="ph ph-warning-circle"></i>{{ c.reason }}
+                <i class="ph ph-warning-circle" aria-hidden="true"></i>{{ c.reason }}
               </div>
               <div v-if="cardError[builtinKey(c.id)]" class="pm-note danger" role="alert">
-                <i class="ph ph-warning-circle"></i>{{ cardError[builtinKey(c.id)] }}
+                <i class="ph ph-warning-circle" aria-hidden="true"></i>{{ cardError[builtinKey(c.id)] }}
               </div>
               <div v-if="isBuiltinInstalling(c.id)" class="pm-inline-progress" role="progressbar" aria-label="正在安装">
                 <span class="pm-inline-fill"></span>
               </div>
               <div class="pm-card-foot">
                 <button
+                  type="button"
                   class="btn btn-cta pm-btn"
                   :class="{ 'is-loading': isBuiltinInstalling(c.id) }"
                   :disabled="!c.installable || !!busy"
@@ -1426,9 +1667,12 @@ watch(publisherFilter, () => {
           </div>
 
           <div v-if="!catalogLoading && !catalogError && !marketCards.length" class="pm-empty pm-empty-rich">
-            <i class="ph ph-puzzle-piece"></i>
+            <i class="ph ph-puzzle-piece" aria-hidden="true"></i>
             <div class="pm-empty-title">{{ keyword.trim() ? "未找到匹配的内置插件" : "AgentHub 内置插件均已安装" }}</div>
-            <div class="pm-empty-desc">这里只包含随主程序发布的签名插件（模型增强执行器、OpenCode 脚本宿主）。要浏览渠道与脚本插件，请切换上方来源到「Magpie 插件」「社区目录」或「全部脚本源」。</div>
+            <div class="pm-empty-desc">这里只包含随主程序发布的签名插件（模型增强执行器、OpenCode 脚本宿主）。要浏览渠道与脚本插件，请切换到「Magpie 插件」「社区目录」或「全部脚本源」。</div>
+            <div class="pm-empty-actions">
+              <button type="button" class="btn btn-ghost pm-btn" @click="selectSource('magpie')">切换到 Magpie 插件</button>
+            </div>
           </div>
 
           <button v-if="hasMore" type="button" class="pm-more" :disabled="catalogLoading" @click="loadMoreCards">
@@ -1440,184 +1684,263 @@ watch(publisherFilter, () => {
     </div>
 
     <!-- ============ 已安装 tab ============ -->
-    <div v-show="activeTab === 'installed'" class="pm-body">
+    <div v-show="activeTab === 'installed'" id="pm-panel-installed" class="pm-body pm-installed-body" role="tabpanel" aria-label="已安装插件">
       <div v-if="installedError" class="pm-alert warn" role="alert">
-        <span class="pm-alert-main"><i class="ph ph-warning-circle"></i>插件状态暂不可用：{{ installedError }}</span>
-        <button class="btn btn-ghost pm-btn" :disabled="!!busy" @click="refreshInstalled">重试</button>
+        <span class="pm-alert-main"><i class="ph ph-warning-circle" aria-hidden="true"></i>插件状态暂不可用：{{ installedError }}</span>
+        <button type="button" class="btn btn-ghost pm-btn" :disabled="!!busy" @click="refreshInstalled">重试</button>
+      </div>
+      <div v-if="scriptPackagesError" class="pm-alert warn" role="alert">
+        <span class="pm-alert-main"><i class="ph ph-warning-circle" aria-hidden="true"></i>脚本包状态暂不可用：{{ scriptPackagesError }}</span>
+        <button type="button" class="btn btn-ghost pm-btn" :disabled="!!busy" @click="refreshScriptPackages">重试</button>
       </div>
       <div v-if="scriptHostUnavailable" class="pm-host-hint" role="status">
-        <span><i class="ph ph-info"></i> 安装、授权并启用 OpenCode 脚本宿主后，可在此管理 Magpie / OpenCode 脚本包；首次安装脚本插件时也会自动准备宿主。</span>
-        <button class="btn btn-ghost pm-btn" :disabled="scriptHostPreparing || !!busy" @click="prepareScriptHost">
+        <span><i class="ph ph-info" aria-hidden="true"></i> 安装、授权并启用 OpenCode 脚本宿主后，可在此管理 Magpie / OpenCode 脚本包；首次安装脚本插件时也会自动准备宿主。</span>
+        <button type="button" class="btn btn-ghost pm-btn" :disabled="scriptHostPreparing || !!busy" @click="prepareScriptHost">
           <i v-if="scriptHostPreparing" class="ph ph-spinner-gap pm-spin"></i>
           {{ scriptHostPreparing ? "准备中…" : "安装并启用宿主" }}
         </button>
       </div>
-      <div v-if="scriptPackagesError" class="pm-alert warn" role="alert">
-        <span class="pm-alert-main"><i class="ph ph-warning-circle"></i>脚本包状态暂不可用：{{ scriptPackagesError }}</span>
-        <button class="btn btn-ghost pm-btn" :disabled="!!busy" @click="refreshScriptPackages">重试</button>
-      </div>
 
-      <div v-if="scriptPackages.length" class="pm-usage-tip">
-        <i class="ph ph-lightbulb"></i>
-        <span>脚本包安装完成即自动加载：先在本页点击「登录 渠道」完成凭据配置，再到本地网关「模型」页点击「拉取最新模型」即可调用。</span>
-      </div>
-
-      <div v-if="installedCards.length" class="pm-grid">
-        <article
-          v-for="p in installedCards"
-          :key="'i-' + p.id"
-          class="pm-card"
-          :class="{ 'is-off': !p.enabled }"
-        >
-          <div class="pm-card-head">
-            <div class="pm-icon"><i class="ph ph-puzzle-piece"></i></div>
-            <div class="pm-card-text">
-              <div class="pm-name-row">
-                <span class="pm-name">{{ p.name }}</span>
-                <span class="pm-ver">v{{ p.version }}</span>
-              </div>
-              <div class="pm-sub">
-                <span class="pm-dot" :class="{ running: p.running, warn: p.invalid || !p.compatible }"></span>
-                {{ p.running ? "运行中" : p.enabled ? "已启用" : "已停用" }}
-                <span class="pm-badge" :class="{ official: false, third: true }">AgentHub 内置</span>
-              </div>
+      <!-- 脚本插件：渠道操作按渠道分行，避免多个渠道的按钮混成一整面墙 -->
+      <template v-if="scriptPackages.length">
+          <div class="pm-section-head">
+            <div class="pm-section-title">
+              <span class="pm-section-ico"><i class="ph ph-code-block" aria-hidden="true"></i></span>
+              脚本插件<span class="pm-section-count">{{ scriptPackages.length }}</span>
             </div>
+            <div class="pm-section-desc">安装完成即自动加载：先登录渠道完成凭据配置，再到本地网关「模型」页点击「拉取最新模型」。</div>
           </div>
-          <div v-if="p.invalid && p.reason" class="pm-note danger">
-            <i class="ph ph-warning-circle"></i>{{ p.reason }}
-          </div>
-          <div class="pm-card-foot">
-            <button v-if="p.ui" class="btn btn-ghost pm-btn" :disabled="!!installedError || busy === 'open-' + p.id" @click="onOpen(p)">
-              {{ busy === 'open-' + p.id ? "打开中…" : "打开" }}
-            </button>
-            <button v-if="!p.invalid" class="btn btn-ghost pm-btn" :disabled="!!installedError || !!busy" @click="onTogglePlugin(p)">
-              {{ busy === 'toggle-' + p.id ? (p.enabled ? "停用中…" : "启用中…") : (p.enabled ? "停用" : "启用") }}
-            </button>
-            <button
-              v-if="!p.invalid && (catalogById.get(p.id)?.updatable || catalogById.get(p.id)?.repairable)"
-              class="btn btn-ghost pm-btn"
-              :disabled="!!installedError || !!busy"
-              @click="onInstallOne(p.id)"
-            >
-              <i v-if="busy === 'apply-' + p.id" class="ph ph-spinner-gap pm-spin"></i>
-              {{ busy === 'apply-' + p.id ? "更新中…" : (catalogById.get(p.id)?.repairable ? "修复" : "更新") }}
-            </button>
-            <button class="btn btn-ghost pm-btn danger" :disabled="!!installedError || busy === 'remove-' + p.id" @click="onUninstall(p)">
-              {{ busy === 'remove-' + p.id ? "卸载中…" : "卸载" }}
-            </button>
-          </div>
-        </article>
-      </div>
-      <div v-else-if="!scriptPackages.length && !scriptPackagesError && !installedError && !scriptHostUnavailable" class="pm-empty pm-empty-rich">
-        <i class="ph ph-puzzle-piece"></i>
-        <div class="pm-empty-title">尚未安装任何插件</div>
-        <div class="pm-empty-desc">切到「市场」选择 Magpie 插件或社区来源，点击「安装」即可开始。</div>
-      </div>
 
-      <div v-if="scriptPackages.length" class="pm-grid pm-script-installed">
-        <article v-for="pkg in scriptPackages" :key="'sp-' + pkg.id" class="pm-card" :class="{ 'is-off': pkg.enabled === false, 'is-busy': busy === 'script-remove-' + pkg.name || busy === 'script-toggle-' + pkg.name }">
-          <div class="pm-card-head">
-            <div class="pm-icon"><i class="ph ph-code-block"></i></div>
-            <div class="pm-card-text">
-              <div class="pm-name-row">
-                <span class="pm-name">{{ pkg.label || pkg.name }}</span>
-                <span class="pm-ver">v{{ pkg.version }}</span>
+          <div class="pm-grid pm-script-installed">
+            <article
+              v-for="pkg in scriptPackages"
+              :key="'sp-' + pkg.id"
+              class="pm-card pm-script-card"
+              :class="{
+                'is-off': pkg.enabled === false,
+                'is-busy': busy === 'script-remove-' + pkg.name || busy === 'script-toggle-' + pkg.name,
+              }"
+            >
+              <div class="pm-card-head">
+                <div class="pm-icon"><i class="ph ph-code-block" aria-hidden="true"></i></div>
+                <div class="pm-card-text">
+                  <div class="pm-name-row">
+                    <span class="pm-name" :title="pkg.label || pkg.name">{{ pkg.label || pkg.name }}</span>
+                    <span class="pm-ver">v{{ pkg.version }}</span>
+                  </div>
+                  <div class="pm-sub">
+                    <span class="pm-dot" :class="{ running: pkg.runtimeLoaded, warn: pkg.runtimeStatus === 'failed' || pkg.runtimeStatus === 'capacity' }"></span>
+                    <span>{{ scriptRuntimeLabel(pkg) }}</span>
+                    <span v-if="pkg.source" class="pm-sub-src" :title="pkg.source">· {{ sourceHost(pkg.source) }}</span>
+                  </div>
+                </div>
               </div>
-              <div class="pm-sub">
-                <span class="pm-dot" :class="{ running: pkg.runtimeLoaded, warn: pkg.runtimeStatus === 'failed' || pkg.runtimeStatus === 'capacity' }"></span>
-                {{ (pkg.providers || []).join("、") || "渠道加载中" }} · {{ pkg.runtimeStatus === "disabled" ? "已停用" : pkg.runtimeStatus === "capacity" ? "超过宿主并发包数上限" : pkg.runtimeStatus === "failed" ? "加载失败" : pkg.runtimeLoaded ? "运行中" : "等待宿主加载" }}
+
+              <div v-if="scriptPackageWarn(pkg)" class="pm-note warn">
+                <i class="ph ph-warning-circle" aria-hidden="true"></i>{{ scriptPackageWarn(pkg) }}
               </div>
+
+              <div v-if="(pkg.providers || []).length" class="pm-channel-list">
+                <div v-for="channel in pkg.providers || []" :key="'ch-' + channel" class="pm-channel-row">
+                  <div class="pm-channel-name" :title="channel">
+                    <i class="ph ph-plugs-connected" aria-hidden="true"></i><span>{{ channel }}</span>
+                  </div>
+                  <div class="pm-channel-actions">
+                    <button
+                      type="button"
+                      class="btn btn-ghost pm-btn pm-btn-xs"
+                      :title="`登录渠道 ${channel}`"
+                      :aria-label="`登录渠道 ${channel}`"
+                      :disabled="!!busy || !!scriptPackagesError || pkg.enabled === false || pkg.runtimeLoaded === false"
+                      @click="onScriptLogin(channel, pkg.name)"
+                    >
+                      <i v-if="busy === 'login-' + channel + '@' + pkg.name" class="ph ph-spinner-gap pm-spin"></i>
+                      {{ busy === 'login-' + channel + '@' + pkg.name ? "登录中…" : "登录" }}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-ghost pm-btn pm-btn-xs"
+                      :title="`查询 ${channel} 额度`"
+                      :aria-label="`查询 ${channel} 额度`"
+                      :disabled="!!busy || !!scriptPackagesError || pkg.enabled === false || pkg.runtimeLoaded === false"
+                      @click="onScriptAccountAction(channel, 'usage', pkg.name)"
+                    >
+                      <i v-if="busy === 'usage-' + channel + '@' + pkg.name" class="ph ph-spinner-gap pm-spin"></i>
+                      {{ busy === 'usage-' + channel + '@' + pkg.name ? "查询中…" : "额度" }}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-ghost pm-btn pm-btn-xs"
+                      :title="`签到 ${channel}`"
+                      :aria-label="`签到 ${channel}`"
+                      :disabled="!!busy || !!scriptPackagesError || pkg.enabled === false || pkg.runtimeLoaded === false"
+                      @click="onScriptAccountAction(channel, 'checkin', pkg.name)"
+                    >
+                      <i v-if="busy === 'checkin-' + channel + '@' + pkg.name" class="ph ph-spinner-gap pm-spin"></i>
+                      {{ busy === 'checkin-' + channel + '@' + pkg.name ? "签到中…" : "签到" }}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-ghost pm-btn pm-btn-xs"
+                      :title="`领取 ${channel}`"
+                      :aria-label="`领取 ${channel}`"
+                      :disabled="!!busy || !!scriptPackagesError || pkg.enabled === false || pkg.runtimeLoaded === false"
+                      @click="onScriptClaimAction(channel, 'claim', pkg.name)"
+                    >
+                      <i v-if="busy === 'claim-' + channel + '@' + pkg.name" class="ph ph-spinner-gap pm-spin"></i>
+                      {{ busy === 'claim-' + channel + '@' + pkg.name ? "领取中…" : "领取" }}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-ghost pm-btn pm-btn-xs"
+                      :title="`查询 ${channel} 领取状态`"
+                      :aria-label="`查询 ${channel} 领取状态`"
+                      :disabled="!!busy || !!scriptPackagesError || pkg.enabled === false || pkg.runtimeLoaded === false"
+                      @click="onScriptClaimAction(channel, 'claimStatus', pkg.name)"
+                    >
+                      <i v-if="busy === 'claimStatus-' + channel + '@' + pkg.name" class="ph ph-spinner-gap pm-spin"></i>
+                      {{ busy === 'claimStatus-' + channel + '@' + pkg.name ? "查询中…" : "状态" }}
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="pm-card-foot">
+                <button
+                  type="button"
+                  class="btn btn-ghost pm-btn"
+                  :disabled="!!busy || !!scriptPackagesError"
+                  :aria-label="`${pkg.enabled === false ? '启用' : pkg.runtimeStatus === 'failed' ? '重试加载' : '停用'} ${pkg.name}`"
+                  @click="onToggleScript(pkg)"
+                >
+                  <i v-if="busy === 'script-toggle-' + pkg.name" class="ph ph-spinner-gap pm-spin"></i>
+                  {{ busy === 'script-toggle-' + pkg.name ? (pkg.enabled === false ? "启用中…" : pkg.runtimeStatus === 'failed' ? "重试中…" : "停用中…") : (pkg.enabled === false ? "启用" : pkg.runtimeStatus === 'failed' ? "重试加载" : "停用") }}
+                </button>
+                <button type="button" class="btn btn-ghost pm-btn danger" :disabled="!!busy || !!scriptPackagesError" @click="onUninstallScript(pkg)">
+                  <i v-if="busy === 'script-remove-' + pkg.name" class="ph ph-spinner-gap pm-spin"></i>
+                  {{ busy === 'script-remove-' + pkg.name ? "卸载中…" : "卸载" }}
+                </button>
+              </div>
+            </article>
+          </div>
+        </template>
+        <div v-else-if="!scriptPackagesLoaded" class="pm-reading" role="status">
+          <i class="ph ph-spinner-gap pm-spin" aria-hidden="true"></i>正在读取脚本插件…
+        </div>
+
+        <!-- AgentHub 内置插件 -->
+        <template v-if="installedCards.length">
+          <div class="pm-section-head" :class="{ 'pm-section-gap': scriptPackages.length }">
+            <div class="pm-section-title">
+              <span class="pm-section-ico"><i class="ph ph-puzzle-piece" aria-hidden="true"></i></span>
+              AgentHub 内置插件<span class="pm-section-count">{{ installedCards.length }}</span>
             </div>
+            <div class="pm-section-desc">随主程序发布的签名插件；更新、修复、启停与卸载都在这里操作。</div>
           </div>
-          <div v-if="pkg.source" class="pm-sub pm-pkg-source" :title="pkg.source">
-            <span>来源：{{ sourceHost(pkg.source) }}</span>
+
+          <div class="pm-grid">
+            <article
+              v-for="p in installedCards"
+              :key="'i-' + p.id"
+              class="pm-card"
+              :class="{ 'is-off': !p.enabled }"
+            >
+              <div class="pm-card-head">
+                <div class="pm-icon"><i class="ph ph-puzzle-piece" aria-hidden="true"></i></div>
+                <div class="pm-card-text">
+                  <div class="pm-name-row">
+                    <span class="pm-name" :title="p.name">{{ p.name }}</span>
+                    <span class="pm-ver">v{{ p.version }}</span>
+                  </div>
+                  <div class="pm-sub">
+                    <span class="pm-dot" :class="{ running: p.running, warn: p.invalid || !p.compatible }"></span>
+                    <span>{{ p.running ? "运行中" : p.enabled ? "已启用" : "已停用" }}</span>
+                    <span class="pm-badge official">AgentHub 内置</span>
+                  </div>
+                </div>
+              </div>
+              <div v-if="p.invalid && p.reason" class="pm-note danger">
+                <i class="ph ph-warning-circle" aria-hidden="true"></i>{{ p.reason }}
+              </div>
+              <div class="pm-card-foot">
+                <button v-if="p.ui && !p.invalid" type="button" class="btn btn-ghost pm-btn" :disabled="!!installedError || busy === 'open-' + p.id" @click="onOpen(p)">
+                  {{ busy === 'open-' + p.id ? "打开中…" : "打开" }}
+                </button>
+                <button v-if="!p.invalid" type="button" class="btn btn-ghost pm-btn" :disabled="!!installedError || !!busy" @click="onTogglePlugin(p)">
+                  {{ busy === 'toggle-' + p.id ? (p.enabled ? "停用中…" : "启用中…") : (p.enabled ? "停用" : "启用") }}
+                </button>
+                <button
+                  v-if="!p.invalid && (catalogById.get(p.id)?.updatable || catalogById.get(p.id)?.repairable)"
+                  type="button"
+                  class="btn btn-ghost pm-btn"
+                  :disabled="!!installedError || !!busy"
+                  @click="onInstallOne(p.id)"
+                >
+                  <i v-if="busy === 'apply-' + p.id" class="ph ph-spinner-gap pm-spin"></i>
+                  {{ busy === 'apply-' + p.id ? "更新中…" : (catalogById.get(p.id)?.repairable ? "修复" : "更新") }}
+                </button>
+                <button type="button" class="btn btn-ghost pm-btn danger" :disabled="!!installedError || busy === 'remove-' + p.id" @click="onUninstall(p)">
+                  {{ busy === 'remove-' + p.id ? "卸载中…" : "卸载" }}
+                </button>
+              </div>
+            </article>
           </div>
-          <div class="pm-card-foot">
-            <button class="btn btn-ghost pm-btn" :disabled="!!busy || !!scriptPackagesError" :aria-label="`${pkg.enabled === false ? '启用' : pkg.runtimeStatus === 'failed' ? '重试加载' : '停用'} ${pkg.name}`" @click="onToggleScript(pkg)">
-              <i v-if="busy === 'script-toggle-' + pkg.name" class="ph ph-spinner-gap pm-spin"></i>
-              {{ busy === 'script-toggle-' + pkg.name ? (pkg.enabled === false ? "启用中…" : pkg.runtimeStatus === 'failed' ? "重试中…" : "停用中…") : (pkg.enabled === false ? "启用" : pkg.runtimeStatus === 'failed' ? "重试加载" : "停用") }}
-            </button>
-            <button
-              v-for="channel in pkg.providers || []"
-              :key="'login-' + channel"
-              class="btn btn-ghost pm-btn"
-              :disabled="!!busy || !!scriptPackagesError || pkg.enabled === false || pkg.runtimeLoaded === false"
-              @click="onScriptLogin(channel, pkg.name)"
-            >
-              {{ busy === 'login-' + channel + '@' + pkg.name ? "登录中…" : `登录 ${channel}` }}
-            </button>
-            <button
-              v-for="channel in pkg.providers || []"
-              :key="'usage-' + channel"
-              class="btn btn-ghost pm-btn"
-              :disabled="!!busy || !!scriptPackagesError || pkg.enabled === false || pkg.runtimeLoaded === false"
-              @click="onScriptAccountAction(channel, 'usage', pkg.name)"
-            >
-              {{ busy === 'usage-' + channel + '@' + pkg.name ? "查询中…" : `额度 ${channel}` }}
-            </button>
-            <button
-              v-for="channel in pkg.providers || []"
-              :key="'checkin-' + channel"
-              class="btn btn-ghost pm-btn"
-              :disabled="!!busy || !!scriptPackagesError || pkg.enabled === false || pkg.runtimeLoaded === false"
-              @click="onScriptAccountAction(channel, 'checkin', pkg.name)"
-            >
-              {{ busy === 'checkin-' + channel + '@' + pkg.name ? "签到中…" : `签到 ${channel}` }}
-            </button>
-            <button
-              v-for="channel in pkg.providers || []"
-              :key="'claim-' + channel"
-              class="btn btn-ghost pm-btn"
-              :disabled="!!busy || !!scriptPackagesError || pkg.enabled === false || pkg.runtimeLoaded === false"
-              @click="onScriptClaimAction(channel, 'claim', pkg.name)"
-            >
-              {{ busy === 'claim-' + channel + '@' + pkg.name ? "领取中…" : `领取 ${channel}` }}
-            </button>
-            <button
-              v-for="channel in pkg.providers || []"
-              :key="'claim-status-' + channel"
-              class="btn btn-ghost pm-btn"
-              :disabled="!!busy || !!scriptPackagesError || pkg.enabled === false || pkg.runtimeLoaded === false"
-              @click="onScriptClaimAction(channel, 'claimStatus', pkg.name)"
-            >
-              {{ busy === 'claimStatus-' + channel + '@' + pkg.name ? "查询中…" : `领取状态 ${channel}` }}
-            </button>
-            <button class="btn btn-ghost pm-btn danger" :disabled="!!busy || !!scriptPackagesError" @click="onUninstallScript(pkg)">
-              <i v-if="busy === 'script-remove-' + pkg.name" class="ph ph-spinner-gap pm-spin"></i>
-              {{ busy === 'script-remove-' + pkg.name ? "卸载中…" : "卸载" }}
-            </button>
+        </template>
+        <div v-else-if="!installedLoaded" class="pm-reading" role="status">
+          <i class="ph ph-spinner-gap pm-spin" aria-hidden="true"></i>正在读取内置插件…
+        </div>
+
+        <div v-if="installedLoaded && scriptPackagesLoaded && !installedCards.length && !scriptPackages.length && !scriptPackagesError && !installedError && !scriptHostUnavailable" class="pm-empty pm-empty-rich">
+          <i class="ph ph-puzzle-piece" aria-hidden="true"></i>
+          <div class="pm-empty-title">尚未安装任何插件</div>
+          <div class="pm-empty-desc">切到「市场」选择 Magpie 插件或社区来源，点击「信任并安装」即可开始。</div>
+          <div class="pm-empty-actions">
+            <button type="button" class="btn btn-ghost pm-btn" @click="switchTab('market')">去市场看看</button>
           </div>
-        </article>
-      </div>
+        </div>
     </div>
 
     <!-- ============ 历史 tab ============ -->
-    <div v-show="activeTab === 'history'" ref="historyBodyRef" class="pm-body" @scroll.passive="onHistoryScroll">
+    <div v-show="activeTab === 'history'" id="pm-panel-history" ref="historyBodyRef" class="pm-body pm-history-body" role="tabpanel" aria-label="插件操作历史" @scroll.passive="onHistoryScroll">
       <div class="pm-history-tools">
-        <span class="pm-history-count">共 {{ historyTotal }} 条操作</span>
-        <button class="btn btn-ghost pm-btn" :disabled="historyLoading" @click="loadHistory">
-          <i v-if="historyLoading" class="ph ph-spinner-gap pm-spin"></i>
+        <span class="pm-history-count">{{ historyLoading && !historyLoaded ? "正在读取操作记录…" : `共 ${historyTotal} 条操作` }}</span>
+        <button type="button" class="btn btn-ghost pm-btn" :disabled="historyLoading" @click="refreshHistory">
+          <i class="ph ph-arrow-clockwise" :class="{ 'pm-spin': historyLoading }"></i>
           {{ historyLoading ? "刷新中…" : "刷新" }}
         </button>
       </div>
-      <div v-if="historyError" class="pm-history-error" role="alert">
-        <span>{{ historyError }}</span>
-        <button class="btn btn-ghost pm-btn" :disabled="historyLoading" @click="retryHistory">重试</button>
+
+      <div v-if="historyError" class="pm-alert danger" role="alert">
+        <span class="pm-alert-main"><i class="ph ph-warning-circle" aria-hidden="true"></i>{{ historyError }}</span>
+        <button type="button" class="btn btn-ghost pm-btn" :disabled="historyLoading" @click="retryHistory">重试</button>
       </div>
-      <div v-if="historyLoading && !history.length" class="pm-empty">正在读取历史…</div>
-      <div v-else-if="!history.length && !historyError" class="pm-empty">暂无操作历史记录</div>
-      <div v-else-if="history.length" class="pm-history-list">
-        <div v-for="(entry, index) in history" :key="`${entry.ts}-${entry.op}-${index}`" class="pm-history-row">
-          <span class="pm-dot" :class="{ warn: entry.level === 'error' || entry.level === 'warn', running: entry.level === 'info' }"></span>
-          <div class="pm-history-main">
-            <div class="pm-history-title"><span class="pm-history-action">{{ historyAction(entry.op) }}</span><span>{{ entry.message || "插件操作" }}</span></div>
-            <div class="pm-history-meta">
-              <span v-if="entry.target">{{ entry.target }}</span>
-              <span>{{ formatDateTime(entry.ts, true) }} · {{ timeAgo(entry.ts) }}</span>
+
+      <div v-if="historyLoading && !history.length" class="pm-empty pm-empty-rich">
+        <i class="ph ph-spinner-gap pm-spin" aria-hidden="true"></i>
+        <div class="pm-empty-title">正在读取历史…</div>
+      </div>
+      <div v-else-if="!history.length && !historyError && historyLoaded" class="pm-empty pm-empty-rich">
+        <i class="ph ph-clock-counter-clockwise" aria-hidden="true"></i>
+        <div class="pm-empty-title">暂无操作历史记录</div>
+        <div class="pm-empty-desc">安装、更新、启停、卸载与脚本渠道登录等操作会记录在这里；浏览目录不会写入历史。</div>
+      </div>
+      <div v-else-if="history.length" class="pm-history-wrap">
+        <div class="pm-history-list">
+          <div v-for="(entry, index) in history" :key="`${entry.ts}-${entry.op}-${index}`" class="pm-history-row">
+            <span class="pm-dot" :class="{ warn: entry.level === 'error' || entry.level === 'warn', running: entry.level === 'info' }"></span>
+            <div class="pm-history-main">
+              <div class="pm-history-title">
+                <span class="pm-history-action">{{ historyAction(entry.op) }}</span>
+                <span class="pm-history-msg">{{ entry.message || "插件操作" }}</span>
+              </div>
+              <div class="pm-history-meta">
+                <span v-if="entry.target" class="pm-history-target">{{ entry.target }}</span>
+                <span>{{ formatDateTime(entry.ts, true) }} · {{ timeAgo(entry.ts) }}</span>
+              </div>
             </div>
           </div>
         </div>
-        <button v-if="historyCursor < historyTotal" class="btn btn-ghost pm-history-more" :disabled="historyLoading" @click="historyMore">
+        <button v-if="historyCursor < historyTotal" type="button" class="btn btn-ghost pm-history-more" :disabled="historyLoading" @click="historyMore">
           <i v-if="historyLoading" class="ph ph-spinner-gap pm-spin"></i>
           {{ historyLoading ? "加载中…" : `加载更多（已显示 ${historyCursor} / ${historyTotal}）` }}
         </button>
@@ -1628,15 +1951,15 @@ watch(publisherFilter, () => {
 </template>
 
 <style scoped>
-/* 容器：填满父容器高度，正文区可滚动；padding 让内容不贴弹窗边缘 */
+/* 容器：只负责纵向分配；高度由外层弹窗（.ps-market-dialog）的全局样式撑满，不依赖 height:100% 链 */
 .plugin-market {
-  flex: 1 1 auto;
+  flex: 1 1 0;
+  min-height: 0;
   display: flex;
   flex-direction: column;
-  height: 100%;
-  min-height: 0;
-  padding: 0 16px 12px;
+  padding: 12px 20px 16px;
   color: var(--text);
+  overflow: hidden;
 }
 
 /* 动画 */
@@ -1653,43 +1976,45 @@ watch(publisherFilter, () => {
 
 /* ---- 顶栏：tabs 在左，搜索 + 来源选择在右 ---- */
 .pm-header {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  gap: 8px 16px;
   flex-wrap: wrap;
-  padding: 4px 2px 12px;
-  flex: none;
+  padding: 0 0 10px;
 }
 .pm-tabs {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 0;
 }
 .pm-tab {
   position: relative;
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: var(--ctl-h, 30px);
-  padding: 0 4px;
-  margin-right: 12px;
+  height: 32px;
+  padding: 0 2px;
+  margin-right: 18px;
   border: none;
+  border-radius: 0;
   background: transparent;
   color: var(--text-2);
   font-size: 13px;
-  font-weight: 550;
+  font-weight: 600;
   font-family: var(--font-ui);
   cursor: pointer;
   white-space: nowrap;
   transition: color 0.15s;
 }
+.pm-tab:last-child { margin-right: 0; }
 .pm-tab::after {
   content: "";
   position: absolute;
   left: 0;
   right: 0;
-  bottom: -6px;
+  bottom: 0;
   height: 2px;
   border-radius: var(--r-pill);
   background: transparent;
@@ -1741,6 +2066,7 @@ watch(publisherFilter, () => {
   border-color: var(--accent-line);
   color: var(--text);
 }
+.pm-search:focus-within { background: color-mix(in srgb, var(--text) 4%, transparent); }
 .pm-search > .ph { font-size: 14px; flex-shrink: 0; }
 .pm-search input {
   border: none;
@@ -1749,7 +2075,7 @@ watch(publisherFilter, () => {
   color: var(--text);
   font-size: 12.5px;
   font-family: var(--font-ui);
-  width: 168px;
+  width: 192px;
   min-width: 0;
 }
 .pm-search input::placeholder { color: var(--text-3); }
@@ -1975,37 +2301,57 @@ watch(publisherFilter, () => {
   overflow-wrap: anywhere;
 }
 
-/* ---- 市场包装：使用说明 + 卡片正文 ---- */
+/* ---- 市场包装：使用指引 + 卡片正文都在同一滚动区内 ---- */
 .pm-market-wrap {
-  flex: 1;
+  flex: 1 1 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
 }
 .pm-guide {
-  flex: none;
-  margin-bottom: 10px;
-  padding: 9px 12px 10px;
+  margin-bottom: 12px;
+  padding: 8px 12px;
   border: 1px solid var(--line);
   border-radius: var(--r-md);
   background: var(--bg-soft);
+  transition: border-color 0.15s ease;
+}
+.pm-guide.open {
+  padding-bottom: 10px;
+  border-color: var(--line-strong);
 }
 .pm-guide-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  min-height: 24px;
 }
 .pm-guide-title {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 12.5px;
+  min-width: 0;
+  font-size: 12px;
   font-weight: 600;
   color: var(--text);
 }
-.pm-guide-title .ph { color: var(--accent-strong); font-size: 14px; }
+.pm-guide-title .ph { color: var(--accent-strong); font-size: 14px; flex: none; }
+.pm-guide-flow {
+  min-width: 0;
+  margin-left: 4px;
+  padding-left: 9px;
+  border-left: 1px solid var(--line);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  font-weight: 450;
+  color: var(--text-3);
+}
 .pm-guide-toggle {
+  flex: none;
   display: inline-flex;
   align-items: center;
   gap: 3px;
@@ -2017,14 +2363,16 @@ watch(publisherFilter, () => {
   font-size: 11px;
   font-family: var(--font-ui);
   cursor: pointer;
+  transition: color 0.15s, background 0.15s;
 }
 .pm-guide-toggle:hover { color: var(--text); background: color-mix(in srgb, var(--text) 6%, transparent); }
+.pm-guide-toggle:focus-visible { outline: 2px solid var(--accent-line); outline-offset: 1px; }
 .pm-guide-steps {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
-  gap: 8px 16px;
-  margin-top: 9px;
-  padding-top: 9px;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 9px 18px;
+  margin-top: 8px;
+  padding-top: 8px;
   border-top: 1px solid var(--line);
 }
 .pm-guide-step {
@@ -2062,13 +2410,15 @@ watch(publisherFilter, () => {
 }
 .pm-guide-text strong { color: var(--text-2); font-weight: 600; }
 
-/* ---- 正文：可滚动区域 ---- */
+/* ---- 正文：可滚动区域（滚动条样式由 global.css 统一提供） ---- */
 .pm-body {
-  flex: 1;
+  flex: 1 1 0;
   min-height: 0;
+  min-width: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   overscroll-behavior: contain;
-  padding: 2px 10px 16px 2px;
+  padding: 0 10px 18px 2px;
 }
 
 /* ---- 卡片网格：响应式多列 ---- */
@@ -2090,11 +2440,11 @@ watch(publisherFilter, () => {
 }
 .pm-card:hover {
   border-color: var(--line-strong);
-  box-shadow: 0 6px 18px -10px rgba(0, 0, 0, 0.5);
+  box-shadow: 0 6px 18px -10px color-mix(in srgb, var(--text) 40%, transparent);
   transform: translateY(-1px);
 }
 .pm-card.is-off { opacity: 0.78; }
-.pm-card.is-broken { border-color: rgba(242, 109, 109, 0.32); }
+.pm-card.is-broken { border-color: color-mix(in srgb, var(--danger) 36%, transparent); }
 .pm-card.is-busy {
   border-color: var(--accent-line);
   box-shadow: 0 0 0 1px var(--accent-dim);
@@ -2129,6 +2479,7 @@ watch(publisherFilter, () => {
   overflow: hidden;
 }
 .pm-icon img { width: 100%; height: 100%; object-fit: cover; }
+.pm-icon > .ph { line-height: 1; }
 .pm-card-text { flex: 1; min-width: 0; }
 .pm-name-row {
   display: flex;
@@ -2167,7 +2518,16 @@ watch(publisherFilter, () => {
   white-space: nowrap;
   max-width: 100%;
 }
-.pm-pkg-source { margin-top: 0; }
+.pm-stat {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  color: var(--text-3);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  flex: none;
+}
+.pm-stat .ph { font-size: 11px; }
 .pm-badge {
   display: inline-flex;
   align-items: center;
@@ -2263,10 +2623,16 @@ watch(publisherFilter, () => {
   gap: 10px;
   margin-bottom: 10px;
   padding: 9px 12px;
-  border: 1px solid var(--warn);
+  border: 1px solid color-mix(in srgb, var(--warn) 55%, transparent);
   border-radius: var(--r-ctl);
+  background: color-mix(in srgb, var(--warn) 6%, transparent);
   color: var(--text-2);
   font-size: 12px;
+}
+.pm-alert.danger {
+  border-color: color-mix(in srgb, var(--danger) 55%, transparent);
+  background: var(--danger-dim);
+  color: var(--text);
 }
 .pm-alert-main {
   display: inline-flex;
@@ -2277,6 +2643,7 @@ watch(publisherFilter, () => {
   overflow-wrap: anywhere;
 }
 .pm-alert-main > .ph { color: var(--warn); margin-top: 2px; flex: none; }
+.pm-alert.danger .pm-alert-main > .ph { color: var(--danger); }
 .pm-alert-actions { display: inline-flex; gap: 8px; flex-wrap: wrap; }
 
 .pm-loading-line {
@@ -2288,13 +2655,21 @@ watch(publisherFilter, () => {
   font-size: 11.5px;
 }
 
-/* 发布者筛选 chips */
+/* 发布者筛选 chips：吸顶在滚动区顶部，列表滚到下方仍可直接切换 */
 .pm-filters {
+  position: sticky;
+  top: 0;
+  z-index: 6;
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
-  margin-bottom: 10px;
+  margin: 0 -10px 10px -2px;
+  padding: 8px 10px 8px 2px;
+  border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--panel) 90%, transparent);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
 }
 .pm-filters-label {
   margin-right: 2px;
@@ -2425,7 +2800,7 @@ watch(publisherFilter, () => {
   font-size: 11px;
 }
 
-/* 空态 */
+/* 空态与读取态 */
 .pm-empty {
   padding: 34px 0;
   text-align: center;
@@ -2437,7 +2812,10 @@ watch(publisherFilter, () => {
   flex-direction: column;
   align-items: center;
   gap: 6px;
-  padding: 44px 16px;
+  padding: 40px 16px;
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--text) 2%, transparent);
 }
 .pm-empty-rich > .ph { font-size: 26px; color: var(--text-3); opacity: 0.7; }
 .pm-empty-title { font-size: 13px; font-weight: 600; color: var(--text-2); }
@@ -2446,6 +2824,63 @@ watch(publisherFilter, () => {
   font-size: 11.5px;
   line-height: 1.6;
   color: var(--text-3);
+}
+.pm-empty-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+.pm-reading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 40px 0;
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+/* 已安装 tab：分区标题 */
+.pm-section-head {
+  margin: 0 0 10px;
+  padding: 0 2px;
+}
+.pm-section-gap { margin-top: 20px; }
+.pm-section-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.pm-section-ico {
+  display: inline-grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: var(--r-sm);
+  background: var(--accent-dim);
+  color: var(--accent-strong);
+  font-size: 13px;
+}
+.pm-section-count {
+  padding: 1px 6px;
+  border-radius: var(--r-pill);
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+  color: var(--text-2);
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.pm-section-desc {
+  margin-top: 3px;
+  padding-left: 29px;
+  color: var(--text-3);
+  font-size: 11px;
+  line-height: 1.5;
 }
 
 /* 已安装 tab 提示 */
@@ -2459,74 +2894,136 @@ watch(publisherFilter, () => {
   padding: 9px 12px;
   border: 1px solid var(--line);
   border-radius: var(--r-ctl);
+  background: var(--bg-soft);
   color: var(--text-2);
   font-size: 12px;
 }
-.pm-host-hint > span { display: inline-flex; align-items: flex-start; gap: 6px; flex: 1; min-width: 200px; }
+.pm-host-hint > span { display: inline-flex; align-items: flex-start; gap: 6px; flex: 1; min-width: 200px; line-height: 1.5; }
 .pm-host-hint .ph { color: var(--info); flex: none; margin-top: 1px; }
-.pm-usage-tip {
+
+/* 脚本插件卡：每个渠道单独一行，操作收拢在行内 */
+.pm-script-card { gap: 9px; }
+.pm-channel-list {
   display: flex;
-  align-items: flex-start;
-  gap: 7px;
-  margin-bottom: 10px;
-  padding: 8px 11px;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 1px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+.pm-channel-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 8px;
+  padding: 5px 7px;
   border: 1px solid var(--line);
-  border-radius: var(--r-ctl);
-  background: var(--bg-soft);
+  border-radius: var(--r-sm);
+  background: color-mix(in srgb, var(--text) 3%, transparent);
+}
+.pm-channel-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 1 1 72px;
+  min-width: 0;
   color: var(--text-2);
   font-size: 11.5px;
-  line-height: 1.55;
+  font-weight: 550;
 }
-.pm-usage-tip .ph { color: var(--accent-strong); flex: none; margin-top: 2px; }
+.pm-channel-name .ph { color: var(--accent-strong); font-size: 12px; flex: none; }
+.pm-channel-name span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pm-channel-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 4px;
+  flex: 1 1 auto;
+}
+.pm-btn-xs {
+  height: 22px;
+  padding: 0 7px;
+  font-size: 10.5px;
+  line-height: 1;
+}
+.pm-btn-xs .ph { font-size: 10px; }
 
 /* 历史 tab */
 .pm-history-tools {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 10px;
   padding: 0 2px 10px;
 }
+.pm-history-tools .pm-btn { height: 24px; font-size: 11px; }
 .pm-history-count,
-.pm-history-meta { color: var(--text-3); font-size: 11px; }
-.pm-history-error {
+.pm-history-meta { color: var(--text-3); font-size: 11px; font-variant-numeric: tabular-nums; }
+.pm-history-wrap {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 10px 12px;
-  margin-bottom: 10px;
-  border: 1px solid var(--danger);
-  border-radius: var(--r-ctl);
-  color: var(--danger);
-  font-size: 12px;
+  flex-direction: column;
+  min-width: 0;
 }
 .pm-history-list {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--bg-soft);
 }
 .pm-history-row {
   display: flex;
   align-items: flex-start;
   gap: 10px;
-  padding: 11px 10px;
+  padding: 11px 0;
   border-bottom: 1px solid var(--line);
 }
+.pm-history-row:last-child { border-bottom: none; }
 .pm-history-row > .pm-dot { margin-top: 5px; }
 .pm-history-main { min-width: 0; flex: 1; }
 .pm-history-title {
   display: flex;
-  gap: 8px;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 8px;
   color: var(--text);
   font-size: 12px;
+  line-height: 1.5;
   overflow-wrap: anywhere;
 }
-.pm-history-action { flex: none; color: var(--accent-strong); }
+.pm-history-action {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  height: 17px;
+  padding: 0 6px;
+  border: 1px solid var(--accent-line);
+  border-radius: var(--r-pill);
+  background: var(--accent-dim);
+  color: var(--accent-strong);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+}
+.pm-history-msg { min-width: 0; overflow-wrap: anywhere; }
 .pm-history-meta {
   display: flex;
   flex-wrap: wrap;
-  gap: 10px;
+  gap: 4px 10px;
   margin-top: 4px;
+}
+.pm-history-target {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .pm-history-more {
   display: flex;
@@ -2536,9 +3033,24 @@ watch(publisherFilter, () => {
 }
 
 @media (max-width: 720px) {
-  .plugin-market { padding: 0 10px 10px; }
-  .pm-search input { width: 120px; }
+  .plugin-market { padding: 10px 12px 12px; }
+  .pm-search input { width: 128px; }
   .pm-grid { grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); }
   .pm-picker-menu { width: 300px; }
+  .pm-guide-flow { display: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pm-spin,
+  .pm-card.is-pulse,
+  .pm-sk-block,
+  .pm-sk-line,
+  .pm-inline-fill,
+  .pm-progress-track.indet .pm-progress-fill { animation: none; }
+  .pm-card,
+  .pm-search,
+  .pm-icon-btn,
+  .pm-picker-trigger,
+  .pm-tab { transition: none; }
 }
 </style>

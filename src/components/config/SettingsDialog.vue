@@ -191,36 +191,18 @@ const dialogHeight = computed(() => {
   color: var(--text-3);
   margin-top: 2px;
 }
-.settings-dialog {
-  max-width: calc(100vw - 48px);
-}
-/* 本弹窗：尺寸固定为主窗口的 3/4（宽高各 :style 绑定，见 script 的 dialogWidth / dialogHeight），
-   窗口 resize 即等比缩放；min/max 只做"贴窗口边界"的兜底，不是 min(固定px,…) 的混合口径 */
-.sd-dialog {
-  min-width: 680px;
-  min-height: 420px;
-  max-height: calc(100vh - 48px);
-  display: flex;
-  flex-direction: column;
-}
-/* 头部固定高，弹性盒里不参与伸缩 */
-.sd-dialog :deep(.el-dialog__header) {
-  flex: none;
-}
-/* body 不再写死 min(640px,…)：弹窗高度已由外层定死，剩余空间整份交给 body，
-   body 内部再分配（左列导航 / 右列内容），超高由右列自己滚 */
-.settings-dialog :deep(.el-dialog__body) {
-  padding: 14px 16px 16px;
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow: hidden;
-}
-/* 版式容器：填满 body 给的全部高度（旧口径写死 min(560px,…) 已删） */
+/* 弹窗本体（.settings-dialog / .sd-dialog）的尺寸、max-height 与 flex 高度链写在文件末尾的非 scoped <style>：
+   el-dialog 开启 append-to-body 后会被 Teleport 到 body，scoped 的 data-v-* 不会落到 .el-dialog 节点上。 */
+/* 版式容器：填满 body 通过 flex 分配到的全部高度；min-height:0 让右列 .sd-scroll 可以独立滚动 */
 .sd-layout {
+  flex: 1 1 0;
+  min-height: 0;
   display: grid;
   grid-template-columns: 176px minmax(0, 1fr);
+  /* 单行高度锁定为容器高度：不用 auto 行，否则右列内容会把行撑高、导致 .sd-scroll 拿不到固定高度而不滚动 */
+  grid-template-rows: minmax(0, 1fr);
   gap: 14px;
-  height: 100%;
+  overflow: hidden;
 }
 .sd-nav {
   display: flex;
@@ -290,28 +272,61 @@ const dialogHeight = computed(() => {
   display: flex;
   flex-direction: column;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 2px 6px 2px 2px;
-}
-.sd-scroll::-webkit-scrollbar {
-  width: 6px;
 }
 /* 页签外层 div：允许收缩（min-width/height:0 让内部宽表格不撑破右列），
    不设 height:100% —— 内容不足一屏时若强撑满会在弹窗底部留一大块空白；
    纵向滚动统一交给父级 .sd-scroll，内容组件（flex 列）按自身高度铺开即可 */
 .sd-pane {
+  flex: none;
   min-width: 0;
   min-height: 0;
+}
+</style>
+
+<style>
+/* 全局样式：用唯一类名限定作用范围。
+   el-dialog 的 append-to-body 让 .el-dialog 节点位于 body 下而非组件根内，父组件 scoped 的 data-v-* 不会落在它上面，
+   因此 max-height / flex 高度链 / 窄窗口兜底必须写在这里，否则 body 不参与伸缩（此前 dialog 高 675px 而 body 高达 1180px）。 */
+.el-dialog.settings-dialog {
+  max-width: calc(100vw - 48px);
+}
+/* 本弹窗：尺寸固定为主窗口的 3/4（宽高各 :style 绑定，见 script 的 dialogWidth / dialogHeight），
+   窗口 resize 即等比缩放；min/max 只做"贴窗口边界"的兜底，不是 min(固定px,…) 的混合口径 */
+.el-dialog.sd-dialog {
+  min-width: 680px;
+  min-height: 420px;
+  max-height: calc(100vh - 48px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+/* 头部固定高，弹性盒里不参与伸缩 */
+.el-dialog.sd-dialog .el-dialog__header {
+  flex: none;
+  margin-right: 0;
+}
+/* body 不再写死 min(640px,…)：弹窗高度已由外层定死，剩余空间整份交给 body，
+   body 内部再分配（左列导航 / 右列内容），超高由右列自己滚 */
+.el-dialog.sd-dialog .el-dialog__body {
+  flex: 1 1 0;
+  min-height: 0;
+  padding: 14px 16px 16px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
 }
 /* 窄窗口兜底：680px 最小宽会顶出小窗口（比如半屏），此时让位给"贴边"，
    与 script 里 <800px 强制贴边的口径一致 */
 @media (max-width: 760px) {
-  .sd-dialog {
+  .el-dialog.sd-dialog {
     min-width: 0;
   }
 }
 /* 矮窗口兜底：420px 最小高同理 */
 @media (max-height: 480px) {
-  .sd-dialog {
+  .el-dialog.sd-dialog {
     min-height: 0;
   }
 }
