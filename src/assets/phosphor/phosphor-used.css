@@ -211,6 +211,9 @@
 .ph.ph-dots-six-vertical:before {
   content: "\eae2";
 }
+.ph.ph-dots-three:before {
+  content: "\e1fe";
+}
 .ph.ph-download-simple:before {
   content: "\e20c";
 }

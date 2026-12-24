@@ -766,46 +766,67 @@ async function startExtension(item) {
   }
   const previous = procs.get(m.id);
   if (previous?.transport?.ready) return { ok: true, already: true };
-  if (previous?.starting) return { ok: false, message: "正在启动" };
+  // 首屏会并发请求“已装列表”和“脚本目录”，冷启动期间多个调用必须共享同一次启动，
+  // 不能把后到者直接判成“正在启动”并让界面误以为启动失败。
+  if (previous?.starting) {
+    if (previous.startPromise) return previous.startPromise;
+    return { ok: false, message: "正在启动" };
+  }
   const generation = ++nextGeneration;
-  const p = { child: null, starting: true, stopping: false, restarts: previous?.restarts || [], lastError: "" };
+  const p = { child: null, starting: true, stopping: false, restarts: previous?.restarts || [], lastError: "", startPromise: null };
   procs.set(m.id, p);
   clearTimeout(previous?.restartTimer);
-  if (previous?.transport) await previous.transport.stop();
-  if (p.stopping || procs.get(m.id) !== p) { p.starting = false; return { ok: false, message: "已取消启动" }; }
-  const launch = await scriptHostLaunchOptions(m);
-  const transport = p.transport = new StdioTransport({
-    directory: item.dir, dataDir: dataDir(m.id), privateStoreKey: privateStoreKeyOf(m), generation,
-    verification: extensionVerification(), killTree,
-    nodeArgs: launch.nodeArgs || [],
-    extraEnv: launch.extraEnv || {},
-    bindSession: (peer, identity) => ctx?.bindExtensionSession?.(peer, identity, m) || (() => {}),
-    onExit: event => {
-      if (procs.get(m.id) !== p || p.transport !== transport || event.generation !== generation) return;
-      p.child = null;
+  let run;
+  run = (async () => {
+    try {
+      if (previous?.transport) {
+        try { await previous.transport.stop(); } catch { /* 旧进程停止失败不阻断新启动 */ }
+      }
+      if (p.stopping || procs.get(m.id) !== p) return { ok: false, message: "已取消启动" };
+      const launch = await scriptHostLaunchOptions(m);
+      const transport = p.transport = new StdioTransport({
+        directory: item.dir, dataDir: dataDir(m.id), privateStoreKey: privateStoreKeyOf(m), generation,
+        verification: extensionVerification(), killTree,
+        nodeArgs: launch.nodeArgs || [],
+        extraEnv: launch.extraEnv || {},
+        bindSession: (peer, identity) => ctx?.bindExtensionSession?.(peer, identity, m) || (() => {}),
+        onExit: event => {
+          if (procs.get(m.id) !== p || p.transport !== transport || event.generation !== generation) return;
+          p.child = null;
+          invalidateSessionSnapshot();
+          if (event.stopping || p.stopping || !readState().plugins[m.id]?.enabled) return;
+          p.restarts = p.restarts.filter(time => Date.now() - time < RESTART_WINDOW_MS);
+          if (p.restarts.length >= 5) { p.lastError = "插件连续退出，已熔断自动重启"; return; }
+          p.restarts.push(Date.now());
+          p.lastError = "插件进程退出，等待退避重启";
+          p.restartTimer = setTimeout(() => {
+            if (procs.get(m.id) === p && !p.stopping && readState().plugins[m.id]?.enabled) start(m.id).catch(() => {});
+          }, Math.min(60000, 1000 * 2 ** (p.restarts.length - 1)));
+          p.restartTimer.unref?.();
+        },
+      });
+      try {
+        await transport.start();
+        p.child = transport.child;
+        if (procs.get(m.id) !== p || p.stopping) { await transport.stop(); invalidateSessionSnapshot(); return { ok: false, message: "已取消启动" }; }
+        invalidateSessionSnapshot();
+        return { ok: true };
+      } catch {
+        p.lastError = "插件启动、完整性校验或握手失败";
+        invalidateSessionSnapshot();
+        return { ok: false, message: p.lastError };
+      }
+    } catch (error) {
+      p.lastError = String(error?.message || error || "插件启动失败");
       invalidateSessionSnapshot();
-      if (event.stopping || p.stopping || !readState().plugins[m.id]?.enabled) return;
-      p.restarts = p.restarts.filter(time => Date.now() - time < RESTART_WINDOW_MS);
-      if (p.restarts.length >= 5) { p.lastError = "插件连续退出，已熔断自动重启"; return; }
-      p.restarts.push(Date.now());
-      p.lastError = "插件进程退出，等待退避重启";
-      p.restartTimer = setTimeout(() => {
-        if (procs.get(m.id) === p && !p.stopping && readState().plugins[m.id]?.enabled) start(m.id).catch(() => {});
-      }, Math.min(60000, 1000 * 2 ** (p.restarts.length - 1)));
-      p.restartTimer.unref?.();
-    },
-  });
-  try {
-    await transport.start();
-    p.child = transport.child;
-    if (procs.get(m.id) !== p || p.stopping) { await transport.stop(); invalidateSessionSnapshot(); return { ok: false, message: "已取消启动" }; }
-    invalidateSessionSnapshot();
-    return { ok: true };
-  } catch {
-    p.lastError = "插件启动、完整性校验或握手失败";
-    invalidateSessionSnapshot();
-    return { ok: false, message: p.lastError };
-  } finally { p.starting = false; }
+      return { ok: false, message: p.lastError };
+    } finally {
+      p.starting = false;
+      if (p.startPromise === run) p.startPromise = null;
+    }
+  })();
+  p.startPromise = run;
+  return run;
 }
 
 async function authorize(id, { permissions, channels } = {}) {
@@ -865,31 +886,129 @@ function providerSessions() {
   return snapshotView();
 }
 
-/** 本地自制脚本包安装：签名宿主只开放 npm / magpie / GitHub 来源；本地目录、zip、tgz
+function stableJson(value) {
+  if (Array.isArray(value)) return "[" + value.map(stableJson).join(",") + "]";
+  if (value && typeof value === "object") return "{" + Object.keys(value).sort().map(key => JSON.stringify(key) + ":" + stableJson(value[key])).join(",") + "}";
+  return JSON.stringify(value);
+}
+function scriptPackageReady(pkg) {
+  if (!pkg) return false;
+  if (pkg.enabled === false) return true;
+  if (pkg.runtimeLoaded === true) return true;
+  return pkg.runtimeStatus === "channels-disabled";
+}
+function localSafePackage(pkg) {
+  const providers = Array.isArray(pkg.providers) ? [...pkg.providers] : [];
+  const channelEnabled = {};
+  for (const provider of providers) channelEnabled[provider] = !(pkg.channelEnabled && pkg.channelEnabled[provider] === false);
+  const enabledChannels = providers.filter(provider => channelEnabled[provider] !== false);
+  return {
+    id: String(pkg.id || ""),
+    name: String(pkg.name || ""),
+    version: String(pkg.version || ""),
+    providers,
+    channelEnabled,
+    enabledChannels,
+    enabled: pkg.enabled !== false,
+    selector: pkg.selector || "",
+    commitSha: pkg.commitSha || "",
+    options: pkg.options && typeof pkg.options === "object" && !Array.isArray(pkg.options) ? pkg.options : {},
+    source: pkg.source || "",
+    icon: pkg.icon || "",
+    installedAt: Number(pkg.installedAt) || 0,
+    updatedAt: Number(pkg.updatedAt) || 0,
+    error: pkg.error || "",
+  };
+}
+
+/** 非本地来源更新/重装成功后，宿主已通过重启验证新版本；此时再清理旧版本目录。
+ *  旧目录位于托管 script-packages 根内且仍未被登记引用时才允许删除，失败不影响操作结果。 */
+function cleanupPreviousPackageDir(id, previousDir) {
+  try {
+    if (!previousDir || typeof previousDir !== "string") return;
+    const root = path.resolve(dataDir(id), "script-packages");
+    const target = path.resolve(previousDir);
+    const rel = path.relative(root, target);
+    if (!rel || path.isAbsolute(rel) || rel === ".." || rel.startsWith(".." + path.sep)) return;
+    const registry = scriptLocal.readRegistry(path.join(dataDir(id), "opencode-packages.json"));
+    if ((registry.packages || []).some(item => item && item.destDir && path.resolve(String(item.destDir)) === target)) return;
+    fs.rmSync(target, { recursive: true, force: true });
+  } catch { /* 旧目录清理失败不影响更新/重装结果 */ }
+}
+
+function publicPackageResult(result) {
+  if (!result || typeof result !== "object" || !Object.hasOwn(result, "previousDir")) return result;
+  const { previousDir: _previousDir, ...rest } = result;
+  return rest;
+}
+
+/** 本地自制脚本包安装/更新/重装：签名宿主只开放 npm / magpie / GitHub 来源；本地目录、zip、tgz
  *  由主程序按宿主登记格式落盘为 script-packages 条目，再经宿主正常启动流程验证加载。
- *  失败时恢复登记文件并重启旧宿主；不执行包内脚本，不跟随符号链接。 */
-async function installLocalScriptPackage(id, payload, { restoreRegistry } = {}) {
+ *  更新与重装都使用登记中的原始本地来源路径；失败时恢复登记文件并重启旧宿主；不执行包内脚本，不跟随符号链接。 */
+async function installLocalScriptPackage(id, payload, { restoreRegistry, mode = "install" } = {}) {
   const data = dataDir(id);
   const registryPath = path.join(data, "opencode-packages.json");
+  const operation = mode === "update" ? "update" : mode === "reinstall" ? "reinstall" : "install";
+  const actionLabel = operation === "update" ? "本地插件更新" : operation === "reinstall" ? "本地插件重装 / 修复" : "本地自制插件安装";
   let staged = null;
   let stagedName = "";
   let committedDir = "";
   let registryTouched = false;
   let wasEnabled = false;
+  let previousVersion = "";
+  let previousSha = "";
   try {
     if (typeof payload?.path !== "string" || !payload.path.trim()) {
-      return { ok: false, message: "请先选择本地插件文件夹或压缩包" };
+      return { ok: false, message: operation === "install" ? "请先选择本地插件文件夹或压缩包" : "本地脚本包原始来源路径缺失，无法按原来源处理；可卸载后重新安装" };
     }
-    staged = await scriptLocal.stageLocalPackage({ sourcePath: payload.path, dataDir: data, providers: payload.providers });
+    staged = await scriptLocal.stageLocalPackage({
+      sourcePath: payload.path,
+      dataDir: data,
+      providers: operation === "install" ? payload.providers : undefined,
+    });
     stagedName = staged.name;
     const registry = scriptLocal.readRegistry(registryPath);
-    const existing = registry.packages.find(item => item && item.name === staged.name) || null;
-    if (existing && existing.version === staged.version && existing.sha256 === staged.sha256) {
+    const requestedTarget = String(payload?.id || payload?.name || "").slice(0, 180);
+    const requestedExisting = requestedTarget
+      ? registry.packages.find(item => item && (item.id === requestedTarget || item.name === requestedTarget)) || null
+      : null;
+    if (operation !== "install" && !requestedExisting) throw new Error("脚本包未安装或登记已失效");
+    if (operation !== "install" && requestedExisting && requestedExisting.name !== staged.name) {
+      throw new Error("原来源路径中的 package.json 包名已变化；不会覆盖原脚本包「" + requestedExisting.name + "」，请卸载后重新安装");
+    }
+    const existing = operation === "install"
+      ? (registry.packages.find(item => item && item.name === staged.name) || null)
+      : requestedExisting;
+    if (operation === "install" && !existing) {
+      const sameSourceOther = registry.packages.find(item => item && item.name !== staged.name && scriptLocal.sameLocalSource(item.source, staged.sourceLabel));
+      if (sameSourceOther) {
+        throw new Error("该本地来源已安装为其它脚本包「" + sameSourceOther.name + "」；不会静默覆盖，请先卸载原包");
+      }
+    }
+    if (existing) {
+      if (existing.source && !scriptLocal.sameLocalSource(existing.source, staged.sourceLabel)) {
+        throw new Error("同名脚本包已从另一来源安装；不会静默覆盖，请先卸载原包再从新来源安装");
+      }
+      previousVersion = String(existing.version || "");
+      previousSha = String(existing.sha256 || "");
+    }
+    const sameContent = !!(existing && existing.version === staged.version && existing.sha256 === staged.sha256);
+    if (sameContent && operation !== "reinstall") {
       scriptLocal.cleanupStage(staged.stageDir);
       staged = null;
-      return { ok: false, message: "该本地插件的当前版本与内容已安装，无需重复安装" };
+      if (operation === "update") {
+        return { ok: true, unchanged: true, updated: false, reinstalled: false, message: "当前已是最新版本", package: localSafePackage(existing) };
+      }
+      return {
+        ok: false, code: "ALREADY_INSTALLED", unchanged: true, package: localSafePackage(existing),
+        message: "该本地插件的当前版本与内容已安装；如需覆盖修复请使用「同版本重装 / 修复」",
+      };
     }
     if (!existing && registry.packages.length >= 64) throw new Error("脚本包数量已达 64 个上限，请先卸载一个");
+    const finalEnabled = existing ? existing.enabled !== false : true;
+    if (finalEnabled && registry.packages.filter(item => item && item.name !== staged.name && item.enabled !== false).length >= 16) {
+      throw new Error("同时启用的脚本包已达 16 个上限；请先停用或卸载一个再安装");
+    }
     wasEnabled = !!readState().plugins[id]?.enabled;
     if (wasEnabled) await stop(id);
     const committed = scriptLocal.commitLocalPackage({ staged, registry, existing, sourcePath: payload.path });
@@ -897,7 +1016,11 @@ async function installLocalScriptPackage(id, payload, { restoreRegistry } = {}) 
     staged = null;
     scriptLocal.writeRegistry(registryPath, registry);
     registryTouched = true;
-    if (!wasEnabled) return { ok: true, updated: !!existing, package: committed.pkg };
+    const updated = !!existing && (previousVersion !== committed.pkg.version || previousSha !== committed.pkg.sha256);
+    const reinstalled = operation === "reinstall";
+    if (!wasEnabled) {
+      return { ok: true, updated, reinstalled, unchanged: false, package: localSafePackage(committed.pkg), message: operation === "update" ? "脚本包已更新" : operation === "reinstall" ? "脚本包已重装 / 修复" : "脚本包已安装" };
+    }
     pluginState(id).enabled = true;
     writeState();
     const restarted = await start(id);
@@ -908,11 +1031,23 @@ async function installLocalScriptPackage(id, payload, { restoreRegistry } = {}) 
       const state = await live?.transport?.session?.manageScriptHost({ method: "list", payload: {} });
       installed = (state?.packages || []).find(item => item.name === stagedName || item.id === committed.pkg.id) || null;
     } catch { installed = null; }
-    if (installed && (installed.enabled === false || installed.runtimeLoaded === true)) {
+    if (installed && installed.version === committed.pkg.version && scriptPackageReady(installed)) {
       if (committed.previousDir && path.resolve(committed.previousDir) !== path.resolve(committed.destDir)) {
-        try { fs.rmSync(committed.previousDir, { recursive: true, force: true }); } catch { /* 旧版本目录清理失败不影响安装结果 */ }
+        try {
+          const pkgRoot = path.resolve(dataDir, "script-packages");
+          const oldDir = path.resolve(committed.previousDir);
+          const oldRel = path.relative(pkgRoot, oldDir);
+          const stillReferenced = (registry.packages || []).some(item => item && item.destDir && path.resolve(String(item.destDir)) === oldDir);
+          if (oldRel && !path.isAbsolute(oldRel) && oldRel !== ".." && !oldRel.startsWith(".." + path.sep) && !stillReferenced) {
+            fs.rmSync(oldDir, { recursive: true, force: true });
+          }
+        } catch { /* 旧版本目录清理失败不影响安装结果 */ }
       }
-      return { ok: true, updated: !!existing, package: installed };
+      return {
+        ok: true, updated, reinstalled, unchanged: false,
+        package: localSafePackage(installed),
+        message: operation === "update" ? "脚本包已更新" : operation === "reinstall" ? "脚本包已重装 / 修复" : "脚本包已安装",
+      };
     }
     throw new Error("脚本包已登记但宿主未能加载它；请检查 package.json 入口、依赖与包名");
   } catch (error) {
@@ -932,8 +1067,75 @@ async function installLocalScriptPackage(id, payload, { restoreRegistry } = {}) 
     } else {
       rolledBack = true;
     }
-    return { ok: false, message: "本地自制插件安装失败：" + String(error?.message || error).slice(0, 500), rolledBack,
-      ...(rolledBack ? { warning: "已恢复安装前的脚本包登记与宿主状态。" } : { warning: "安装失败且宿主恢复未完成，请重启 AgentHub 检查。" }) };
+    return { ok: false, message: actionLabel + "失败：" + String(error?.message || error).slice(0, 500), rolledBack,
+      ...(rolledBack ? { warning: "已恢复操作前的脚本包登记与宿主状态。" } : { warning: "操作失败且宿主恢复未完成，请重启 AgentHub 检查。" }) };
+  }
+}
+
+/** 修改已安装脚本包的渠道声明（providers）与插件参数（options）：只改宿主登记文件，不动包内容。
+ *  宿主启用中时重启并验证该包按新声明与参数加载；失败恢复登记与宿主。 */
+async function updateScriptPackageMeta(id, payload, { restoreRegistry } = {}) {
+  const data = dataDir(id);
+  const registryPath = path.join(data, "opencode-packages.json");
+  let registryTouched = false;
+  let wasEnabled = false;
+  try {
+    const hasProviders = payload?.providers !== undefined;
+    const hasOptions = payload?.options !== undefined;
+    if (!hasProviders && !hasOptions) return { ok: false, message: "缺少要修改的渠道声明或插件参数" };
+    if (hasProviders && (!Array.isArray(payload.providers) || !payload.providers.length)) {
+      return { ok: false, message: "渠道 / Provider ID 至少填写 1 个" };
+    }
+    const updated = scriptLocal.updateRegistryMeta({
+      registryPath,
+      id: payload?.id,
+      name: payload?.name,
+      providers: payload.providers,
+      options: payload.options,
+      hasProviders,
+      hasOptions,
+    });
+    if (updated.unchanged) return { ok: true, unchanged: true, package: localSafePackage(updated.pkg) };
+    registryTouched = true;
+    wasEnabled = !!readState().plugins[id]?.enabled;
+    if (!wasEnabled) return { ok: true, updated: true, package: localSafePackage(updated.pkg) };
+    // 修改渠道声明或 options 必须重建 worker：握手与入口初始化都会读取新值。
+    await stop(id);
+    pluginState(id).enabled = true;
+    writeState();
+    const restarted = await start(id);
+    if (!restarted.ok) throw new Error(restarted.message || "脚本宿主重启失败");
+    let installed = null;
+    try {
+      const live = procs.get(id);
+      const state = await live?.transport?.session?.manageScriptHost({ method: "list", payload: {} });
+      installed = (state?.packages || []).find(item => item.name === updated.pkg.name || item.id === updated.pkg.id) || null;
+    } catch { installed = null; }
+    const sameProviders = !!installed && JSON.stringify([...(installed.providers || [])].sort()) === JSON.stringify([...(updated.pkg.providers || [])].sort());
+    const sameOptions = !!installed && stableJson(installed.options || {}) === stableJson(updated.pkg.options || {});
+    if (installed && sameProviders && sameOptions && scriptPackageReady(installed)) {
+      return { ok: true, updated: true, package: localSafePackage(installed),
+        providersChanged: updated.providersChanged === true, optionsChanged: updated.optionsChanged === true };
+    }
+    if (installed && !sameProviders) {
+      throw new Error("宿主未按新的渠道声明重新登记该脚本包；请确认渠道 ID 与插件入口的 provider / auth.provider 一致");
+    }
+    if (installed && !sameOptions) {
+      throw new Error("宿主未按新的插件参数重新加载该脚本包，请检查入口是否接受第二个 options 参数");
+    }
+    throw new Error("配置已写入，但宿主未能加载该脚本包；请检查插件入口、依赖与参数后重试");
+  } catch (error) {
+    let rolledBack = false;
+    if (registryTouched && typeof restoreRegistry === "function") {
+      if (wasEnabled) { pluginState(id).enabled = true; writeState(); }
+      rolledBack = await restoreRegistry();
+    } else if (wasEnabled) {
+      try { rolledBack = (await start(id)).ok; } catch { rolledBack = false; }
+    } else {
+      rolledBack = true;
+    }
+    return { ok: false, message: "修改脚本包配置失败：" + String(error?.message || error).slice(0, 500), rolledBack,
+      ...(rolledBack ? { warning: "已恢复修改前的脚本包登记与宿主状态。" } : { warning: "修改失败且宿主恢复未完成，请重启 AgentHub 检查。" }) };
   }
 }
 
@@ -941,23 +1143,19 @@ async function installLocalScriptPackage(id, payload, { restoreRegistry } = {}) 
  * plane calls and remain separate from provider execution and account grants. */
 async function manageScriptHost(id, method, payload = {}) {
   const item = find(id);
-  const p = procs.get(id);
   if (!item || item.invalid || item.manifest.schema !== 2
     || !item.manifest.capabilities?.includes("ai.opencode-host@1")) {
     return { ok: false, message: "OpenCode 脚本宿主未安装或不可用" };
   }
   if (!extensionAuthorized(item.manifest, pluginState(id))) return { ok: false, message: "请先授权 OpenCode 脚本宿主" };
-  if (!["catalog", "list", "install", "installLocal", "uninstall", "setEnabled", "auth"].includes(method)) {
+  if (!["catalog", "list", "install", "installLocal", "update", "reinstall", "updateMeta", "uninstall", "setEnabled", "setChannelEnabled", "auth"].includes(method)) {
     return { ok: false, message: "Unknown script host operation" };
   }
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
     return { ok: false, message: "Invalid script host request" };
   }
-  if (!p?.transport?.ready || !p.transport.session) {
-    return { ok: false, message: readState().plugins[id]?.enabled ? "OpenCode 脚本宿主正在启动或尚未就绪，请稍后重试" : "请先启用 OpenCode 脚本宿主" };
-  }
   const registryPath = path.join(dataDir(id), "opencode-packages.json");
-  const mutating = ["install", "installLocal", "uninstall", "setEnabled"].includes(method);
+  const mutating = ["install", "installLocal", "update", "reinstall", "updateMeta", "uninstall", "setEnabled", "setChannelEnabled"].includes(method);
   const restoreRegistry = async () => {
     if (!mutating) return false;
     let rolledBack = false;
@@ -981,6 +1179,33 @@ async function manageScriptHost(id, method, payload = {}) {
   let previousRegistry;
   return pluginOperation(id, async () => {
     try {
+      // 控制面请求遇到“已启用但尚未就绪”的宿主时主动等待或拉起，而不是把冷启动的
+      // 过渡态直接当成错误返回。首次打开插件市场会并发请求已装列表与目录，宿主启动
+      // 需要数秒；旧行为会让首屏必现“正在启动”提示，用户点重试时宿主已就绪又立即成功。
+      let hostProc = procs.get(id);
+      if (!hostProc?.transport?.ready || !hostProc.transport.session) {
+        if (readState().plugins[id]?.enabled !== true) return { ok: false, message: "请先启用 OpenCode 脚本宿主" };
+        let started = null;
+        if (hostProc?.starting && hostProc.startPromise) started = await hostProc.startPromise;
+        else if (!hostProc?.starting) started = await start(id);
+        else {
+          // 兼容没有共享启动 Promise 的旧进程对象：有限等待其完成，避免无限挂起。
+          const deadline = Date.now() + 45000;
+          while (Date.now() < deadline) {
+            hostProc = procs.get(id);
+            if (hostProc?.transport?.ready && hostProc.transport.session) break;
+            if (!hostProc?.starting) { started = await start(id); break; }
+            await new Promise(resolve => setTimeout(resolve, 150));
+          }
+        }
+        hostProc = procs.get(id);
+        if ((!hostProc?.transport?.ready || !hostProc.transport.session) && started && !started.ok) {
+          return { ok: false, message: started.message || "OpenCode 脚本宿主启动失败，请稍后重试" };
+        }
+        if (!hostProc?.transport?.ready || !hostProc.transport.session) {
+          return { ok: false, message: "OpenCode 脚本宿主尚未就绪，请稍后重试" };
+        }
+      }
       if (mutating) {
         try {
           if (fs.statSync(registryPath).size > 2 * 1024 * 1024) return { ok: false, message: "脚本包登记文件超过安全读取上限，已取消操作" };
@@ -990,14 +1215,33 @@ async function manageScriptHost(id, method, payload = {}) {
       // 安装/卸载要下载与解包依赖：宿主内部下载总预算 10 分钟，RPC 超时要留出余量，
       // 否则宿主还在下载，这边已先判超时并回滚（旧值 5 分钟短于宿主自身预算）。
       if (method === "installLocal") {
-        return await installLocalScriptPackage(id, payload, { restoreRegistry });
+        return await installLocalScriptPackage(id, payload, { restoreRegistry, mode: "install" });
       }
-      const result = await p.transport.session.manageScriptHost({ method, payload },
-        { timeoutMs: method === "install" || method === "uninstall" ? 660000 : 60000 });
+      if (method === "updateMeta") {
+        return await updateScriptPackageMeta(id, payload, { restoreRegistry });
+      }
+      if (method === "update" || method === "reinstall") {
+        let localPackage = null;
+        try {
+          const registry = scriptLocal.readRegistry(registryPath);
+          const target = String(payload.id || payload.name || "").slice(0, 180);
+          localPackage = (registry.packages || []).find(item => item && (item.id === target || item.name === target)) || null;
+        } catch { localPackage = null; }
+        if (localPackage && String(localPackage.source || "").startsWith("local:")) {
+          const originalSourcePath = String(localPackage.source).slice(6).trim();
+          if (!originalSourcePath) {
+            return { ok: false, message: "本地脚本包原始来源路径缺失，无法按原来源更新或重装；请卸载后重新安装" };
+          }
+          // 更新/重装必须使用登记中的原始来源，不接受调用方临时改路径，避免静默换源。
+          return await installLocalScriptPackage(id, { ...payload, path: originalSourcePath }, { restoreRegistry, mode: method });
+        }
+      }
+      const result = await hostProc.transport.session.manageScriptHost({ method, payload },
+        { timeoutMs: ["install", "update", "reinstall", "uninstall"].includes(method) ? 660000 : (method === "updateMeta" || method === "setChannelEnabled" ? 120000 : 60000) });
       const retryFailedPackage = method === "setEnabled" && payload?.enabled === true && payload?.retry === true;
-      if (!result.ok || (result.unchanged && !retryFailedPackage) || !mutating) return result;
+      if (!result.ok || (result.unchanged && !retryFailedPackage) || !mutating) return publicPackageResult(result);
       const wasEnabled = !!readState().plugins[id]?.enabled;
-      if (!wasEnabled) return result;
+      if (!wasEnabled) return publicPackageResult(result);
       await stop(id);
       pluginState(id).enabled = true;
       writeState();
@@ -1008,21 +1252,58 @@ async function manageScriptHost(id, method, payload = {}) {
           const live = procs.get(id);
           const state = await live?.transport?.session?.manageScriptHost({ method: "list", payload: {} });
           const packages = Array.isArray(state?.packages) ? state.packages : [];
-          if (method === "install") {
-            const installed = packages.find(pkg => (result.package?.name && pkg.name === result.package.name)
-              || (result.package?.id && pkg.id === result.package.id) || (payload?.name && pkg.name === payload.name));
-            operationReady = !!installed && (installed.enabled === false || installed.runtimeLoaded === true);
+          const findInstalled = () => packages.find(pkg => (result.package?.name && pkg.name === result.package.name)
+            || (result.package?.id && pkg.id === result.package.id) || (payload?.name && pkg.name === payload.name));
+          if (method === "install" || method === "update" || method === "reinstall") {
+            const installed = findInstalled() || (payload?.id ? packages.find(pkg => pkg.id === payload.id) : null);
+            operationReady = !!installed && scriptPackageReady(installed)
+              && (!result.package?.version || installed.version === result.package.version);
           } else if (method === "uninstall") {
             operationReady = !packages.some(pkg => pkg.id === payload?.id || pkg.name === payload?.name);
-          } else {
+          } else if (method === "setChannelEnabled") {
             const installed = packages.find(pkg => pkg.id === payload?.id || pkg.name === payload?.name);
-            operationReady = !!installed && installed.enabled === payload?.enabled && installed.runtimeLoaded === payload?.enabled;
+            if (!installed) operationReady = false;
+            else {
+              const channelEnabled = installed.channelEnabled && typeof installed.channelEnabled === "object" ? installed.channelEnabled : {};
+              const enabledChannels = Array.isArray(installed.enabledChannels)
+                ? installed.enabledChannels
+                : (installed.providers || []).filter(channel => channelEnabled[channel] !== false);
+              const stateSaved = channelEnabled[payload.channel] === payload.enabled;
+              const channelApplied = payload.enabled ? enabledChannels.includes(payload.channel) : !enabledChannels.includes(payload.channel);
+              const runtimeConsistent = installed.enabled === false
+                || (enabledChannels.length === 0 ? installed.runtimeStatus === "channels-disabled" : installed.runtimeLoaded === true);
+              operationReady = stateSaved && channelApplied && runtimeConsistent;
+            }
+          } else if (method === "updateMeta") {
+            const installed = packages.find(pkg => (result.package?.id && pkg.id === result.package.id) || pkg.id === payload?.id || pkg.name === payload?.name);
+            operationReady = !!installed && scriptPackageReady(installed);
+            if (operationReady && result.providersChanged && Array.isArray(result.package?.providers)) {
+              const liveProviders = Array.isArray(installed.providers) ? [...installed.providers].sort() : [];
+              const savedProviders = [...result.package.providers].sort();
+              operationReady = JSON.stringify(liveProviders) === JSON.stringify(savedProviders)
+                && (installed.channelEnabled && typeof installed.channelEnabled === "object"
+                  ? stableJson(installed.channelEnabled) === stableJson(result.package.channelEnabled || {}) : true);
+            }
+            if (operationReady && result.optionsChanged) {
+              operationReady = stableJson(installed.options || {}) === stableJson(result.package?.options || {});
+            }
+          } else if (method === "setEnabled") {
+            const installed = packages.find(pkg => pkg.id === payload?.id || pkg.name === payload?.name);
+            operationReady = !!installed && installed.enabled === payload?.enabled
+              && (payload?.enabled === false || scriptPackageReady(installed));
+          } else {
+            operationReady = false;
           }
         } catch { operationReady = false; }
       }
-      if (operationReady) return result;
+      if (operationReady) {
+        if ((method === "install" || method === "update" || method === "reinstall") && result.previousDir) {
+          cleanupPreviousPackageDir(id, result.previousDir);
+        }
+        return publicPackageResult(result);
+      }
       const rolledBack = await restoreRegistry();
-      return { ...result, hostRestartFailed: true, rolledBack,
+      return { ...publicPackageResult(result), hostRestartFailed: true, rolledBack,
         warning: rolledBack ? "新脚本包未能启动，已恢复原登记并重新启动旧版本。失败版本文件保留在本机数据目录。"
           : "脚本包变更后的宿主启动失败；旧登记已尝试恢复，但宿主未能重新启动，请重启 AgentHub 检查。" };
     } catch (error) {
@@ -1077,13 +1358,19 @@ async function toggle(id, enabled) {
 }
 
 async function resumeEnabled({ schema } = {}) {
+  // 各插件进程相互独立，并行拉起可缩短应用启动后“脚本宿主已启用但还没就绪”的窗口；
+  // 单个插件失败仍只影响自身，不阻断其它插件启动。
+  const pending = [];
   for (const item of scan()) {
     if (item.invalid) continue;
     if (schema !== undefined && item.manifest.schema !== schema) continue;
     const st = pluginState(item.manifest.id);
     if (!st.enabled) continue;
-    try { await start(item.manifest.id); } catch { /* 单个失败不影响其它插件 */ }
+    pending.push((async () => {
+      try { await start(item.manifest.id); } catch { /* 单个失败不影响其它插件 */ }
+    })());
   }
+  await Promise.all(pending);
 }
 
 function killAll() {

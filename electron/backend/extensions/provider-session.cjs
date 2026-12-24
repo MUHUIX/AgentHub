@@ -91,7 +91,7 @@ class ProviderSession {
   /** 签名脚本宿主控制面：脚本包管理不经普通渠道或号池授权。 */
   async manageScriptHost({ method, payload = {} } = {}, { signal, timeoutMs = method === "install" || method === "uninstall" ? 120000 : 60000 } = {}) {
     assert(this.allowDynamicProviders && this.ready && !this.peer.closed, "Script host control unavailable");
-    assert(["catalog", "list", "install", "uninstall", "setEnabled", "auth"].includes(method), "Unknown script host operation");
+    assert(["catalog", "list", "install", "uninstall", "setEnabled", "auth", "update", "reinstall", "updateMeta", "setChannelEnabled"].includes(method), "Unknown script host operation");
     p.jsonValue(payload);
     const result = await this.peer.call("script.host.manage", { method, payload, generation: this.identity.generation }, { signal, timeoutMs });
     assert(result && typeof result.ok === "boolean", "Invalid script host management response");

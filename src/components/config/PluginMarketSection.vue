@@ -13,9 +13,11 @@
   · 市场：搜索框 + 自定义来源选择器 + 卡片网格，支持滚动到底自动加载与「加载更多」。
     - 默认来源为「Magpie 插件」（脚本市场 magpie 源，官方包优先排序并按发布者筛选），不再默认打开空的 AgentHub 内置插件目录。
     - 脚本渠道：Magpie 插件 / 全部脚本源 / 社区目录 / npm 搜索 / GitHub 搜索（npm、GitHub 需关键词）。
+    - 筛选：发布者 + 安装状态（全部 / 未安装 / 已安装 / 可更新）；已安装条目保留在结果里，卡片标「已安装」并可点「修改」打开修改配置弹窗。
     - 内置插件：AgentHub 随主程序发布的签名插件（模型增强执行器、脚本宿主）。
-  · 已安装：脚本插件与内置插件分区展示，支持启停、卸载、渠道登录/额度/签到与重试加载。
-  · 历史：从本机脱敏操作日志读取，支持滚动加载更多与失败重试。
+  · 已安装：脚本插件与内置插件分区展示；脚本卡片提供登录/更新凭据、渠道「更多」菜单（额度/签到/领取/状态）、
+    修改配置（渠道凭据与执行来源、渠道声明 providers、拉取模型、更新）、启停/重试加载与卸载；内置插件提供详情/打开/启停/更新/卸载。
+  · 历史：从本机脱敏操作日志读取，支持滚动加载更多、失败重试与按操作类型筛选（仅筛选已加载记录）。
   · 布局：高度链由外层弹窗（.ps-market-dialog，样式写在 ConfigPluginsSection.vue 的非 scoped 块）
     提供；本组件只让当前 tab 的 .pm-body 滚动，顶栏 / 进度横幅固定，市场页的使用指引随内容滚动。
   颜色一律走 global.css 的 :root token。
@@ -26,6 +28,7 @@ import { ElMessageBox } from "element-plus";
 import { toast as ElMessage } from "../../utils/toast";
 import { useAppStore } from "../../stores/app";
 import { formatDateTime, timeAgo } from "../../composables/useFormat";
+import { channelName } from "../../views/proxy/format";
 import * as api from "../../api/ipc";
 
 const app = useAppStore();
@@ -57,7 +60,9 @@ function selectTab(tab: "market" | "installed" | "history", notify = true) {
   } else if (tab === "installed") {
     void refreshInstalled();
     void refreshScriptPackages();
-  } else if (!historyLoaded.value || historyError.value) {
+    ensureScriptCatalogForInstalled();
+  } else if (!historyLoading.value) {
+    // 每次切回操作历史都重新读首屏，避免刚完成安装/更新/登录后仍看到旧记录。
     void loadHistory();
   } else {
     void nextTick(ensureHistoryFilled);
@@ -110,6 +115,9 @@ const keyword = ref("");
 /** 脚本插件发布者筛选：Magpie 目录里官方与第三方混排，按 publisher 进一步收窄。 */
 type PublisherFilter = "all" | "official" | "recommended" | "third-party";
 const publisherFilter = ref<PublisherFilter>("all");
+/** 安装状态筛选：市场同时保留已安装条目（搜索到后可看状态并点「修改」），不是只显示未安装项。 */
+type InstallFilter = "all" | "not-installed" | "installed" | "updatable";
+const installFilter = ref<InstallFilter>("all");
 function normalizePublisher(publisher?: string): Exclude<PublisherFilter, "all"> {
   if (publisher === "official") return "official";
   if (publisher === "recommended") return "recommended";
@@ -210,7 +218,47 @@ const scriptError = ref("");
 const scriptHostPreparing = ref(false);
 /** 宿主未安装/未启用不是错误：已安装 tab 显示准备提示，而不是红色失败条。 */
 const scriptHostUnavailable = ref(false);
-const SCRIPT_HOST_MISSING_RE = /脚本宿主.*(未安装|尚未安装|不可用|未启用|未授权|尚未提供)|请先(?:启用|授权).*脚本宿主|script host/i;
+const SCRIPT_HOST_MISSING_RE = /(?:脚本宿主.*(?:未安装|尚未安装|不可用|未启用|未授权|尚未提供)|请先(?:启用|授权).*脚本宿主|(?:script host|opencode script host).*(?:not installed|unavailable|disabled|unauthorized|not available))/i;
+/** 宿主进程正在启动的过渡态：不是错误。命中后轮询宿主状态、就绪自动重试，不弹「请先重试」。 */
+const SCRIPT_HOST_WARMING_RE = /(?:脚本宿主.*(?:正在启动|尚未就绪)|正在启动或尚未就绪|(?:script host|opencode script host).*(?:starting|not ready))/i;
+const scriptHostWarming = ref(false);
+const scriptHostWarmTimedOut = ref(false);
+let hostWarmPollTimer: number | undefined;
+let hostWarmDeadline = 0;
+let isUnmounted = false;
+/** 宿主冷启动实测可达 25s（进程拉起 + 包验证 + 握手），轮询上限必须留足余量。 */
+const HOST_WARM_MAX_MS = 60000;
+function stopHostWarmPoll() {
+  if (hostWarmPollTimer) { clearTimeout(hostWarmPollTimer); hostWarmPollTimer = undefined; }
+  hostWarmDeadline = 0;
+  scriptHostWarmTimedOut.value = false;
+  scriptHostWarming.value = false;
+}
+/** 宿主正在启动：轮询宿主运行状态（pluginList 读内存态，无重 IO），就绪或超时后各重试一次。
+ *  每轮都重新判定是否仍处于过渡态；真就绪即自动重试，超过上限则停止，交由既有错误/缓存兜底。 */
+function scheduleHostWarmRetry() {
+  if (hostWarmPollTimer) return;
+  if (!hostWarmDeadline) hostWarmDeadline = Date.now() + HOST_WARM_MAX_MS;
+  hostWarmPollTimer = window.setTimeout(async () => {
+    hostWarmPollTimer = undefined;
+    // 用户已切走或组件已卸载：不再续轮，避免把新一次操作误归因成「启动中」。
+    if (isUnmounted || !scriptHostWarming.value) { hostWarmDeadline = 0; return; }
+    let running = false;
+    try {
+      const list = await api.pluginList();
+      const host = Array.isArray(list) ? list.find(item => item.id === SCRIPT_HOST_ID) : undefined;
+      running = !!host?.enabled && !!host?.running;
+    } catch { /* 读取失败按未就绪处理 */ }
+    if (!running && Date.now() < hostWarmDeadline) { scheduleHostWarmRetry(); return; }
+    // 就绪（或到达上限的最后一次尝试）：清标志后自动重试读取；仍失败时按各自路径处理——
+    // 列表走错误兜底（宿主可能崩溃或被熔断），目录走缓存/错误兜底。
+    scriptHostWarmTimedOut.value = !running;
+    scriptHostWarming.value = false;
+    hostWarmDeadline = 0;
+    void refreshScriptPackages(false);
+    if (activeTab.value === "market" && !needsKeyword.value) void loadScriptCatalog(true, false);
+  }, 1500);
+}
 const scriptHostMissing = computed(() => SCRIPT_HOST_MISSING_RE.test(scriptError.value));
 const SCRIPT_HOST_ID = "com.agenthub.opencode-host";
 
@@ -228,6 +276,55 @@ const configServices = ref<api.LocalgwExecutionService[]>([]);
 const configLoading = ref(false);
 const configError = ref("");
 const configBusy = ref("");
+/* ---- 修改已安装脚本包：渠道声明（providers）与插件参数（options）编辑 ---- */
+const metaProvidersText = ref("");
+const metaOptionsText = ref("{}");
+const metaSaving = ref(false);
+const metaError = ref("");
+const metaBasicsOpen = ref(false);
+const metaProviders = computed(() => {
+  try { return parseCustomProviders(metaProvidersText.value); } catch { return []; }
+});
+const metaProvidersValidation = computed(() => {
+  try {
+    const list = parseCustomProviders(metaProvidersText.value);
+    if (!list.length) return "至少填写 1 个渠道 / Provider ID";
+  } catch (error) {
+    return String((error as Error).message || error);
+  }
+  return "";
+});
+const metaOptionsParsed = computed<{ ok: boolean; value: Record<string, unknown>; message: string }>(() => {
+  const text = metaOptionsText.value.trim();
+  if (!text) return { ok: true, value: {}, message: "" };
+  try {
+    const parsed = JSON.parse(text);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { ok: false, value: {}, message: "插件参数（options）必须是 JSON 对象，例如 {\"timeout\": 30000}" };
+    }
+    const bytes = new TextEncoder().encode(JSON.stringify(parsed)).length;
+    if (bytes > 64 * 1024) return { ok: false, value: {}, message: "插件参数（options）超过 64 KiB 上限" };
+    return { ok: true, value: parsed as Record<string, unknown>, message: "" };
+  } catch (error) {
+    return { ok: false, value: {}, message: `插件参数 JSON 解析失败：${String((error as Error).message || error)}` };
+  }
+});
+const metaOptionsValidation = computed(() => metaOptionsParsed.value.ok ? "" : metaOptionsParsed.value.message);
+const metaValidation = computed(() => metaProvidersValidation.value || metaOptionsValidation.value);
+function stableJson(value: unknown): string {
+  if (Array.isArray(value)) return "[" + value.map(stableJson).join(",") + "]";
+  if (value && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    return "{" + Object.keys(record).sort().map(key => JSON.stringify(key) + ":" + stableJson(record[key])).join(",") + "}";
+  }
+  return JSON.stringify(value) ?? "";
+}
+function resetMetaProviders() {
+  const pkg = configPkg.value;
+  metaProvidersText.value = (pkg?.providers || []).join(", ");
+  metaOptionsText.value = JSON.stringify(pkg?.options || {}, null, 2);
+  metaError.value = "";
+}
 
 /* ============ 自定义安装（远程来源 / 本地自制脚本包） ============ */
 type CustomRemoteType = "magpie" | "npm" | "github" | "custom";
@@ -348,6 +445,30 @@ const customRemotePreview = computed(() => {
   catch (error) { return { ok: false as const, message: String((error as Error).message || error) }; }
 });
 
+const customLocalPreview = computed(() => {
+  const path = customLocal.value.path.trim();
+  if (!path) return { ok: false as const, message: "请先选择或填写本地插件文件夹 / .zip / .tgz 的绝对路径" };
+  if (!/^(?:[a-zA-Z]:[\\/]|\\\\|\/)/.test(path)) {
+    return { ok: false as const, message: "请填写本地插件的绝对路径（例如 C:\\文件夹\\插件 或 /home/user/plugin）" };
+  }
+  try {
+    const providers = parseCustomProviders(customLocal.value.providers);
+    const request: { path: string; providers?: string[] } = { path };
+    if (providers.length) request.providers = providers;
+    return { ok: true as const, request };
+  } catch (error) {
+    return { ok: false as const, message: String((error as Error).message || error) };
+  }
+});
+const customLocalKind = computed(() => {
+  const path = customLocal.value.path.trim();
+  if (/\.(?:zip|tgz|tar\.gz)$/i.test(path)) return "压缩包";
+  return customLocal.value.kind === "file" ? "压缩包" : "文件夹";
+});
+watch([customRemote, customLocal], () => {
+  if (customError.value && !customBusy.value) customError.value = "";
+}, { deep: true });
+
 function openCustomInstall(tab: "remote" | "local" = "remote") {
   customDialog.value = { open: true, tab };
   customError.value = "";
@@ -375,7 +496,7 @@ async function onSubmitCustomRemote() {
   try { request = buildCustomRemoteRequest(); } catch (error) { customError.value = String((error as Error).message || error); return; }
   try {
     await ElMessageBox.confirm(
-      `即将从自定义来源安装 ${request.name}（${request.source}${request.selector ? " · " + request.selector : ""}）。脚本包未经 AgentHub 代码签名，安装后会在独立 Node worker 中以当前用户权限运行并可访问网络；如首次使用会先准备官方脚本宿主。只安装你信任的来源。继续？`,
+      `即将从自定义来源安装 ${request.name}（${request.source}${request.selector ? " · " + request.selector : ""}）。脚本包未经 AgentHub 代码签名，安装后会在独立 Node worker 中以当前用户权限运行并可访问网络；如首次使用会先准备官方脚本宿主。同名插件若来自不同来源会被拒绝覆盖；同版本已安装请到「已安装」使用「重装 / 修复」。只安装你信任的来源。继续？`,
       "自定义来源安装", { type: "warning", confirmButtonText: "信任并安装", cancelButtonText: "取消" },
     );
   } catch { return; }
@@ -388,16 +509,33 @@ async function onSubmitCustomRemote() {
     advanceScriptStage(1);
     const result = await api.scriptPluginInstall(request);
     advanceScriptStage(3);
-    if (!result.ok) throw new Error(result.message || "自定义来源安装失败");
+    if (!result.ok) {
+      if (result.code === "ALREADY_INSTALLED") {
+        ElMessage.info(result.message || "该版本已安装；如需覆盖修复，请到「已安装」使用「重装 / 修复」");
+        customDialog.value.open = false;
+        selectTab("installed", true);
+        await refreshScriptPackages();
+        return;
+      }
+      throw new Error(result.message || "自定义来源安装失败");
+    }
     if (result.hostRestartFailed) ElMessage.warning(result.warning || "插件已安装，但宿主未能重启");
     else ElMessage.success(result.warning || (result.updated ? "自定义来源插件已更新，宿主已重新加载" : "自定义来源插件已安装，宿主已重新加载"));
     customDialog.value.open = false;
     await Promise.all([refreshScriptPackages(), app.refreshPlugins()]);
     void loadScriptCatalog(false);
   } catch (error) {
+    if ((error as Error & { code?: string }).code === "ALREADY_INSTALLED") {
+      ElMessage.info((error as Error).message || "该版本已安装；如需覆盖修复，请到「已安装」使用「重装 / 修复」");
+      customDialog.value.open = false;
+      selectTab("installed", true);
+      await refreshScriptPackages();
+      return;
+    }
     const message = String((error as Error).message || error);
     customError.value = message;
     ElMessage.error(message);
+    await recoverScriptViewAfterFailure();
   } finally {
     stopScriptStage();
     customBusy.value = false;
@@ -407,15 +545,12 @@ async function onSubmitCustomRemote() {
 
 async function onSubmitCustomLocal() {
   if (customBusy.value || busy.value) return;
-  const path = customLocal.value.path.trim();
-  let providers: string[] = [];
-  try {
-    if (!path) throw new Error("请先选择本地插件文件夹或 .zip / .tgz 压缩包");
-    providers = parseCustomProviders(customLocal.value.providers);
-  } catch (error) { customError.value = String((error as Error).message || error); return; }
+  const preview = customLocalPreview.value;
+  if (!preview.ok) { customError.value = preview.message; return; }
+  const request = preview.request;
   try {
     await ElMessageBox.confirm(
-      `本地自制插件 ${path} 会按 AgentHub 脚本包规则写入宿主登记并立即加载。安装会校验 package.json、入口与依赖，不执行 npm 生命周期脚本；脚本仍以当前用户权限运行并可访问网络。请确认来源可信。继续？`,
+      `本地自制插件 ${request.path} 会按 AgentHub 脚本包规则写入宿主登记并立即加载。安装会校验 package.json、入口与依赖，不执行 npm 生命周期脚本；脚本仍以当前用户权限运行并可访问网络。同名同路径将视为更新并保留原配置，同名不同路径会被拒绝覆盖；同版本已安装请到「已安装」使用「重装 / 修复」。请确认来源可信。继续？`,
       "安装本地自制插件", { type: "warning", confirmButtonText: "安装并加载", cancelButtonText: "取消" },
     );
   } catch { return; }
@@ -424,18 +559,33 @@ async function onSubmitCustomLocal() {
   customError.value = "";
   try {
     await ensureScriptHost();
-    const request: { path: string; providers?: string[] } = { path };
-    if (providers.length) request.providers = providers;
     const result = await api.scriptPluginInstallLocal(request);
-    if (!result.ok) throw new Error(result.message || "本地自制插件安装失败");
+    if (!result.ok) {
+      if (result.code === "ALREADY_INSTALLED") {
+        ElMessage.info(result.message || "该版本已安装；如需覆盖修复，请到「已安装」使用「重装 / 修复」");
+        customDialog.value.open = false;
+        selectTab("installed", true);
+        await refreshScriptPackages();
+        return;
+      }
+      throw new Error(result.message || "本地自制插件安装失败");
+    }
     ElMessage.success(result.warning || (result.updated ? "本地自制插件已更新并重新加载" : "本地自制插件已安装并加载"));
     customDialog.value.open = false;
     await Promise.all([refreshScriptPackages(), app.refreshPlugins()]);
     void loadScriptCatalog(false);
   } catch (error) {
+    if ((error as Error & { code?: string }).code === "ALREADY_INSTALLED") {
+      ElMessage.info((error as Error).message || "该版本已安装；如需覆盖修复，请到「已安装」使用「重装 / 修复」");
+      customDialog.value.open = false;
+      selectTab("installed", true);
+      await refreshScriptPackages();
+      return;
+    }
     const message = String((error as Error).message || error);
     customError.value = message;
     ElMessage.error(message);
+    await recoverScriptViewAfterFailure();
   } finally {
     customBusy.value = false;
     busy.value = "";
@@ -600,7 +750,10 @@ const progressBanner = computed<ProgressBanner | null>(() => {
   if (status && current) {
     const expectedId = busy.value.startsWith("apply-")
       ? busy.value.slice("apply-".length)
-      : (busy.value.startsWith("script-install-") || busy.value === "script-prepare-host") ? SCRIPT_HOST_ID : "";
+      : (busy.value.startsWith("script-install-") || busy.value.startsWith("script-update-")
+        || busy.value.startsWith("script-reinstall-") || busy.value.startsWith("script-channel-")
+        || busy.value === "script-prepare-host"
+        || busy.value === "script-custom-install" || busy.value === "script-local-install") ? SCRIPT_HOST_ID : "";
     if (expectedId && current.id === expectedId) {
       if (status.state === "downloading") {
         const received = Number(current.receivedBytes) || 0;
@@ -622,6 +775,29 @@ const progressBanner = computed<ProgressBanner | null>(() => {
         return { title: `下载完成，正在校验并安装 ${current.id}`, detail: "安装完成后会自动启用", percent: 100 };
       }
     }
+  }
+  if (busy.value.startsWith("script-update-")) {
+    const name = busy.value.slice("script-update-".length);
+    return {
+      title: `正在按原来源更新脚本插件 ${name}`,
+      detail: "读取保存的来源与选择器 → 校验并替换副本 → 重启脚本宿主验证；失败自动回滚…",
+      percent: null,
+    };
+  }
+  if (busy.value.startsWith("script-reinstall-")) {
+    const name = busy.value.slice("script-reinstall-".length);
+    return {
+      title: `正在重装 / 修复脚本插件 ${name}`,
+      detail: "按原来源重新获取当前版本 → 校验并覆盖副本 → 重启脚本宿主验证；失败自动回滚…",
+      percent: null,
+    };
+  }
+  if (busy.value.startsWith("script-channel-")) {
+    return {
+      title: "正在更新单渠道启停状态",
+      detail: "写入渠道开关 → 重启脚本宿主并验证执行来源；失败自动回滚…",
+      percent: null,
+    };
   }
   if (busy.value.startsWith("script-install-") || busy.value === "script-custom-install" || busy.value === "script-local-install") {
     if (busy.value === "script-local-install") {
@@ -671,6 +847,20 @@ function sourceHost(source?: string) {
   if (text.startsWith("local:")) return "本地自制";
   return text || "脚本包";
 }
+function sourceDisplayFull(source?: string) {
+  const text = String(source || "");
+  if (text.startsWith("local:")) return text.slice(6) || "本地路径缺失";
+  return text || "—";
+}
+function selectorLabel(pkg: api.ScriptPluginEntry) {
+  const selector = String(pkg.selector || "").trim();
+  if (selector) return selector;
+  if (isGithubSource(pkg.source)) return "默认分支";
+  return "—";
+}
+function isChannelEnabled(pkg: api.ScriptPluginEntry | null | undefined, channel: string) {
+  return !(pkg?.channelEnabled && pkg.channelEnabled[channel] === false);
+}
 function providerPreview(entry: api.ScriptPluginEntry) {
   return (entry.providers || []).slice(0, 4);
 }
@@ -689,17 +879,29 @@ function hasStat(value?: number) {
 }
 function scriptRuntimeLabel(pkg: api.ScriptPluginEntry) {
   if (pkg.enabled === false || pkg.runtimeStatus === "disabled") return "已停用";
+  if (pkg.runtimeStatus === "channels-disabled") return "渠道已全部停用";
   if (pkg.runtimeStatus === "capacity") return "超过宿主并发包数上限";
   if (pkg.runtimeStatus === "failed") return "加载失败";
   return pkg.runtimeLoaded ? "运行中" : "等待宿主加载";
 }
 function scriptPackageWarn(pkg: api.ScriptPluginEntry) {
+  if (pkg.enabled === false) return "";
+  if (pkg.runtimeStatus === "channels-disabled") return "该包声明的渠道已全部单独停用：启用至少一个渠道后，宿主才会启动该包 worker。";
   if (pkg.runtimeStatus === "capacity") return "已超过宿主并发包数上限：停用不用的脚本包后，再点击「重试加载」。";
-  if (pkg.runtimeStatus === "failed") return "脚本加载失败：可点击「重试加载」让宿主重新启动该包。";
+  if (pkg.runtimeStatus === "failed") return "脚本加载失败：可点击「重试加载」，或使用「重装 / 修复」覆盖当前版本。";
   return "";
 }
 function isScriptInstalling(name: string) {
   return busy.value === "script-install-" + name;
+}
+function isScriptUpdating(name: string) {
+  return busy.value === "script-update-" + name;
+}
+function isScriptReinstalling(name: string) {
+  return busy.value === "script-reinstall-" + name;
+}
+function isScriptChannelToggling(name: string, channel: string) {
+  return busy.value === "script-channel-" + channel + "@" + name;
 }
 function isBuiltinInstalling(id: string) {
   return busy.value === "apply-" + id;
@@ -718,15 +920,39 @@ const marketCards = computed(() => {
     .filter((c) => !kw || [c.name, c.id, c.description, c.author].some(value => String(value || "").toLowerCase().includes(kw)));
 });
 
-/** 脚本插件卡片：未安装、可更新，或 GitHub 来源（分支更新需回目录重新拉取最新提交核对） */
+/** 脚本插件卡片：保留全部目录条目（含已安装），已安装项在卡片上标明状态并提供「修改」入口。
+ *  npm / GitHub / 全部脚本源由宿主按关键词搜索（描述字段不一定含中文关键词），不再前端二次过滤丢结果。 */
 const scriptEligible = computed(() => {
   const query = keyword.value.trim().toLowerCase();
-  // npm / GitHub / 全部脚本源由宿主按关键词搜索（描述字段不一定含中文关键词），不再前端二次过滤丢结果。
   const trustServerResult = activeSource.value === "npm" || activeSource.value === "github" || activeSource.value === "all";
   return scriptCatalog.value
-    .filter(entry => !entry.installed || entry.updateAvailable || isGithubSource(entry.source))
     .filter(entry => trustServerResult || !query || [entry.name, entry.label, entry.source, entry.summary?.description, entry.summary?.zh, entry.summary?.en, ...(entry.providers || [])].some(value => String(value || "").toLowerCase().includes(query)));
 });
+
+/** 安装状态筛选匹配 */
+function matchesInstallFilter(entry: api.ScriptPluginEntry) {
+  if (installFilter.value === "installed") return entry.installed === true;
+  if (installFilter.value === "updatable") return entry.installed === true && entry.updateAvailable === true;
+  if (installFilter.value === "not-installed") return entry.installed !== true;
+  return true;
+}
+
+/** 安装状态计数（跟随当前来源与搜索词）；为 0 的筛选项不显示。 */
+const installCounts = computed(() => {
+  const list = scriptEligible.value;
+  return {
+    all: list.length,
+    "not-installed": list.filter(entry => entry.installed !== true).length,
+    installed: list.filter(entry => entry.installed === true).length,
+    updatable: list.filter(entry => entry.installed === true && entry.updateAvailable === true).length,
+  };
+});
+const installOptions = computed(() => ([
+  { id: "all" as InstallFilter, label: "全部", count: installCounts.value.all },
+  { id: "not-installed" as InstallFilter, label: "未安装", count: installCounts.value["not-installed"] },
+  { id: "installed" as InstallFilter, label: "已安装", count: installCounts.value.installed },
+  { id: "updatable" as InstallFilter, label: "可更新", count: installCounts.value.updatable },
+]).filter(option => option.id === "all" || option.count > 0 || option.id === installFilter.value));
 
 /** 发布者计数（跟随当前来源与搜索词）；为 0 的筛选项不显示。 */
 const publisherCounts = computed(() => {
@@ -741,10 +967,11 @@ const publisherOptions = computed(() => ([
   { id: "third-party" as PublisherFilter, label: "第三方", count: publisherCounts.value["third-party"] },
 ]).filter(option => option.id === "all" || option.count > 0 || option.id === publisherFilter.value));
 
-/** 市场网格：先按发布者筛选，再按「官方 → 推荐 → 第三方」排序（默认第一页优先看到 Magpie 官方包）。 */
+/** 市场网格：先按发布者筛选，再按安装状态筛选，最后按「官方 → 推荐 → 第三方」排序（默认第一页优先看到 Magpie 官方包）。 */
 const scriptMarketCards = computed(() => {
   return scriptEligible.value
     .filter(entry => publisherFilter.value === "all" || normalizePublisher(entry.publisher) === publisherFilter.value)
+    .filter(matchesInstallFilter)
     .slice()
     .sort((a, b) => {
       const rank = PUBLISHER_RANK[normalizePublisher(a.publisher)] - PUBLISHER_RANK[normalizePublisher(b.publisher)];
@@ -758,14 +985,14 @@ const currentTotal = computed(() => isScriptSource.value ? scriptMarketCards.val
 const hasMore = computed(() => visibleCount.value < currentTotal.value);
 const isLoadingCurrent = computed(() => isScriptSource.value ? scriptLoading.value : catalogLoading.value);
 
-/** 空态文案：区分「发布者筛选后为空」与「当前来源 / 搜索词本来就没有结果」。 */
+/** 空态文案：区分「筛选后为空」与「当前来源 / 搜索词本来就没有结果」。 */
 const scriptEmptyTitle = computed(() => {
-  if (publisherFilter.value !== "all" && scriptEligible.value.length) return "当前发布者筛选下没有匹配项";
+  if ((publisherFilter.value !== "all" || installFilter.value !== "all") && scriptEligible.value.length) return "当前筛选条件下没有匹配项";
   if (keyword.value.trim()) return "没有匹配的脚本插件";
-  return "当前来源暂无可安装的脚本插件";
+  return "当前来源暂无可用的脚本插件";
 });
 const scriptEmptyDesc = computed(() => {
-  if (publisherFilter.value !== "all" && scriptEligible.value.length) return "切回「全部」发布者，或更换来源与关键词再试。";
+  if ((publisherFilter.value !== "all" || installFilter.value !== "all") && scriptEligible.value.length) return "放宽发布者或安装状态筛选，或更换来源与关键词再试。";
   if (keyword.value.trim()) return "换个关键词，或切换来源（Magpie 插件 / 社区目录 / 全部脚本源）再试。";
   return "可以切换其他来源，或在搜索框输入关键词搜索 npm / GitHub。";
 });
@@ -776,8 +1003,8 @@ function isGithubSource(source?: string) {
 }
 function scriptCatalogMatch(name?: string, source?: string) {
   if (!name) return undefined;
-  return scriptCatalog.value.find(entry => entry.name === name && (!source || entry.source === source))
-    || scriptCatalog.value.find(entry => entry.name === name);
+  if (source) return scriptCatalog.value.find(entry => entry.name === name && entry.source === source);
+  return scriptCatalog.value.find(entry => entry.name === name);
 }
 function safeHttpsUrl(value?: string) {
   try {
@@ -795,17 +1022,38 @@ function scriptRepoUrl(entry?: api.ScriptPluginEntry | null) {
   return "";
 }
 function scriptInstallLabel(entry: api.ScriptPluginEntry) {
-  if (entry.installable === false) return "暂不可安装";
+  if (isScriptReinstalling(entry.name)) return "修复中…";
+  if (isScriptUpdating(entry.name)) return "更新中…";
   if (isScriptInstalling(entry.name)) return entry.installed ? "更新中…" : "安装中…";
-  if (entry.updateAvailable) return "更新";
-  if (entry.installed && isGithubSource(entry.source)) return "检查更新";
+  if (entry.installed) {
+    if (entry.updateAvailable) return "更新";
+    if (isGithubSource(entry.source)) return "检查更新";
+    return "修改";
+  }
+  if (entry.installable === false) return "暂不可安装";
   return "信任并安装";
+}
+/** 市场里已安装且无更新的条目：按钮改为「修改」，直接打开已安装脚本的修改配置弹窗 */
+async function openInstalledScriptFromMarket(entry: api.ScriptPluginEntry) {
+  if (busy.value) return;
+  let pkg = scriptPackages.value.find(item => item.name === entry.name);
+  if (!pkg) {
+    await refreshScriptPackages();
+    pkg = scriptPackages.value.find(item => item.name === entry.name);
+  }
+  if (!pkg) {
+    ElMessage.warning("该项目前未在本机已安装列表中：请到「已安装」页刷新后查看");
+    return;
+  }
+  void openScriptConfig(pkg);
 }
 
 const detailScriptView = computed(() => {
   const snapshot = detailDialog.value.script || null;
   const base = detailDialog.value.scriptCatalog || null;
-  const liveInstalled = snapshot ? (scriptPackages.value.find(pkg => pkg.name === snapshot.name) || snapshot) : null;
+  const liveInstalled = snapshot
+    ? (scriptPackages.value.find(pkg => (snapshot.id && pkg.id === snapshot.id) || pkg.name === snapshot.name) || snapshot)
+    : (base ? (scriptPackages.value.find(pkg => pkg.name === base.name) || null) : null);
   const liveCatalog = base
     ? (scriptCatalog.value.find(entry => entry.name === base.name && (!base.source || entry.source === base.source))
       || scriptCatalog.value.find(entry => entry.name === base.name) || base)
@@ -893,6 +1141,24 @@ const configPkg = computed(() => {
   if (!selected) return null;
   return scriptPackages.value.find(pkg => pkg.name === selected.name) || selected;
 });
+/** 配置弹窗里匹配到的目录条目（用于显示可用更新 / 最新版本状态） */
+const configCatalogEntry = computed(() => {
+  const pkg = configPkg.value;
+  return pkg ? (scriptCatalogMatch(pkg.name, pkg.source) || null) : null;
+});
+/** 渠道声明或插件参数是否有改动（顺序无关比较） */
+const metaProvidersChanged = computed(() => {
+  const current = [...(configPkg.value?.providers || [])].sort();
+  const next = [...metaProviders.value].sort();
+  return JSON.stringify(current) !== JSON.stringify(next);
+});
+const metaOptionsChanged = computed(() => {
+  if (!metaOptionsParsed.value.ok) return false;
+  const current = stableJson(configPkg.value?.options || {});
+  const next = stableJson(metaOptionsParsed.value.value);
+  return current !== next;
+});
+const metaChanged = computed(() => metaProvidersChanged.value || metaOptionsChanged.value);
 function configServiceFor(channel: string) {
   return configServices.value.find(service => service.channel === channel && service.ref?.kind === "extension" && service.ref.pluginId === SCRIPT_HOST_ID) || null;
 }
@@ -900,9 +1166,11 @@ function configChannelStatus(channel: string) {
   if (configLoading.value && !configServices.value.length) return "读取执行来源…";
   const pkg = configPkg.value;
   if (!pkg) return "";
+  if (!isChannelEnabled(pkg, channel)) return "该渠道已单独停用：启用后宿主才会重新注册执行来源";
   const service = configServiceFor(channel);
   if (!service) {
     if (pkg.enabled === false) return "已停用，启用后宿主才会注册该渠道";
+    if (pkg.runtimeStatus === "channels-disabled") return "所有渠道均已单独停用，包 worker 未启动";
     if (pkg.runtimeLoaded === false) return "宿主尚未注册该渠道（请先重试加载）";
     return "暂无执行来源记录";
   }
@@ -915,6 +1183,7 @@ function configChannelStatus(channel: string) {
 }
 function configChannelTone(channel: string) {
   if (configLoading.value && !configServices.value.length) return "muted";
+  if (!isChannelEnabled(configPkg.value, channel)) return "muted";
   const service = configServiceFor(channel);
   if (!service || service.hint === "unauthorized" || !service.ready) return "warn";
   return service.selected ? "ok" : "muted";
@@ -937,6 +1206,86 @@ async function openScriptConfig(pkg: api.ScriptPluginEntry) {
   configServices.value = [];
   configError.value = "";
   configBusy.value = "";
+  metaProvidersText.value = (pkg.providers || []).join(", ");
+  metaOptionsText.value = JSON.stringify(pkg.options || {}, null, 2);
+  metaError.value = "";
+  metaSaving.value = false;
+  metaBasicsOpen.value = false;
+  // 已安装页进入时不一定会拉目录：这里补一次，便于在弹窗里看到可用更新
+  ensureScriptCatalogForInstalled();
+  await loadConfigServices();
+}
+
+/** 进入已安装页时确保脚本目录已加载（用于显示可用更新与版本对比）；失败不影响已安装管理 */
+function ensureScriptCatalogForInstalled() {
+  if (!isScriptSource.value || needsKeyword.value) return;
+  if (scriptCatalogLoaded.value || scriptLoading.value || scriptHostUnavailable.value) return;
+  void loadScriptCatalog();
+}
+
+/** 操作失败/回滚后重新读取真实的已安装状态与执行来源，避免界面停留在点击前的旧状态 */
+async function recoverScriptViewAfterFailure() {
+  try {
+    await Promise.all([refreshScriptPackages(), app.refreshPlugins()]);
+    if (configDialog.value.open) await loadConfigServices();
+  } catch {
+    /* 恢复失败不覆盖原始错误提示；用户仍可手动刷新 */
+  }
+}
+
+/** 保存渠道声明与插件参数：写脚本包登记 → 重启签名宿主 → 验证加载（失败由主进程回滚） */
+async function onSaveMeta() {
+  const pkg = configPkg.value;
+  if (!pkg || metaSaving.value || busy.value) return;
+  if (metaValidation.value) { metaError.value = metaValidation.value; return; }
+  if (!metaChanged.value) { ElMessage.info("渠道声明和插件参数没有变化"); return; }
+  const before = (pkg.providers || []).join("、") || "（空）";
+  const changeParts: string[] = [];
+  if (metaProvidersChanged.value) changeParts.push(`渠道声明从 ${before} 改为 ${metaProviders.value.join("、")}`);
+  if (metaOptionsChanged.value) changeParts.push("更新插件参数（options）");
+  try {
+    await ElMessageBox.confirm(
+      `将修改「${pkg.label || pkg.name}」的 ${changeParts.join("，并")}。保存后脚本宿主会重启并重新加载登记（已停用的包不会启动 worker）；旧渠道的执行来源固定不会自动迁移。请确认新渠道 ID 与插件入口声明的 provider / auth.provider 一致，插件参数须符合该包文档要求。`,
+      "修改脚本包配置",
+      { type: "warning", confirmButtonText: "保存并重启宿主", cancelButtonText: "取消" },
+    );
+  } catch { return; }
+  metaSaving.value = true;
+  metaError.value = "";
+  try {
+    const result = await api.scriptPluginUpdateMeta({
+      id: pkg.id,
+      name: pkg.name,
+      providers: metaProviders.value,
+      options: metaOptionsParsed.value.value,
+    });
+    if (!result.ok) throw new Error(result.message || "修改脚本包配置失败");
+    if (result.unchanged) ElMessage.info("渠道声明和插件参数均未变化");
+    else if (result.hostRestartFailed) ElMessage.warning(result.warning || "配置已保存，但脚本宿主未能重启，已回滚配置");
+    else ElMessage.success(result.warning || "配置已更新，脚本宿主已重新加载");
+    if (result.package) {
+      metaProvidersText.value = (result.package.providers || []).join(", ");
+      metaOptionsText.value = JSON.stringify(result.package.options || {}, null, 2);
+    }
+    await Promise.all([refreshScriptPackages(), app.refreshPlugins()]);
+    await loadConfigServices();
+    // 宿主重启后目录缓存为空：后台刷新一次，市场卡片的渠道/安装状态不至于停在旧值
+    void loadScriptCatalog(false);
+  } catch (error) {
+    metaError.value = String((error as Error).message || error);
+    ElMessage.error(metaError.value);
+    await recoverScriptViewAfterFailure();
+  } finally {
+    metaSaving.value = false;
+  }
+}
+
+/** 配置弹窗内直接按原来源更新（复用已安装更新流程与确认框） */
+async function onUpdateConfigPackage() {
+  const pkg = configPkg.value;
+  if (!pkg || busy.value) return;
+  await onUpdateScriptFromSource(pkg);
+  await refreshScriptPackages();
   await loadConfigServices();
 }
 async function onRefreshConfigServices() {
@@ -1028,17 +1377,31 @@ async function refreshInstalled() {
   }
 }
 
-async function refreshScriptPackages() {
+async function refreshScriptPackages(allowWarmRetry = true) {
   const generation = ++scriptPackagesGeneration;
+  if (allowWarmRetry) scriptHostWarmTimedOut.value = false;
   try {
     const result = await api.scriptPluginList();
     if (generation !== scriptPackagesGeneration) return;
     if (!result.ok) {
       const message = String(result.message || "读取脚本包列表失败");
+      if (SCRIPT_HOST_WARMING_RE.test(message)) {
+        // 宿主进程正在启动：过渡态而非错误，静默轮询就绪后自动重试，不展示错误条。
+        if (scriptHostWarmTimedOut.value) {
+          scriptPackagesError.value = message;
+          return;
+        }
+        scriptHostWarming.value = true;
+        scriptPackagesError.value = "";
+        scheduleHostWarmRetry();
+        return;
+      }
       if (SCRIPT_HOST_MISSING_RE.test(message)) {
         // 新装用户尚未准备脚本宿主：清空列表并转成「准备宿主」提示，不计为错误。
         scriptPackages.value = [];
         scriptHostUnavailable.value = true;
+        scriptHostWarming.value = false;
+        stopHostWarmPoll();
         scriptPackagesError.value = "";
         return;
       }
@@ -1046,11 +1409,14 @@ async function refreshScriptPackages() {
     }
     scriptPackages.value = Array.isArray(result.packages) ? result.packages : [];
     scriptHostUnavailable.value = false;
+    scriptHostWarming.value = false;
+    stopHostWarmPoll();
     scriptPackagesError.value = "";
   } catch (error) {
     if (generation !== scriptPackagesGeneration) return;
     // 保留上次成功数据供用户识别，但不可在宿主不可达时继续发送状态变更。
     scriptHostUnavailable.value = false;
+    if (!hostWarmPollTimer) scriptHostWarming.value = false;
     scriptPackagesError.value = String((error as Error).message || error || "脚本包列表暂不可用");
   } finally {
     if (generation === scriptPackagesGeneration) scriptPackagesLoaded.value = true;
@@ -1058,20 +1424,49 @@ async function refreshScriptPackages() {
 }
 
 /** 拉脚本插件目录：source 直接对应签名宿主的 magpie / all / community / npm / github。 */
-async function loadScriptCatalog(force = false) {
+async function loadScriptCatalog(force = false, allowWarmRetry = true) {
   const source = activeSource.value;
   if (source === "builtin" || needsKeyword.value) return;
+  if (allowWarmRetry) scriptHostWarmTimedOut.value = false;
   const generation = ++scriptRequestGeneration;
   scriptLoading.value = true;
   scriptError.value = "";
   try {
     const result = await api.scriptPluginCatalog({ source, query: keyword.value.trim(), force });
     if (generation !== scriptRequestGeneration) return;
-    if (!result.ok) throw new Error(result.message || "脚本插件目录暂不可用");
+    if (!result.ok) {
+      const message = String(result.message || "脚本插件目录暂不可用");
+      const warming = SCRIPT_HOST_WARMING_RE.test(message);
+      if (warming) {
+        // 宿主进程正在启动：有缓存先展示缓存；无缓存时静默轮询，就绪后自动重拉，不显示错误。
+        if (scriptHostWarmTimedOut.value) {
+          scriptError.value = message;
+          return;
+        }
+        scriptHostWarming.value = true;
+        scriptError.value = "";
+        scheduleHostWarmRetry();
+      } else if (scriptCatalog.value.length) {
+        // 目录缓存兜底：宿主异常时仍展示上次成功的目录，不整页挡红。
+        if (!hostWarmPollTimer) scriptHostWarming.value = false;
+        scriptCatalogLoaded.value = true;
+      } else if (SCRIPT_HOST_MISSING_RE.test(message)) {
+        scriptHostWarming.value = false;
+        stopHostWarmPoll();
+        scriptError.value = message;
+      } else {
+        throw new Error(message);
+      }
+      return;
+    }
     scriptCatalog.value = Array.isArray(result.entries) ? result.entries : [];
     scriptCatalogLoaded.value = true;
+    scriptHostWarming.value = false;
   } catch (error) {
-    if (generation === scriptRequestGeneration) scriptError.value = String((error as Error).message || error);
+    if (generation === scriptRequestGeneration) {
+      if (!hostWarmPollTimer) scriptHostWarming.value = false;
+      scriptError.value = String((error as Error).message || error);
+    }
   } finally {
     if (generation === scriptRequestGeneration) {
       scriptLoading.value = false;
@@ -1220,9 +1615,11 @@ function historyAction(op: string) {
     "plugin-install": "安装", "plugin-uninstall": "卸载", "plugin-toggle": "启停",
     "plugin-authorize": "授权", "plugin-update-apply": "更新",
     "plugin-script-install": "脚本包安装", "plugin-script-uninstall": "脚本包卸载",
-    "plugin-script-update": "脚本包更新",
+    "plugin-script-update": "脚本包更新", "plugin-script-reinstall": "脚本包重装 / 修复",
     "plugin-script-install-local": "本地脚本包安装", "plugin-script-update-local": "本地脚本包更新",
     "plugin-script-enable": "脚本包启用", "plugin-script-disable": "脚本包停用",
+    "plugin-script-channel-enable": "单渠道启用", "plugin-script-channel-disable": "单渠道停用",
+    "plugin-script-update-meta": "脚本包渠道 / 配置修改",
     "plugin-script-auth-login": "脚本渠道登录", "plugin-script-auth-start": "脚本渠道发起登录", "plugin-script-auth-usage": "脚本渠道额度查询",
     "plugin-script-auth-checkin": "脚本渠道签到", "plugin-script-auth-claim": "脚本渠道领取",
     "plugin-script-auth-claimStatus": "脚本渠道领取状态", "plugin-script-auth-cancel": "脚本渠道取消登录",
@@ -1414,16 +1811,23 @@ async function onUninstall(p: api.PluginInfo) {
   }
 }
 
-/* ============ 脚本插件安装 / 卸载 / 启停 ============ */
+/* ============ 脚本插件安装 / 更新 / 重装 / 启停 / 单渠道启停 / 卸载 ============ */
+function resolveScriptPackage(pkg: api.ScriptPluginEntry) {
+  return scriptPackages.value.find(item => (pkg.id && item.id === pkg.id) || item.name === pkg.name) || pkg;
+}
 async function onInstallScript(entry: api.ScriptPluginEntry) {
   if (busy.value) return;
-  const updating = entry.installed === true;
+  if (entry.installed) {
+    // 市场里已安装的插件统一走「按原来源更新」，不再从市场目录重新解析来源。
+    await onUpdateScriptFromSource(resolveScriptPackage(entry));
+    return;
+  }
   const github = isGithubSource(entry.source);
-  const updateTarget = github ? `${entry.selector || "默认分支"} 最新提交（版本号不变时按文件指纹判断是否变化）` : (entry.version || "最新版本");
+  const target = github ? `${entry.selector || "默认分支"} 最新提交（版本号不变时按文件指纹判断是否变化）` : (entry.version || "最新版本");
   try {
     await ElMessageBox.confirm(
-      `目录将此包标注为「${publisherLabel(entry.publisher)}」。该标注不是代码签名验证。${updating ? `将 ${entry.name} 从 ${entry.installedVersion || "当前版本"} 更新到 ${updateTarget}` : `安装 ${entry.name}`} 后，脚本将在当前用户权限下运行并可访问网络。如首次使用，会先安装并启用 AgentHub 官方脚本宿主。下载与依赖解包可能需要 10–60 秒，请保持窗口打开。只安装你信任的来源。继续？`,
-      updating ? "更新脚本插件" : "安装脚本插件", { type: "warning", confirmButtonText: updating ? "确认更新" : "信任并安装", cancelButtonText: "取消" },
+      `目录将此包标注为「${publisherLabel(entry.publisher)}」。该标注不是代码签名验证。安装 ${entry.name}（${target}）后，脚本将在当前用户权限下运行并可访问网络。如首次使用，会先安装并启用 AgentHub 官方脚本宿主。下载与依赖解包可能需要 10–60 秒，请保持窗口打开。同名不同来源会被拒绝覆盖；仅安装你信任的来源。继续？`,
+      "安装脚本插件", { type: "warning", confirmButtonText: "信任并安装", cancelButtonText: "取消" },
     );
   } catch { return; }
   const key = scriptKey(entry);
@@ -1436,25 +1840,165 @@ async function onInstallScript(entry: api.ScriptPluginEntry) {
     advanceScriptStage(1);
     const result = await api.scriptPluginInstall({ name: entry.name, source: entry.source || "magpie:" + entry.name, selector: entry.selector || entry.version, providers: entry.providers || [] });
     advanceScriptStage(3);
-    if (!result.ok) throw new Error(result.message || "脚本插件安装失败");
+    if (!result.ok) {
+      if (result.code === "ALREADY_INSTALLED") {
+        ElMessage.info(result.message || "该版本已安装；如需覆盖修复，请到「已安装」使用「重装 / 修复」");
+        selectTab("installed", true);
+        await refreshScriptPackages();
+        return;
+      }
+      throw new Error(result.message || "脚本插件安装失败");
+    }
     if (result.hostRestartFailed) ElMessage.warning(result.warning || "脚本插件已安装，但宿主未能重启");
-    else ElMessage.success(result.warning || (updating ? "脚本插件已更新，宿主已重新加载" : "脚本插件已安装，宿主已重新加载"));
+    else ElMessage.success(result.warning || "脚本插件已安装，宿主已重新加载");
     pulseInstalled(key);
     await Promise.all([refreshScriptPackages(), app.refreshPlugins()]);
     // 宿主重启后目录缓存为空，目录刷新放到后台，不阻塞安装按钮收尾。
     void loadScriptCatalog(false);
   } catch (error) {
-    const message = String((error as Error).message || error);
-    if (updating && /当前版本已安装/.test(message)) {
-      // GitHub 分支更新没有独立的 semver 版本号：同提交/同内容会由宿主拒绝覆盖。
-      ElMessage.info("已是最新版本，无需更新");
-      void loadScriptCatalog(false);
+    if ((error as Error & { code?: string }).code === "ALREADY_INSTALLED") {
+      ElMessage.info((error as Error).message || "该版本已安装；如需覆盖修复，请到「已安装」使用「重装 / 修复」");
+      selectTab("installed", true);
+      await refreshScriptPackages();
       return;
     }
+    const message = String((error as Error).message || error);
     cardError.value[key] = message;
     ElMessage.error(message);
+    await recoverScriptViewAfterFailure();
   } finally {
     stopScriptStage();
+    busy.value = "";
+  }
+}
+
+/** 按已保存的原始来源更新：不依赖市场目录；更新失败由宿主保留旧版本/旧登记并重启旧宿主。 */
+async function onUpdateScriptFromSource(entry: api.ScriptPluginEntry) {
+  if (busy.value) return;
+  const pkg = resolveScriptPackage(entry);
+  const source = pkg.source || pkg.installedSource || entry.source || "";
+  const sourceText = sourceDisplayFull(source);
+  const selector = selectorLabel(pkg);
+  const github = isGithubSource(source);
+  const target = github
+    ? `分支/标签「${selector}」的最新提交（版本号不变时按内容判断是否变化）`
+    : source.startsWith("local:")
+      ? `原路径（${sourceText}）当前内容`
+      : `${sourceText} 按原选择器「${selector !== "—" ? selector : "latest"}」解析`;
+  try {
+    await ElMessageBox.confirm(
+      `将按已保存的原始来源更新「${pkg.name}」：${target}。更新成功后保留启停状态、渠道声明、单渠道开关和插件参数（options）；同名不同来源不会覆盖；下载、校验或宿主加载失败会自动回滚。继续？`,
+      "按原来源更新插件", { type: "warning", confirmButtonText: "检查并更新", cancelButtonText: "取消" },
+    );
+  } catch { return; }
+  const key = scriptKey({ name: pkg.name, source: pkg.source || pkg.installedSource || entry.source });
+  delete cardError.value[key];
+  busy.value = "script-update-" + pkg.name;
+  startScriptStage();
+  try {
+    await ensureScriptHost();
+    advanceScriptStage(1);
+    const result = await api.scriptPluginUpdate({ id: pkg.id, name: pkg.name });
+    advanceScriptStage(3);
+    if (!result.ok) throw new Error(result.message || "脚本插件更新失败");
+    if (result.unchanged) ElMessage.info(result.message || "当前已是最新版本，无需更新");
+    else if (result.hostRestartFailed) ElMessage.warning(result.warning || "脚本包已更新，但宿主未能重启，已尝试回滚");
+    else ElMessage.success(result.warning || "脚本插件已按原来源更新并重新加载，原启停状态与配置已保留");
+    if (!result.unchanged && !result.hostRestartFailed) pulseInstalled(key);
+    await Promise.all([refreshScriptPackages(), app.refreshPlugins()]);
+    if (configDialog.value.open) await loadConfigServices();
+    void loadScriptCatalog(false);
+  } catch (error) {
+    const message = String((error as Error).message || error);
+    cardError.value[key] = message;
+    ElMessage.error(message);
+    await recoverScriptViewAfterFailure();
+  } finally {
+    stopScriptStage();
+    busy.value = "";
+  }
+}
+
+/** 同版本重装 / 修复：按原来源重新覆盖当前副本，不要求先卸载，保留启停状态与配置。 */
+async function onReinstallScriptFromSource(entry: api.ScriptPluginEntry) {
+  if (busy.value) return;
+  const pkg = resolveScriptPackage(entry);
+  const source = pkg.source || pkg.installedSource || entry.source || "";
+  const sourceText = sourceDisplayFull(source);
+  const versionLabel = pkg.installedVersion || pkg.version || "当前版本";
+  const target = isGithubSource(source)
+    ? `${pkg.commitSha ? `已安装提交 ${pkg.commitSha.slice(0, 12)}` : `分支/标签「${selectorLabel(pkg)}」当前提交`}（不升级到新提交）`
+    : source.startsWith("local:")
+      ? `原路径 ${sourceText} 当前内容（不切换来源）`
+      : `已安装版本 ${versionLabel}（不升级版本）`;
+  try {
+    await ElMessageBox.confirm(
+      `将重装 / 修复「${pkg.name}」：按原来源重新获取 ${target} 并覆盖当前安装副本，用于修复文件损坏、缺失或加载失败。保留启停状态、渠道声明、单渠道开关、插件参数（options）与凭据；失败会自动恢复旧副本。继续？`,
+      "重装 / 修复插件", { type: "warning", confirmButtonText: "确认重装 / 修复", cancelButtonText: "取消" },
+    );
+  } catch { return; }
+  const key = scriptKey({ name: pkg.name, source: pkg.source || pkg.installedSource || entry.source });
+  delete cardError.value[key];
+  busy.value = "script-reinstall-" + pkg.name;
+  startScriptStage();
+  try {
+    await ensureScriptHost();
+    advanceScriptStage(1);
+    const result = await api.scriptPluginReinstall({ id: pkg.id, name: pkg.name });
+    advanceScriptStage(3);
+    if (!result.ok) throw new Error(result.message || "脚本插件重装 / 修复失败");
+    if (result.hostRestartFailed) ElMessage.warning(result.warning || "脚本包已重装，但宿主未能重启，已尝试回滚");
+    else ElMessage.success(result.warning || "脚本插件已按原来源重装 / 修复并重新加载，原配置已保留");
+    if (!result.hostRestartFailed) pulseInstalled(key);
+    await Promise.all([refreshScriptPackages(), app.refreshPlugins()]);
+    if (configDialog.value.open) await loadConfigServices();
+    void loadScriptCatalog(false);
+  } catch (error) {
+    const message = String((error as Error).message || error);
+    cardError.value[key] = message;
+    ElMessage.error(message);
+    await recoverScriptViewAfterFailure();
+  } finally {
+    stopScriptStage();
+    busy.value = "";
+  }
+}
+
+/** 单渠道启停：只影响当前 Provider ID，其它渠道、包文件和配置都保留。 */
+async function onToggleScriptChannel(entry: api.ScriptPluginEntry, channel: string) {
+  if (busy.value) return;
+  const pkg = resolveScriptPackage(entry);
+  const currentlyEnabled = isChannelEnabled(pkg, channel);
+  const nextEnabled = !currentlyEnabled;
+  const declared = pkg.providers || [];
+  const enabledCount = declared.filter(item => isChannelEnabled(pkg, item)).length;
+  const lastEnabled = !nextEnabled && enabledCount <= 1;
+  try {
+    await ElMessageBox.confirm(
+      nextEnabled
+        ? `启用「${pkg.name}」的渠道 ${channel} 后，脚本宿主会重启并重新注册该渠道的执行来源。继续？`
+        : `停用「${pkg.name}」的渠道 ${channel} 后，脚本宿主会重启并移除该渠道的执行来源${lastEnabled ? "；这是最后一个启用渠道，宿主将跳过该包 worker" : ""}。其它渠道、凭据、插件参数和包文件保留。继续？`,
+      nextEnabled ? "启用渠道" : "停用渠道",
+      { type: "warning", confirmButtonText: nextEnabled ? "启用渠道" : "停用渠道", cancelButtonText: "取消" },
+    );
+  } catch { return; }
+  const key = scriptKey({ name: pkg.name, source: pkg.source || pkg.installedSource });
+  delete cardError.value[key];
+  busy.value = "script-channel-" + channel + "@" + pkg.name;
+  try {
+    const result = await api.scriptPluginSetChannelEnabled({ id: pkg.id, name: pkg.name, channel, enabled: nextEnabled });
+    if (!result.ok) throw new Error(result.message || "渠道启停失败");
+    if (result.hostRestartFailed) ElMessage.warning(result.warning || "渠道状态已更新，但宿主未能重启，已尝试回滚");
+    else ElMessage.success(result.warning || `${nextEnabled ? "已启用" : "已停用"}渠道 ${channel}`);
+    await Promise.all([refreshScriptPackages(), app.refreshPlugins()]);
+    if (configDialog.value.open) await loadConfigServices();
+    void loadScriptCatalog(false);
+  } catch (error) {
+    const message = String((error as Error).message || error);
+    cardError.value[key] = message;
+    ElMessage.error(message);
+    await recoverScriptViewAfterFailure();
+  } finally {
     busy.value = "";
   }
 }
@@ -1474,7 +2018,10 @@ async function onUninstallScript(pkg: api.ScriptPluginEntry) {
     else ElMessage.success(result.warning || "脚本插件已卸载");
     await Promise.all([refreshScriptPackages(), app.refreshPlugins()]);
     void loadScriptCatalog(false);
-  } catch (error) { ElMessage.error(String((error as Error).message || error)); }
+  } catch (error) {
+    ElMessage.error(String((error as Error).message || error));
+    await recoverScriptViewAfterFailure();
+  }
   finally { busy.value = ""; }
 }
 
@@ -1497,7 +2044,10 @@ async function onToggleScript(pkg: api.ScriptPluginEntry) {
     else ElMessage.success(retrying ? "脚本插件已重新加载" : enabled ? "脚本插件已启用" : "脚本插件已停用");
     await Promise.all([refreshScriptPackages(), app.refreshPlugins()]);
     void loadScriptCatalog(false);
-  } catch (error) { ElMessage.error(String((error as Error).message || error)); }
+  } catch (error) {
+    ElMessage.error(String((error as Error).message || error));
+    await recoverScriptViewAfterFailure();
+  }
   finally { busy.value = ""; }
 }
 
@@ -1661,6 +2211,85 @@ async function onScriptClaimAction(channel: string, action: "claim" | "claimStat
   } finally { busy.value = ""; }
 }
 
+/* ============ 已安装脚本卡片：渠道操作收拢与配置入口 ============ */
+function channelActionBusy(channel: string, packageName: string) {
+  return ["usage", "checkin", "claim", "claimStatus"].some(action => busy.value === action + "-" + channel + "@" + packageName);
+}
+function channelActionsDisabled(pkg: api.ScriptPluginEntry, channel = "") {
+  return !!busy.value || !!scriptPackagesError.value || pkg.enabled === false || pkg.runtimeLoaded === false
+    || (!!channel && !isChannelEnabled(pkg, channel));
+}
+function onScriptChannelCommand(pkg: api.ScriptPluginEntry, channel: string, command: string) {
+  if (command === "config") { void openScriptConfig(pkg); return; }
+  if (command === "usage" || command === "checkin") { void onScriptAccountAction(channel, command, pkg.name); return; }
+  if (command === "claim" || command === "claimStatus") { void onScriptClaimAction(channel, command, pkg.name); }
+}
+/** 已安装脚本卡片上的可用更新（目录已加载时；仅按同名同来源匹配，不把其它来源的版本当更新） */
+function scriptInstalledUpdate(pkg: api.ScriptPluginEntry) {
+  const entry = scriptCatalogMatch(pkg.name, pkg.source);
+  return entry && entry.updateAvailable ? entry : null;
+}
+/** 已安装页顶部的摘要计数：脚本运行/可更新与内置运行数 */
+const installedScriptRunning = computed(() => scriptPackages.value.filter(pkg => pkg.enabled !== false && pkg.runtimeLoaded === true).length);
+const installedScriptUpdatable = computed(() => scriptPackages.value.filter(pkg => !!scriptInstalledUpdate(pkg)).length);
+const installedBuiltinRunning = computed(() => installedCards.value.filter(p => p.running && !p.invalid).length);
+function onUpdateInstalledScript(pkg: api.ScriptPluginEntry) {
+  void onUpdateScriptFromSource(pkg);
+}
+function onReinstallInstalledScript(pkg: api.ScriptPluginEntry) {
+  void onReinstallScriptFromSource(pkg);
+}
+/** 详情弹窗底部动作：按已安装记录解析真实来源与 id，找不到时先刷新已安装列表 */
+async function detailInstalledPackage() {
+  const view = detailScriptView.value;
+  const live = scriptPackages.value.find(pkg => pkg.name === view.merged.name)
+    || scriptPackages.value.find(pkg => pkg.id && pkg.id === view.installedRecord?.id);
+  return live || view.installedRecord || view.merged;
+}
+async function onUpdateDetailScript() {
+  const pkg = await detailInstalledPackage();
+  detailDialog.value.open = false;
+  await onUpdateScriptFromSource(pkg);
+}
+async function onReinstallDetailScript() {
+  const pkg = await detailInstalledPackage();
+  detailDialog.value.open = false;
+  await onReinstallScriptFromSource(pkg);
+}
+async function onInstallDetailScript() {
+  const entry = detailScriptView.value.merged;
+  detailDialog.value.open = false;
+  await onInstallScript(entry);
+}
+/** 渠道展示名：本地网关有中文别名时用别名，同时保留原始渠道 ID 供悬停核对 */
+function channelDisplay(channel: string) {
+  const alias = channelName(channel);
+  return alias && alias !== channel ? alias : channel;
+}
+
+/* ============ 历史记录筛选（仅筛选已加载记录） ============ */
+type HistoryFilter = "all" | "install" | "update" | "toggle" | "uninstall" | "auth" | "meta";
+const historyFilter = ref<HistoryFilter>("all");
+const HISTORY_FILTERS: Array<{ id: HistoryFilter; label: string; test: (op: string) => boolean }> = [
+  { id: "all", label: "全部", test: () => true },
+  { id: "install", label: "安装", test: (op) => op.includes("install") && !op.includes("uninstall") },
+  { id: "update", label: "更新 / 重装", test: (op) => op.includes("update") || op.includes("reinstall") || op === "plugin-update-apply" },
+  { id: "toggle", label: "启停", test: (op) => op === "plugin-toggle" || op.includes("channel-") || op.endsWith("-enable") || op.endsWith("-disable") },
+  { id: "uninstall", label: "卸载", test: (op) => op.includes("uninstall") },
+  { id: "auth", label: "授权 / 登录", test: (op) => op.includes("auth") || op === "plugin-authorize" },
+  { id: "meta", label: "配置修改", test: (op) => op.includes("update-meta") || op.includes("updateMeta") || op.includes("update_meta") },
+];
+const historyFilterOptions = computed(() =>
+  HISTORY_FILTERS
+    .map(item => ({ id: item.id, label: item.label, count: history.value.filter(row => item.test(String(row.op || ""))).length }))
+    .filter(item => item.id === "all" || item.count > 0 || item.id === historyFilter.value),
+);
+const historyFiltered = computed(() => {
+  if (historyFilter.value === "all") return history.value;
+  const definition = HISTORY_FILTERS.find(item => item.id === historyFilter.value);
+  return definition ? history.value.filter(row => definition.test(String(row.op || ""))) : history.value;
+});
+
 /* ============ 打开插件视图（已装卡片，有 UI 才显示） ============ */
 async function onOpen(p: api.PluginInfo) {
   if (busy.value) return;
@@ -1682,11 +2311,19 @@ async function onOpen(p: api.PluginInfo) {
 }
 
 onMounted(() => {
+  isUnmounted = false;
   void refreshInstalled();
   void refreshScriptPackages();
-  void loadCatalog();
-  // 默认就是 Magpie 插件源：直接拉脚本目录，不再先等空的 AgentHub 内置插件目录。
-  void loadScriptCatalog();
+  if (activeTab.value === "market") {
+    void loadCatalog();
+    // 默认就是 Magpie 插件源：直接拉脚本目录，不再先等空的 AgentHub 内置插件目录。
+    void loadScriptCatalog();
+  } else if (activeTab.value === "installed") {
+    ensureScriptCatalogForInstalled();
+  } else if (activeTab.value === "history") {
+    // 直接落在「操作历史」页签（例如刷新页面/从顶栏进入）时也必须首屏加载记录。
+    void loadHistory();
+  }
   document.addEventListener("pointerdown", onDocPointerDown, true);
   offUpdate = api.onUpdateEvent((payload: unknown) => {
     const ev = payload as { event?: string; status?: api.PluginUpdateStatus };
@@ -1703,6 +2340,7 @@ onMounted(() => {
   }
 });
 onBeforeUnmount(() => {
+  isUnmounted = true;
   document.removeEventListener("pointerdown", onDocPointerDown, true);
   offUpdate?.();
   resizeObserver?.disconnect();
@@ -1710,6 +2348,7 @@ onBeforeUnmount(() => {
   if (stageTimer) clearInterval(stageTimer);
   if (pulseTimer) clearTimeout(pulseTimer);
   if (searchTimer) clearTimeout(searchTimer);
+  stopHostWarmPoll();
 });
 
 watch(activeSource, async () => {
@@ -1719,6 +2358,7 @@ watch(activeSource, async () => {
   scriptCatalogLoaded.value = false;
   resetPaging();
   publisherFilter.value = "all";
+  installFilter.value = "all";
   if (isScriptSource.value) {
     if (needsKeyword.value) {
       scriptCatalog.value = [];
@@ -1755,6 +2395,35 @@ watch(publisherFilter, () => {
   resetPaging();
   void nextTick(ensureMarketFilled);
 });
+watch(installFilter, () => {
+  resetPaging();
+  void nextTick(ensureMarketFilled);
+});
+
+/** 供外层总览页「修改配置」直接打开某个已安装脚本包的修改配置弹窗 */
+async function openScriptConfigByName(name: string) {
+  const target = String(name || "").trim();
+  if (!target) return;
+  let pkg = scriptPackages.value.find(item => item.name === target);
+  if (!pkg) {
+    await refreshScriptPackages();
+    pkg = scriptPackages.value.find(item => item.name === target);
+  }
+  if (!pkg) {
+    ElMessage.warning("该项目前不在本机已安装列表中：请刷新「已安装」页后重试");
+    return;
+  }
+  await openScriptConfig(pkg);
+}
+
+/** 供外层「已安装」页头的刷新按钮调用：只刷新已安装视图需要的数据 */
+function refreshInstalledView() {
+  void refreshInstalled();
+  void refreshScriptPackages();
+  ensureScriptCatalogForInstalled();
+  void app.refreshPlugins();
+}
+defineExpose({ refreshInstalledView, openScriptConfigByName });
 </script>
 
 <template>
@@ -1912,7 +2581,7 @@ watch(publisherFilter, () => {
               <span class="pm-guide-num">1</span>
               <div class="pm-guide-text">
                 <b>选择来源</b>
-                <p>默认展示 <strong>Magpie 插件</strong>，可按发布者筛选「官方 / 推荐 / 第三方」；也可切换社区目录、全部脚本源，或输入关键词搜索 npm / GitHub。</p>
+                <p>默认展示 <strong>Magpie 插件</strong>，可按发布者筛选「官方 / 推荐 / 第三方」；也可切换社区目录、全部脚本源，或输入关键词搜索 npm / GitHub。顶部工具栏「自定义安装」支持直接指定 Magpie / npm / GitHub 来源，或安装本地自制脚本包。</p>
               </div>
             </div>
             <div class="pm-guide-step">
@@ -1933,7 +2602,7 @@ watch(publisherFilter, () => {
               <span class="pm-guide-num">4</span>
               <div class="pm-guide-text">
                 <b>开始使用</b>
-                <p>到本地网关「模型」页点击「拉取最新模型」，新登录渠道的模型即可用于路由与调用；操作记录可在「历史」中查看。</p>
+                <p>到本地网关「模型」页点击「拉取最新模型」，新登录渠道的模型即可用于路由与调用；操作记录可在「操作历史」中查看，插件格式与协议见顶部「说明」页。</p>
               </div>
             </div>
           </div>
@@ -1963,6 +2632,10 @@ watch(publisherFilter, () => {
               </div>
             </div>
 
+            <div v-if="scriptHostWarming" class="pm-loading-line" role="status">
+              <i class="ph ph-spinner-gap pm-spin" aria-hidden="true"></i>脚本宿主正在启动，就绪后将自动加载…
+            </div>
+
             <div v-if="scriptError" class="pm-alert warn" role="alert">
               <span class="pm-alert-main">
                 <i class="ph ph-warning-circle" aria-hidden="true"></i>
@@ -1981,8 +2654,8 @@ watch(publisherFilter, () => {
               <i class="ph ph-spinner-gap pm-spin" aria-hidden="true"></i>正在刷新 {{ activeSourceMeta.label }} 目录…
             </div>
 
-            <!-- 发布者筛选：吸顶在滚动区顶部，长列表滚到下方仍可直接切换 -->
-            <div v-if="scriptEligible.length" class="pm-filters" role="group" aria-label="按发布者筛选">
+            <!-- 筛选：发布者 + 安装状态，吸顶在滚动区顶部，长列表滚到下方仍可直接切换 -->
+            <div v-if="scriptEligible.length" class="pm-filters" role="group" aria-label="筛选脚本插件">
               <span class="pm-filters-label">发布者</span>
               <button
                 v-for="option in publisherOptions"
@@ -1995,6 +2668,19 @@ watch(publisherFilter, () => {
               >
                 {{ option.label }}<span class="pm-filter-count">{{ option.count }}</span>
               </button>
+              <span class="pm-filters-sep" aria-hidden="true"></span>
+              <span class="pm-filters-label">安装状态</span>
+              <button
+                v-for="option in installOptions"
+                :key="'if-' + option.id"
+                type="button"
+                class="pm-filter-chip"
+                :class="{ active: installFilter === option.id }"
+                :aria-pressed="installFilter === option.id"
+                @click="installFilter = option.id"
+              >
+                {{ option.label }}<span class="pm-filter-count">{{ option.count }}</span>
+              </button>
             </div>
 
             <div v-if="visibleScriptCards.length" class="pm-grid">
@@ -2003,9 +2689,9 @@ watch(publisherFilter, () => {
                 :key="'s-' + entry.name + '|' + (entry.source || '')"
                 class="pm-card"
                 :class="{
-                  'is-busy': isScriptInstalling(entry.name),
+                  'is-busy': isScriptInstalling(entry.name) || isScriptUpdating(entry.name) || isScriptReinstalling(entry.name),
                   'is-pulse': installedPulse === scriptKey(entry),
-                  'is-broken': entry.installable === false,
+                  'is-broken': entry.installable === false && !entry.installed,
                 }"
               >
                 <div class="pm-card-head">
@@ -2017,6 +2703,9 @@ watch(publisherFilter, () => {
                     <div class="pm-name-row">
                       <span class="pm-name" :title="entry.label || entry.name">{{ entry.label || entry.name }}</span>
                       <span class="pm-ver">v{{ entry.version || "latest" }}</span>
+                      <span v-if="entry.installed" class="pm-badge installed" title="本机已安装该脚本插件">
+                        <i class="ph ph-check" aria-hidden="true"></i>已安装
+                      </span>
                     </div>
                     <div class="pm-sub">
                       <span class="pm-badge" :class="publisherClass(entry.publisher)">{{ publisherLabel(entry.publisher) }}</span>
@@ -2038,7 +2727,7 @@ watch(publisherFilter, () => {
                   <span v-if="providerRest(entry)" class="pm-chip more">+{{ providerRest(entry) }}</span>
                 </div>
 
-                <div v-if="entry.installable === false" class="pm-note warn">
+                <div v-if="entry.installable === false && !entry.installed" class="pm-note warn">
                   <i class="ph ph-warning-circle" aria-hidden="true"></i>{{ entry.unavailableReason || "此条目暂不可安装" }}
                 </div>
                 <div v-if="entry.updateAvailable" class="pm-note ok">
@@ -2047,11 +2736,14 @@ watch(publisherFilter, () => {
                 <div v-else-if="entry.installed && isGithubSource(entry.source)" class="pm-note ok">
                   <i class="ph ph-github-logo" aria-hidden="true"></i>已安装 GitHub 来源 v{{ entry.installedVersion || "当前版本" }}；「检查更新」会拉取 {{ entry.selector || "默认分支" }} 最新提交
                 </div>
+                <div v-else-if="entry.installed" class="pm-note ok">
+                  <i class="ph ph-check-circle" aria-hidden="true"></i>已安装 v{{ entry.installedVersion || entry.version || "当前版本" }}；更新按原来源进行；重装 / 修复、单渠道启停与配置管理在「已安装」页
+                </div>
                 <div v-if="cardError[scriptKey(entry)]" class="pm-note danger" role="alert">
                   <i class="ph ph-warning-circle" aria-hidden="true"></i>{{ cardError[scriptKey(entry)] }}
                 </div>
 
-                <div v-if="isScriptInstalling(entry.name)" class="pm-inline-progress" role="progressbar" aria-label="正在安装">
+                <div v-if="isScriptInstalling(entry.name) || isScriptUpdating(entry.name) || isScriptReinstalling(entry.name)" class="pm-inline-progress" role="progressbar" aria-label="正在处理脚本插件">
                   <span class="pm-inline-fill"></span>
                 </div>
 
@@ -2059,12 +2751,13 @@ watch(publisherFilter, () => {
                   <button type="button" class="btn btn-ghost pm-btn" @click="openMarketScriptDetail(entry)">详情</button>
                   <button
                     type="button"
-                    class="btn btn-cta pm-btn"
-                    :class="{ 'is-loading': isScriptInstalling(entry.name) }"
-                    :disabled="!!busy || entry.installable === false"
-                    @click="onInstallScript(entry)"
+                    class="btn pm-btn"
+                    :class="entry.installed && !entry.updateAvailable && !isGithubSource(entry.source) ? 'btn-ghost' : 'btn-cta'"
+                    :disabled="!!busy || (!entry.installed && entry.installable === false)"
+                    @click="entry.installed && !entry.updateAvailable && !isGithubSource(entry.source) ? openInstalledScriptFromMarket(entry) : onInstallScript(entry)"
                   >
-                    <i v-if="isScriptInstalling(entry.name)" class="ph ph-spinner-gap pm-spin"></i>
+                    <i v-if="isScriptInstalling(entry.name) || isScriptUpdating(entry.name) || isScriptReinstalling(entry.name)" class="ph ph-spinner-gap pm-spin"></i>
+                    <i v-else-if="entry.installed && !entry.updateAvailable && !isGithubSource(entry.source)" class="ph ph-sliders" aria-hidden="true"></i>
                     {{ scriptInstallLabel(entry) }}
                   </button>
                 </div>
@@ -2075,8 +2768,9 @@ watch(publisherFilter, () => {
               <i class="ph ph-magnifying-glass" aria-hidden="true"></i>
               <div class="pm-empty-title">{{ scriptEmptyTitle }}</div>
               <div class="pm-empty-desc">{{ scriptEmptyDesc }}</div>
-              <div v-if="publisherFilter !== 'all' || keyword.trim() || activeSource !== 'magpie'" class="pm-empty-actions">
+              <div v-if="publisherFilter !== 'all' || installFilter !== 'all' || keyword.trim() || activeSource !== 'magpie'" class="pm-empty-actions">
                 <button v-if="publisherFilter !== 'all'" type="button" class="btn btn-ghost pm-btn" @click="publisherFilter = 'all'">重置发布者筛选</button>
+                <button v-if="installFilter !== 'all'" type="button" class="btn btn-ghost pm-btn" @click="installFilter = 'all'">重置安装状态筛选</button>
                 <button v-if="keyword.trim()" type="button" class="btn btn-ghost pm-btn" @click="clearKeyword">清空搜索</button>
                 <button v-if="activeSource !== 'magpie'" type="button" class="btn btn-ghost pm-btn" @click="selectSource('magpie')">切换到 Magpie 插件</button>
                 <button v-else-if="!keyword.trim()" type="button" class="btn btn-ghost pm-btn" @click="refreshCurrentSource">重新刷新目录</button>
@@ -2192,7 +2886,7 @@ watch(publisherFilter, () => {
       </div>
       <div v-if="scriptPackagesError" class="pm-alert warn" role="alert">
         <span class="pm-alert-main"><i class="ph ph-warning-circle" aria-hidden="true"></i>脚本包状态暂不可用：{{ scriptPackagesError }}</span>
-        <button type="button" class="btn btn-ghost pm-btn" :disabled="!!busy" @click="refreshScriptPackages">重试</button>
+        <button type="button" class="btn btn-ghost pm-btn" :disabled="!!busy" @click="refreshScriptPackages()">重试</button>
       </div>
       <div v-if="scriptHostUnavailable" class="pm-host-hint" role="status">
         <span><i class="ph ph-info" aria-hidden="true"></i> 安装、授权并启用 OpenCode 脚本宿主后，可在此管理 Magpie / OpenCode 脚本包；首次安装脚本插件时也会自动准备宿主。</span>
@@ -2202,6 +2896,20 @@ watch(publisherFilter, () => {
         </button>
       </div>
 
+      <!-- 已安装摘要：一眼看到脚本 / 内置的运行与可更新数量 -->
+      <div v-if="scriptPackages.length || installedCards.length" class="pm-installed-stats" role="status">
+        <span class="pm-installed-stat">
+          <i class="ph ph-code-block" aria-hidden="true"></i>脚本插件
+          <b>{{ scriptPackages.length }}</b>
+          <small>运行中 {{ installedScriptRunning }}<template v-if="installedScriptUpdatable"> · 可更新 {{ installedScriptUpdatable }}</template></small>
+        </span>
+        <span class="pm-installed-stat">
+          <i class="ph ph-puzzle-piece" aria-hidden="true"></i>内置插件
+          <b>{{ installedCards.length }}</b>
+          <small>运行中 {{ installedBuiltinRunning }}</small>
+        </span>
+      </div>
+
       <!-- 脚本插件：渠道操作按渠道分行，避免多个渠道的按钮混成一整面墙 -->
       <template v-if="scriptPackages.length">
           <div class="pm-section-head">
@@ -2209,7 +2917,7 @@ watch(publisherFilter, () => {
               <span class="pm-section-ico"><i class="ph ph-code-block" aria-hidden="true"></i></span>
               脚本插件<span class="pm-section-count">{{ scriptPackages.length }}</span>
             </div>
-            <div class="pm-section-desc">安装完成即自动加载：先登录渠道完成凭据配置，再到本地网关「模型」页点击「拉取最新模型」。</div>
+            <div class="pm-section-desc">安装完成即自动加载：在渠道行可单独启停渠道、点「登录 / 更新凭据」完成授权，再点「修改配置」拉取模型、调整渠道声明、单渠道开关、插件参数（options）与执行来源；「检查更新」按原始来源升级，「重装 / 修复」按原来源覆盖当前版本，二者都保留启停与配置。</div>
           </div>
 
           <div class="pm-grid pm-script-installed">
@@ -2219,7 +2927,10 @@ watch(publisherFilter, () => {
               class="pm-card pm-script-card"
               :class="{
                 'is-off': pkg.enabled === false,
-                'is-busy': busy === 'script-remove-' + pkg.name || busy === 'script-toggle-' + pkg.name,
+                'is-busy': busy === 'script-remove-' + pkg.name || busy === 'script-toggle-' + pkg.name
+                  || isScriptUpdating(pkg.name) || isScriptReinstalling(pkg.name)
+                  || (!!busy && busy.startsWith('script-channel-') && busy.endsWith('@' + pkg.name)),
+                'is-pulse': installedPulse === scriptKey({ name: pkg.name, source: pkg.source }),
               }"
             >
               <div class="pm-card-head">
@@ -2237,78 +2948,120 @@ watch(publisherFilter, () => {
                 </div>
               </div>
 
+              <div class="pm-card-meta">
+                <div class="pm-card-meta-row">
+                  <span class="pm-meta-label">来源</span>
+                  <span class="pm-meta-value" :title="pkg.source">{{ sourceDisplayFull(pkg.source) }}</span>
+                </div>
+                <div class="pm-card-meta-row">
+                  <span class="pm-meta-label">版本 / 分支选择器</span>
+                  <span class="pm-meta-chip" :title="selectorLabel(pkg)">{{ selectorLabel(pkg) }}</span>
+                </div>
+              </div>
+
               <div v-if="scriptPackageWarn(pkg)" class="pm-note warn">
                 <i class="ph ph-warning-circle" aria-hidden="true"></i>{{ scriptPackageWarn(pkg) }}
               </div>
+              <div v-if="cardError[scriptKey({ name: pkg.name, source: pkg.source })]" class="pm-note danger" role="alert">
+                <i class="ph ph-warning-circle" aria-hidden="true"></i>{{ cardError[scriptKey({ name: pkg.name, source: pkg.source })] }}
+              </div>
 
               <div v-if="(pkg.providers || []).length" class="pm-channel-list">
-                <div v-for="channel in pkg.providers || []" :key="'ch-' + channel" class="pm-channel-row">
-                  <div class="pm-channel-name" :title="channel">
-                    <i class="ph ph-plugs-connected" aria-hidden="true"></i><span>{{ channel }}</span>
+                <div
+                  v-for="channel in pkg.providers || []"
+                  :key="'ch-' + channel"
+                  class="pm-channel-row"
+                  :class="{ 'is-channel-off': !isChannelEnabled(pkg, channel) }"
+                >
+                  <div class="pm-channel-name" :title="`${channelDisplay(channel)}（${channel}）`">
+                    <i class="ph ph-plugs-connected" aria-hidden="true"></i>
+                    <span class="pm-channel-title">{{ channelDisplay(channel) }}</span>
+                    <code v-if="channelDisplay(channel) !== channel" class="pm-channel-id">{{ channel }}</code>
+                    <span v-if="!isChannelEnabled(pkg, channel)" class="pm-channel-off-tag">已单独停用</span>
                   </div>
                   <div class="pm-channel-actions">
                     <button
                       type="button"
-                      class="btn btn-ghost pm-btn pm-btn-xs"
-                      :title="`登录渠道 ${channel}`"
-                      :aria-label="`登录渠道 ${channel}`"
-                      :disabled="!!busy || !!scriptPackagesError || pkg.enabled === false || pkg.runtimeLoaded === false"
+                      class="btn btn-ghost pm-btn pm-btn-xs pm-channel-toggle"
+                      :title="isChannelEnabled(pkg, channel) ? `单独停用渠道 ${channel}（保留其它渠道与配置）` : `单独启用渠道 ${channel}`"
+                      :aria-label="isChannelEnabled(pkg, channel) ? `停用渠道 ${channel}` : `启用渠道 ${channel}`"
+                      :disabled="!!busy || !!scriptPackagesError"
+                      @click="onToggleScriptChannel(pkg, channel)"
+                    >
+                      <i v-if="isScriptChannelToggling(pkg.name, channel)" class="ph ph-spinner-gap pm-spin"></i>
+                      <i v-else class="ph" :class="isChannelEnabled(pkg, channel) ? 'ph-pause-circle' : 'ph-play-circle'" aria-hidden="true"></i>
+                      {{ isScriptChannelToggling(pkg.name, channel) ? "处理中…" : (isChannelEnabled(pkg, channel) ? "停用渠道" : "启用渠道") }}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-ghost pm-btn pm-btn-xs pm-channel-login"
+                      :title="isChannelEnabled(pkg, channel) ? `登录或更新渠道 ${channel} 的凭据` : `渠道 ${channel} 已单独停用，启用后才能登录授权`"
+                      :aria-label="`登录或更新渠道 ${channel} 的凭据`"
+                      :disabled="channelActionsDisabled(pkg, channel)"
                       @click="onScriptLogin(channel, pkg.name)"
                     >
                       <i v-if="busy === 'login-' + channel + '@' + pkg.name" class="ph ph-spinner-gap pm-spin"></i>
-                      {{ busy === 'login-' + channel + '@' + pkg.name ? "登录中…" : "登录" }}
+                      {{ busy === 'login-' + channel + '@' + pkg.name ? "登录中…" : "登录 / 更新凭据" }}
                     </button>
-                    <button
-                      type="button"
-                      class="btn btn-ghost pm-btn pm-btn-xs"
-                      :title="`查询 ${channel} 额度`"
-                      :aria-label="`查询 ${channel} 额度`"
-                      :disabled="!!busy || !!scriptPackagesError || pkg.enabled === false || pkg.runtimeLoaded === false"
-                      @click="onScriptAccountAction(channel, 'usage', pkg.name)"
+                    <el-dropdown
+                      trigger="click"
+                      placement="bottom-end"
+                      :disabled="channelActionsDisabled(pkg, channel)"
+                      @command="(command: string) => onScriptChannelCommand(pkg, channel, command)"
                     >
-                      <i v-if="busy === 'usage-' + channel + '@' + pkg.name" class="ph ph-spinner-gap pm-spin"></i>
-                      {{ busy === 'usage-' + channel + '@' + pkg.name ? "查询中…" : "额度" }}
-                    </button>
-                    <button
-                      type="button"
-                      class="btn btn-ghost pm-btn pm-btn-xs"
-                      :title="`签到 ${channel}`"
-                      :aria-label="`签到 ${channel}`"
-                      :disabled="!!busy || !!scriptPackagesError || pkg.enabled === false || pkg.runtimeLoaded === false"
-                      @click="onScriptAccountAction(channel, 'checkin', pkg.name)"
-                    >
-                      <i v-if="busy === 'checkin-' + channel + '@' + pkg.name" class="ph ph-spinner-gap pm-spin"></i>
-                      {{ busy === 'checkin-' + channel + '@' + pkg.name ? "签到中…" : "签到" }}
-                    </button>
-                    <button
-                      type="button"
-                      class="btn btn-ghost pm-btn pm-btn-xs"
-                      :title="`领取 ${channel}`"
-                      :aria-label="`领取 ${channel}`"
-                      :disabled="!!busy || !!scriptPackagesError || pkg.enabled === false || pkg.runtimeLoaded === false"
-                      @click="onScriptClaimAction(channel, 'claim', pkg.name)"
-                    >
-                      <i v-if="busy === 'claim-' + channel + '@' + pkg.name" class="ph ph-spinner-gap pm-spin"></i>
-                      {{ busy === 'claim-' + channel + '@' + pkg.name ? "领取中…" : "领取" }}
-                    </button>
-                    <button
-                      type="button"
-                      class="btn btn-ghost pm-btn pm-btn-xs"
-                      :title="`查询 ${channel} 领取状态`"
-                      :aria-label="`查询 ${channel} 领取状态`"
-                      :disabled="!!busy || !!scriptPackagesError || pkg.enabled === false || pkg.runtimeLoaded === false"
-                      @click="onScriptClaimAction(channel, 'claimStatus', pkg.name)"
-                    >
-                      <i v-if="busy === 'claimStatus-' + channel + '@' + pkg.name" class="ph ph-spinner-gap pm-spin"></i>
-                      {{ busy === 'claimStatus-' + channel + '@' + pkg.name ? "查询中…" : "状态" }}
-                    </button>
+                      <button
+                        type="button"
+                        class="btn btn-ghost pm-btn pm-btn-xs pm-channel-more"
+                        :disabled="channelActionsDisabled(pkg, channel)"
+                        :aria-label="`更多渠道操作：${channel}`"
+                        title="额度、签到、领取等插件能力"
+                      >
+                        <i v-if="channelActionBusy(channel, pkg.name)" class="ph ph-spinner-gap pm-spin"></i>
+                        <i v-else class="ph ph-dots-three" aria-hidden="true"></i>
+                        <span>更多</span>
+                      </button>
+                      <template #dropdown>
+                        <el-dropdown-menu>
+                          <el-dropdown-item command="usage">查询额度</el-dropdown-item>
+                          <el-dropdown-item command="checkin">签到</el-dropdown-item>
+                          <el-dropdown-item command="claim">领取</el-dropdown-item>
+                          <el-dropdown-item command="claimStatus">领取状态</el-dropdown-item>
+                          <el-dropdown-item command="config" divided>修改配置…</el-dropdown-item>
+                        </el-dropdown-menu>
+                      </template>
+                    </el-dropdown>
                   </div>
                 </div>
               </div>
 
               <div class="pm-card-foot">
                 <button type="button" class="btn btn-ghost pm-btn" @click="openInstalledScriptDetail(pkg)">详情</button>
-                <button type="button" class="btn btn-ghost pm-btn" @click="openScriptConfig(pkg)">配置</button>
+                <button type="button" class="btn btn-ghost pm-btn" @click="openScriptConfig(pkg)">
+                  <i class="ph ph-sliders" aria-hidden="true"></i>修改配置
+                </button>
+                <button
+                  type="button"
+                  class="btn pm-btn"
+                  :class="scriptInstalledUpdate(pkg) ? 'btn-cta' : 'btn-ghost'"
+                  :disabled="!!busy || !!scriptPackagesError"
+                  :title="`按保存的原始来源更新：${sourceDisplayFull(pkg.source)}`"
+                  @click="onUpdateInstalledScript(pkg)"
+                >
+                  <i v-if="isScriptUpdating(pkg.name)" class="ph ph-spinner-gap pm-spin"></i>
+                  <i v-else class="ph ph-arrow-clockwise" aria-hidden="true"></i>
+                  {{ isScriptUpdating(pkg.name) ? "更新中…" : scriptInstalledUpdate(pkg) ? `更新到 v${scriptInstalledUpdate(pkg)?.version}` : "检查更新" }}
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-ghost pm-btn"
+                  :disabled="!!busy || !!scriptPackagesError"
+                  title="按原来源重新获取并覆盖当前安装版本，用于修复文件损坏、缺失或加载失败；保留启停状态与配置"
+                  @click="onReinstallInstalledScript(pkg)"
+                >
+                  <i v-if="isScriptReinstalling(pkg.name)" class="ph ph-spinner-gap pm-spin"></i>
+                  <i v-else class="ph ph-wrench" aria-hidden="true"></i>
+                  {{ isScriptReinstalling(pkg.name) ? "修复中…" : "重装 / 修复" }}
+                </button>
                 <button
                   type="button"
                   class="btn btn-ghost pm-btn"
@@ -2338,7 +3091,7 @@ watch(publisherFilter, () => {
               <span class="pm-section-ico"><i class="ph ph-puzzle-piece" aria-hidden="true"></i></span>
               AgentHub 内置插件<span class="pm-section-count">{{ installedCards.length }}</span>
             </div>
-            <div class="pm-section-desc">随主程序发布的签名插件；更新、修复、启停与卸载都在这里操作。</div>
+            <div class="pm-section-desc">随主程序发布的签名插件；详情、打开、启停、更新 / 修复与卸载都在这里操作，执行来源在「插件总览」的插件行里固定。</div>
           </div>
 
           <div class="pm-grid">
@@ -2414,6 +3167,22 @@ watch(publisherFilter, () => {
         </button>
       </div>
 
+      <!-- 类型筛选：仅筛选已加载记录，避免误以为后端过滤 -->
+      <div v-if="history.length" class="pm-filters pm-history-filters" role="group" aria-label="按操作类型筛选">
+        <span class="pm-filters-label">类型</span>
+        <button
+          v-for="option in historyFilterOptions"
+          :key="'hf-' + option.id"
+          type="button"
+          class="pm-filter-chip"
+          :class="{ active: historyFilter === option.id }"
+          :aria-pressed="historyFilter === option.id"
+          @click="historyFilter = option.id"
+        >
+          {{ option.label }}<span class="pm-filter-count">{{ option.count }}</span>
+        </button>
+      </div>
+
       <div v-if="historyError" class="pm-alert danger" role="alert">
         <span class="pm-alert-main"><i class="ph ph-warning-circle" aria-hidden="true"></i>{{ historyError }}</span>
         <button type="button" class="btn btn-ghost pm-btn" :disabled="historyLoading" @click="retryHistory">重试</button>
@@ -2426,11 +3195,19 @@ watch(publisherFilter, () => {
       <div v-else-if="!history.length && !historyError && historyLoaded" class="pm-empty pm-empty-rich">
         <i class="ph ph-clock-counter-clockwise" aria-hidden="true"></i>
         <div class="pm-empty-title">暂无操作历史记录</div>
-        <div class="pm-empty-desc">安装、更新、启停、卸载与脚本渠道登录等操作会记录在这里；浏览目录不会写入历史。</div>
+        <div class="pm-empty-desc">安装、更新、重装 / 修复、单渠道启停、卸载与脚本渠道登录 / 配置修改等操作会记录在这里；浏览目录不会写入历史。</div>
+      </div>
+      <div v-else-if="history.length && !historyFiltered.length" class="pm-empty pm-empty-rich">
+        <i class="ph ph-funnel" aria-hidden="true"></i>
+        <div class="pm-empty-title">当前筛选下暂无已加载记录</div>
+        <div class="pm-empty-desc">类型筛选只作用于已加载的记录；若目标记录在更早的分页里，请先「加载更多」或切回「全部」。</div>
+        <div class="pm-empty-actions">
+          <button type="button" class="btn btn-ghost pm-btn" @click="historyFilter = 'all'">查看全部类型</button>
+        </div>
       </div>
       <div v-else-if="history.length" class="pm-history-wrap">
         <div class="pm-history-list">
-          <div v-for="(entry, index) in history" :key="`${entry.ts}-${entry.op}-${index}`" class="pm-history-row">
+          <div v-for="(entry, index) in historyFiltered" :key="`${entry.ts}-${entry.op}-${index}`" class="pm-history-row">
             <span class="pm-dot" :class="{ warn: entry.level === 'error' || entry.level === 'warn', running: entry.level === 'info' }"></span>
             <div class="pm-history-main">
               <div class="pm-history-title">
@@ -2455,7 +3232,7 @@ watch(publisherFilter, () => {
     <!-- ============ 详情弹窗 ============ -->
     <el-dialog
       v-model="detailDialog.open"
-      width="640px"
+      width="min(680px, 94vw)"
       align-center
       append-to-body
       :title="detailDialog.kind === 'script' ? '脚本插件详情' : '内置插件详情'"
@@ -2471,7 +3248,7 @@ watch(publisherFilter, () => {
             <div class="pm-detail-badges">
               <span class="pm-badge" :class="publisherClass(detailScriptView.merged.publisher)">{{ publisherLabel(detailScriptView.merged.publisher) }}</span>
               <span class="pm-detail-muted">{{ sourceHost(detailScriptView.merged.source) }}</span>
-              <span class="pm-detail-state" :class="{ ok: detailScriptView.installed && detailScriptView.merged.runtimeLoaded, warn: detailScriptView.installed && detailScriptView.merged.runtimeStatus === 'failed' }">
+              <span class="pm-detail-state" :class="{ ok: detailScriptView.installed && detailScriptView.merged.runtimeLoaded, warn: detailScriptView.installed && ['failed', 'capacity', 'channels-disabled'].includes(String(detailScriptView.merged.runtimeStatus || '')) }">
                 {{ detailScriptView.installed ? scriptRuntimeLabel(detailScriptView.merged) : "未安装" }}
               </span>
             </div>
@@ -2479,32 +3256,44 @@ watch(publisherFilter, () => {
         </div>
         <p v-if="detailScriptView.description" class="pm-detail-desc">{{ detailScriptView.description }}</p>
         <dl class="pm-detail-grid">
-          <div><dt>包名</dt><dd>{{ detailScriptView.merged.name }}</dd></div>
-          <div><dt>来源</dt><dd class="pm-detail-break">{{ detailScriptView.merged.source || "—" }}</dd></div>
+          <div><dt>包名</dt><dd class="pm-detail-break">{{ detailScriptView.merged.name }}</dd></div>
+          <div><dt>来源</dt><dd class="pm-detail-break" :title="detailScriptView.merged.source">{{ sourceDisplayFull(detailScriptView.merged.source) }}</dd></div>
           <div><dt>安装状态</dt><dd>{{ detailScriptView.installed ? `已安装 v${detailScriptView.installedVersion || detailScriptView.merged.version || "?"}` : "未安装" }}</dd></div>
           <div v-if="detailScriptView.catalogVersion"><dt>目录版本</dt><dd>v{{ detailScriptView.catalogVersion }}</dd></div>
+          <div v-if="detailScriptView.installed"><dt>版本 / 分支选择器</dt><dd class="pm-detail-break">{{ selectorLabel(detailScriptView.installedRecord || detailScriptView.merged) }}</dd></div>
+          <div v-if="detailScriptView.installed && (detailScriptView.installedRecord?.commitSha || detailScriptView.merged.commitSha)"><dt>Git 提交</dt><dd class="pm-detail-break">{{ detailScriptView.installedRecord?.commitSha || detailScriptView.merged.commitSha }}</dd></div>
           <div v-if="detailScriptView.installed && detailScriptView.installedRecord?.id"><dt>安装 ID</dt><dd class="pm-detail-break">{{ detailScriptView.installedRecord.id }}</dd></div>
           <div v-if="detailScriptView.installed && detailScriptView.installedRecord?.installedAt"><dt>安装时间</dt><dd>{{ formatDateTime(detailScriptView.installedRecord.installedAt) }}</dd></div>
+          <div v-if="detailScriptView.installed && (detailScriptView.installedRecord?.updatedAt || detailScriptView.merged.updatedAt)"><dt>最近更新</dt><dd>{{ formatDateTime(detailScriptView.installedRecord?.updatedAt || detailScriptView.merged.updatedAt) }}</dd></div>
           <div v-if="detailScriptView.merged.stars || detailScriptView.merged.installs"><dt>社区数据</dt><dd>{{ detailScriptView.merged.stars ? `★ ${detailScriptView.merged.stars}` : "" }}{{ detailScriptView.merged.stars && detailScriptView.merged.installs ? " · " : "" }}{{ detailScriptView.merged.installs ? `安装量 ${detailScriptView.merged.installs}` : "" }}</dd></div>
-          <div v-if="detailScriptView.merged.updateAvailable"><dt>可用更新</dt><dd>可更新至 v{{ detailScriptView.catalogVersion || detailScriptView.merged.version }}</dd></div>
+          <div v-if="detailScriptView.installed && detailScriptView.merged.updateAvailable"><dt>可用更新</dt><dd>目录有新版 v{{ detailScriptView.catalogVersion || detailScriptView.merged.version }}；可点「更新」按原来源获取</dd></div>
         </dl>
         <div v-if="(detailScriptView.merged.providers || []).length" class="pm-detail-section">
           <div class="pm-detail-label">渠道 / Provider</div>
           <div class="pm-detail-chips">
-            <span v-for="provider in detailScriptView.merged.providers" :key="'dp-' + provider" class="pm-chip">{{ provider }}</span>
+            <span
+              v-for="provider in detailScriptView.merged.providers"
+              :key="'dp-' + provider"
+              class="pm-chip"
+              :class="{ 'is-off': detailScriptView.installed && !isChannelEnabled(detailScriptView.installedRecord || detailScriptView.merged, provider) }"
+              :title="detailScriptView.installed && !isChannelEnabled(detailScriptView.installedRecord || detailScriptView.merged, provider) ? '该渠道已单独停用' : provider"
+            >{{ provider }}<template v-if="detailScriptView.installed && !isChannelEnabled(detailScriptView.installedRecord || detailScriptView.merged, provider)">（已停用）</template></span>
           </div>
         </div>
         <div v-if="detailScriptView.warning" class="pm-note warn">
           <i class="ph ph-warning-circle" aria-hidden="true"></i>{{ detailScriptView.warning }}
         </div>
         <div v-if="detailScriptView.installed && isGithubSource(detailScriptView.merged.source)" class="pm-note">
-          <i class="ph ph-github-logo" aria-hidden="true"></i>GitHub 来源未提供 semver 版本：在「市场」搜索对应仓库后点击「检查更新」，宿主会按默认分支最新提交重新下载并校验。
+          <i class="ph ph-github-logo" aria-hidden="true"></i>GitHub 来源未提供 semver 版本：已安装后可直接点「更新」按保存的分支 / 标签或已安装提交比较并更新，无需回到市场搜索；「重装 / 修复」固定已安装提交重新校验覆盖。
+        </div>
+        <div v-if="detailScriptView.installed" class="pm-detail-note">
+          更新、重装 / 修复与单渠道启停都会保留启停状态、渠道声明、单渠道开关与插件参数（options）；下载、校验或宿主加载失败会自动回滚。
         </div>
         <div v-if="detailScriptView.repositoryUrl" class="pm-detail-links">
           <button type="button" class="btn btn-ghost pm-btn" @click="openDetailUrl(detailScriptView.repositoryUrl)"><i class="ph ph-link"></i>打开项目仓库</button>
           <span class="pm-detail-url">{{ detailScriptView.repositoryUrl }}</span>
         </div>
-        <div class="pm-detail-note">脚本包未经 AgentHub 代码签名，将在独立 Node worker 子进程中以当前用户权限运行并可访问网络；请只安装你信任的来源。</div>
+        <div class="pm-detail-note">脚本包未经 AgentHub 代码签名，将在独立 Node worker 子进程中以当前用户权限运行并可访问网络；请只安装你信任的来源。同名不同来源会被拒绝覆盖。</div>
       </div>
 
       <div v-else-if="detailDialog.kind === 'builtin' && detailBuiltinView.id" class="pm-detail">
@@ -2567,18 +3356,43 @@ watch(publisherFilter, () => {
       </div>
 
       <template #footer>
-        <button v-if="detailDialog.kind === 'script' && detailScriptView.installed" type="button" class="btn btn-ghost pm-btn" @click="openScriptConfig(detailScriptView.installedRecord || detailScriptView.merged); detailDialog.open = false">配置</button>
+        <template v-if="detailDialog.kind === 'script' && detailScriptView.merged.name">
+          <template v-if="detailScriptView.installed">
+            <button type="button" class="btn btn-ghost pm-btn" @click="openScriptConfig(detailScriptView.installedRecord || detailScriptView.merged); detailDialog.open = false"><i class="ph ph-sliders" aria-hidden="true"></i>修改配置</button>
+            <button type="button" class="btn btn-ghost pm-btn" :disabled="!!busy || !!scriptPackagesError" @click="onUpdateDetailScript">
+              <i v-if="isScriptUpdating(detailScriptView.merged.name)" class="ph ph-spinner-gap pm-spin"></i>
+              <i v-else class="ph ph-arrow-clockwise" aria-hidden="true"></i>
+              {{ isScriptUpdating(detailScriptView.merged.name) ? "更新中…" : "检查更新" }}
+            </button>
+            <button type="button" class="btn btn-ghost pm-btn" :disabled="!!busy || !!scriptPackagesError" @click="onReinstallDetailScript">
+              <i v-if="isScriptReinstalling(detailScriptView.merged.name)" class="ph ph-spinner-gap pm-spin"></i>
+              <i v-else class="ph ph-wrench" aria-hidden="true"></i>
+              {{ isScriptReinstalling(detailScriptView.merged.name) ? "修复中…" : "重装 / 修复" }}
+            </button>
+          </template>
+          <button
+            v-else
+            type="button"
+            class="btn btn-cta pm-btn"
+            :disabled="!!busy || detailScriptView.merged.installable === false"
+            :title="detailScriptView.merged.installable === false ? (detailScriptView.merged.unavailableReason || '此条目暂不可安装') : ''"
+            @click="onInstallDetailScript"
+          >
+            <i v-if="isScriptInstalling(detailScriptView.merged.name)" class="ph ph-spinner-gap pm-spin"></i>
+            {{ isScriptInstalling(detailScriptView.merged.name) ? "安装中…" : (detailScriptView.merged.installable === false ? "暂不可安装" : "信任并安装") }}
+          </button>
+        </template>
         <button type="button" class="btn btn-ghost pm-btn" @click="detailDialog.open = false">关闭</button>
       </template>
     </el-dialog>
 
-    <!-- ============ 脚本插件配置弹窗 ============ -->
+    <!-- ============ 已安装脚本插件 · 修改配置弹窗 ============ -->
     <el-dialog
       v-model="configDialog.open"
-      width="680px"
+      width="min(760px, 94vw)"
       align-center
       append-to-body
-      :title="`${configPkg?.label || configPkg?.name || '脚本插件'} · 配置`"
+      :title="`${configPkg?.label || configPkg?.name || '脚本插件'} · 修改配置`"
     >
       <div v-if="configPkg" class="pm-detail">
         <div class="pm-detail-head">
@@ -2587,36 +3401,111 @@ watch(publisherFilter, () => {
             <div class="pm-detail-name">
               {{ configPkg.label || configPkg.name }}
               <span class="pm-ver">v{{ configPkg.version || "?" }}</span>
+              <span class="pm-detail-state" :class="{ ok: configPkg.runtimeLoaded, warn: configPkg.enabled !== false && (configPkg.runtimeLoaded === false || configPkg.runtimeStatus === 'channels-disabled') }">{{ scriptRuntimeLabel(configPkg) }}</span>
             </div>
             <div class="pm-detail-badges">
-              <span class="pm-detail-state" :class="{ ok: configPkg.runtimeLoaded, warn: configPkg.enabled !== false && configPkg.runtimeLoaded === false }">{{ scriptRuntimeLabel(configPkg) }}</span>
               <span class="pm-detail-muted">{{ sourceHost(configPkg.source) }}</span>
+              <span class="pm-detail-muted">· {{ (configPkg.providers || []).length }} 个渠道</span>
+              <span class="pm-detail-muted">· {{ configPkg.installedAt ? formatDateTime(configPkg.installedAt) : "安装时间未知" }}</span>
             </div>
+          </div>
+          <div class="pm-detail-head-actions">
+            <button
+              type="button"
+              class="btn pm-btn pm-btn-xs"
+              :class="configCatalogEntry?.updateAvailable ? 'btn-cta' : 'btn-ghost'"
+              :disabled="!!busy || metaSaving"
+              title="按保存的原始来源更新，保留启停状态、渠道声明、单渠道开关与插件参数"
+              @click="onUpdateConfigPackage"
+            >
+              <i v-if="isScriptUpdating(configPkg.name)" class="ph ph-spinner-gap pm-spin"></i>
+              <i v-else class="ph ph-arrow-clockwise" aria-hidden="true"></i>
+              {{ isScriptUpdating(configPkg.name) ? "更新中…" : (configCatalogEntry?.updateAvailable ? `更新到 v${configCatalogEntry.version}` : "检查更新") }}
+            </button>
+            <button
+              type="button"
+              class="btn btn-ghost pm-btn pm-btn-xs"
+              :disabled="!!busy || metaSaving"
+              title="按原来源重新获取并覆盖当前版本，用于修复文件损坏、缺失或加载失败"
+              @click="onReinstallScriptFromSource(configPkg)"
+            >
+              <i v-if="isScriptReinstalling(configPkg.name)" class="ph ph-spinner-gap pm-spin"></i>
+              <i v-else class="ph ph-wrench" aria-hidden="true"></i>
+              {{ isScriptReinstalling(configPkg.name) ? "修复中…" : "重装 / 修复" }}
+            </button>
           </div>
         </div>
         <div v-if="configPkg.enabled === false" class="pm-note warn">
-          <i class="ph ph-warning-circle" aria-hidden="true"></i>脚本包当前已停用：启用并加载成功后才能登录渠道或拉取模型。
+          <i class="ph ph-warning-circle" aria-hidden="true"></i>脚本包当前已停用：仍可在下方修改渠道声明与插件参数并保存；启用并加载成功后才能登录渠道、拉取模型或固定执行来源。
         </div>
-        <div v-else-if="configPkg.runtimeLoaded === false" class="pm-note warn">
-          <i class="ph ph-warning-circle" aria-hidden="true"></i>脚本包尚未被宿主加载成功：请先回到已安装列表点击「重试加载」。
+        <div v-else-if="configPkg.runtimeStatus === 'channels-disabled'" class="pm-note warn">
+          <i class="ph ph-warning-circle" aria-hidden="true"></i>所有渠道均已单独停用：仍可编辑配置或在渠道行点「启用渠道」；至少启用一个渠道后宿主才会启动该包 worker。
         </div>
+        <div v-else-if="configPkg.runtimeStatus === 'capacity' || configPkg.runtimeLoaded === false" class="pm-note warn">
+          <i class="ph ph-warning-circle" aria-hidden="true"></i>{{ scriptPackageWarn(configPkg) || "脚本包尚未被宿主加载成功。" }}仍可修改渠道声明与插件参数并保存，或直接「重试加载 / 重装修复」。
+        </div>
+        <div v-if="cardError[scriptKey({ name: configPkg.name, source: configPkg.source })]" class="pm-note danger" role="alert">
+          <i class="ph ph-warning-circle" aria-hidden="true"></i>{{ cardError[scriptKey({ name: configPkg.name, source: configPkg.source })] }}
+        </div>
+
+        <!-- 基本信息 -->
+        <button type="button" class="pm-meta-toggle" :aria-expanded="metaBasicsOpen" @click="metaBasicsOpen = !metaBasicsOpen">
+          <i class="ph" :class="metaBasicsOpen ? 'ph-caret-down' : 'ph-caret-right'" aria-hidden="true"></i>
+          基本信息（包名 / 登记 ID / 版本 / 来源 / 选择器 / 安装时间）
+        </button>
+        <dl v-if="metaBasicsOpen" class="pm-detail-grid">
+          <div><dt>包名</dt><dd class="pm-detail-break">{{ configPkg.name }}</dd></div>
+          <div><dt>登记 ID</dt><dd class="pm-detail-break">{{ configPkg.id || "—" }}</dd></div>
+          <div><dt>版本</dt><dd>v{{ configPkg.version || "?" }}</dd></div>
+          <div><dt>版本 / 分支选择器</dt><dd class="pm-detail-break">{{ selectorLabel(configPkg) }}</dd></div>
+          <div><dt>来源</dt><dd class="pm-detail-break">{{ sourceDisplayFull(configPkg.source) }}</dd></div>
+          <div v-if="configPkg.commitSha"><dt>Git 提交</dt><dd class="pm-detail-break">{{ configPkg.commitSha }}</dd></div>
+          <div><dt>安装时间</dt><dd>{{ configPkg.installedAt ? formatDateTime(configPkg.installedAt) : "—" }}</dd></div>
+          <div><dt>最近更新</dt><dd>{{ configPkg.updatedAt ? formatDateTime(configPkg.updatedAt) : "—" }}</dd></div>
+          <div><dt>宿主加载</dt><dd>{{ scriptRuntimeLabel(configPkg) }}</dd></div>
+        </dl>
+
+        <!-- ① 渠道凭据与执行来源 -->
+        <div class="pm-config-section-title"><i class="ph ph-key" aria-hidden="true"></i>渠道凭据与执行来源</div>
         <div v-if="configError" class="pm-alert warn" role="alert">
           <span class="pm-alert-main"><i class="ph ph-warning-circle"></i>读取执行来源失败：{{ configError }}</span>
           <button type="button" class="btn btn-ghost pm-btn" :disabled="configLoading" @click="onRefreshConfigServices">重试</button>
         </div>
         <div v-if="!(configPkg.providers || []).length" class="pm-note warn">
-          <i class="ph ph-warning-circle" aria-hidden="true"></i>该脚本包没有登记可配置渠道。
+          <i class="ph ph-warning-circle" aria-hidden="true"></i>该脚本包没有登记可配置渠道；可在下方「渠道声明」中补充 Provider ID 后保存。
         </div>
-        <div v-for="channel in configPkg.providers || []" :key="'cfg-' + channel" class="pm-config-row">
+        <div
+          v-for="channel in configPkg.providers || []"
+          :key="'cfg-' + channel"
+          class="pm-config-row"
+          :class="{ 'is-channel-off': !isChannelEnabled(configPkg, channel) }"
+        >
           <div class="pm-config-main">
-            <div class="pm-config-name"><i class="ph ph-plugs-connected" aria-hidden="true"></i>{{ channel }}</div>
+            <div class="pm-config-name">
+              <i class="ph ph-plugs-connected" aria-hidden="true"></i>
+              <span>{{ channelDisplay(channel) }}</span>
+              <code v-if="channelDisplay(channel) !== channel" class="pm-channel-id">{{ channel }}</code>
+              <span v-if="!isChannelEnabled(configPkg, channel)" class="pm-channel-off-tag">已单独停用</span>
+            </div>
             <div class="pm-config-state" :class="configChannelTone(channel)">{{ configChannelStatus(channel) }}</div>
           </div>
           <div class="pm-config-actions">
             <button
               type="button"
               class="btn btn-ghost pm-btn pm-btn-xs"
-              :disabled="!!busy || configBusy !== '' || configPkg.enabled === false || configPkg.runtimeLoaded === false"
+              :disabled="!!busy || configBusy !== '' || metaSaving"
+              :title="isChannelEnabled(configPkg, channel) ? `单独停用渠道 ${channel}（保留其它渠道与配置）` : `单独启用渠道 ${channel}`"
+              @click="onToggleScriptChannel(configPkg, channel)"
+            >
+              <i v-if="isScriptChannelToggling(configPkg.name, channel)" class="ph ph-spinner-gap pm-spin"></i>
+              <i v-else class="ph" :class="isChannelEnabled(configPkg, channel) ? 'ph-pause-circle' : 'ph-play-circle'" aria-hidden="true"></i>
+              {{ isScriptChannelToggling(configPkg.name, channel) ? "处理中…" : (isChannelEnabled(configPkg, channel) ? "停用渠道" : "启用渠道") }}
+            </button>
+            <button
+              type="button"
+              class="btn btn-ghost pm-btn pm-btn-xs"
+              :disabled="!!busy || configBusy !== '' || configPkg.enabled === false || configPkg.runtimeLoaded === false || !isChannelEnabled(configPkg, channel)"
+              :title="!isChannelEnabled(configPkg, channel) ? '该渠道已单独停用，启用后才能登录授权' : '登录或更新渠道凭据'"
               @click="onScriptLogin(channel, configPkg.name)"
             >
               <i v-if="busy === 'login-' + channel + '@' + configPkg.name" class="ph ph-spinner-gap pm-spin"></i>
@@ -2625,7 +3514,7 @@ watch(publisherFilter, () => {
             <button
               type="button"
               class="btn btn-ghost pm-btn pm-btn-xs"
-              :disabled="configLoading || configBusy !== '' || configPkg.enabled === false || configPkg.runtimeLoaded === false"
+              :disabled="configLoading || configBusy !== '' || configPkg.enabled === false || configPkg.runtimeLoaded === false || !isChannelEnabled(configPkg, channel)"
               @click="onRefreshConfigChannel(channel)"
             >
               <i v-if="configBusy === 'refresh-' + channel" class="ph ph-spinner-gap pm-spin"></i>
@@ -2635,7 +3524,7 @@ watch(publisherFilter, () => {
               v-if="configServiceFor(channel)?.ref && !configServiceFor(channel)?.bound"
               type="button"
               class="btn btn-ghost pm-btn pm-btn-xs"
-              :disabled="configLoading || configBusy !== ''"
+              :disabled="configLoading || configBusy !== '' || !isChannelEnabled(configPkg, channel)"
               @click="onBindConfigChannel(channel)"
             >
               <i v-if="configBusy === 'bind-' + channel" class="ph ph-spinner-gap pm-spin"></i>
@@ -2645,7 +3534,7 @@ watch(publisherFilter, () => {
               v-if="configServiceFor(channel)?.bound"
               type="button"
               class="btn btn-ghost pm-btn pm-btn-xs"
-              :disabled="configLoading || configBusy !== ''"
+              :disabled="configLoading || configBusy !== '' || !isChannelEnabled(configPkg, channel)"
               @click="onUnbindConfigChannel(channel)"
             >
               <i v-if="configBusy === 'unbind-' + channel" class="ph ph-spinner-gap pm-spin"></i>
@@ -2653,7 +3542,68 @@ watch(publisherFilter, () => {
             </button>
           </div>
         </div>
-        <div class="pm-detail-note">登录凭据由签名宿主加密保存在本机；固定执行来源后，其它插件不会自动接管该渠道。修改登录后请在模型目录拉取最新模型。</div>
+        <div class="pm-detail-note">登录凭据由签名宿主加密保存在本机；固定执行来源后，其它插件不会自动接管该渠道。单渠道停用只会移除该渠道的注册与执行来源，不会删除凭据或插件配置；修改登录后请在模型目录拉取最新模型。</div>
+
+        <!-- ② 渠道声明（Provider ID）与插件参数（options） -->
+        <div class="pm-meta-edit">
+          <div class="pm-config-section-title"><i class="ph ph-sliders" aria-hidden="true"></i>渠道声明与插件参数</div>
+          <div class="pm-meta-field">
+            <label class="pm-meta-label" for="pm-meta-providers">渠道声明（Provider ID）</label>
+            <textarea
+              id="pm-meta-providers"
+              v-model="metaProvidersText"
+              class="pm-meta-input"
+              rows="2"
+              spellcheck="false"
+              placeholder="例如 doubao-work, qoder（多个渠道用逗号或换行分隔）"
+              :disabled="metaSaving || !!busy"
+            ></textarea>
+            <div class="pm-meta-hint">
+              需与插件入口声明的 <code>provider</code> / <code>auth.provider</code> 一致；已登记渠道的单独启停状态会保留，新增渠道默认启用。
+            </div>
+            <div v-if="metaProvidersValidation" class="pm-meta-err" role="alert">
+              <i class="ph ph-warning-circle" aria-hidden="true"></i>{{ metaProvidersValidation }}
+            </div>
+          </div>
+          <div class="pm-meta-field">
+            <label class="pm-meta-label" for="pm-meta-options">插件参数（options · JSON 对象）</label>
+            <textarea
+              id="pm-meta-options"
+              v-model="metaOptionsText"
+              class="pm-meta-input pm-meta-code"
+              rows="6"
+              spellcheck="false"
+              placeholder='例如 {"timeoutMs": 30000, "region": "cn"}'
+              :disabled="metaSaving || !!busy"
+              aria-label="插件参数 options JSON 对象"
+            ></textarea>
+            <div class="pm-meta-hint">
+              必须是 JSON 对象（最多 64 KiB）；会作为插件入口函数的第二个参数传给 worker（初始化时生效）。保存后写入登记并重启宿主验证加载，失败自动回滚；结构是否符合插件要求请参考插件文档。
+            </div>
+            <div v-if="metaOptionsValidation" class="pm-meta-err" role="alert">
+              <i class="ph ph-warning-circle" aria-hidden="true"></i>{{ metaOptionsValidation }}
+            </div>
+          </div>
+          <div v-if="metaError" class="pm-meta-err" role="alert">
+            <i class="ph ph-warning-circle" aria-hidden="true"></i>{{ metaError }}
+          </div>
+          <div class="pm-meta-actions">
+            <button
+              type="button"
+              class="btn btn-cta pm-btn pm-btn-xs"
+              :disabled="metaSaving || !!busy || !!metaValidation || !metaChanged"
+              @click="onSaveMeta"
+            >
+              <i v-if="metaSaving" class="ph ph-spinner-gap pm-spin"></i>
+              {{ metaSaving ? "保存并重启宿主…" : "保存配置" }}
+            </button>
+            <button type="button" class="btn btn-ghost pm-btn pm-btn-xs" :disabled="metaSaving || !!busy || !metaChanged" @click="resetMetaProviders">还原</button>
+            <span v-if="!metaChanged" class="pm-meta-clean">与当前登记一致</span>
+          </div>
+        </div>
+        <div class="pm-detail-note">
+          <b>关于插件参数（options）：</b>登记中的 options 会原样传给插件 worker 初始化；插件自行定义可用字段与默认值，未填写时使用 <code>{}</code>。渠道凭据仍在宿主加密存储中管理，不要写入 options。
+        </div>
       </div>
 
       <template #footer>
@@ -2665,7 +3615,7 @@ watch(publisherFilter, () => {
     <!-- ============ 自定义安装：远程来源 / 本地自制插件 ============ -->
     <el-dialog
       v-model="customDialog.open"
-      width="720px"
+      width="min(760px, 94vw)"
       align-center
       append-to-body
       class="pm-custom-dialog"
@@ -2772,13 +3722,18 @@ watch(publisherFilter, () => {
               </button>
             </div>
             <div class="pm-custom-hint">
-              当前选择：{{ customLocal.kind === "folder" ? "文件夹" : "压缩包" }}；支持 <code>.zip</code> / <code>.tgz</code> / <code>.tar.gz</code>。本地校验上限：文件 4096 个、解包 128 MiB、压缩包 32 MiB；不允许符号链接、绝对路径或 <code>..</code> 穿越，<code>.git</code> 自动跳过。
+              当前选择：{{ customLocalKind }}；支持 <code>.zip</code> / <code>.tgz</code> / <code>.tar.gz</code>。本地校验上限：文件 4096 个、解包 128 MiB、压缩包 32 MiB；包内路径不允许符号链接、绝对路径或 <code>..</code> 穿越，<code>.git</code> 自动跳过，<code>node_modules/.bin</code> 会被忽略。
             </div>
           </div>
           <div class="pm-custom-field">
             <label class="pm-custom-label" for="pm-custom-local-providers">渠道 / Provider ID（可选，逗号或空格分隔）</label>
             <input id="pm-custom-local-providers" v-model="customLocal.providers" type="text" class="pm-custom-input" placeholder="留空按包名自动推导" spellcheck="false" autocomplete="off" />
-            <div class="pm-custom-hint">安装时会校验 <code>package.json</code>、入口、依赖，把包写入 <code>script-packages</code> 与宿主登记文件，重启脚本宿主并确认该包已运行加载；同包名再次安装视为更新并保留启用状态，失败自动回滚登记与宿主。</div>
+            <div class="pm-custom-hint">安装时会校验 <code>package.json</code>、入口、依赖，把包写入 <code>script-packages</code> 与宿主登记文件，重启脚本宿主并确认该包已运行加载。同名同路径再次安装视为更新，保留启用状态、渠道声明、单渠道开关与插件参数；同名不同路径会被拒绝覆盖；同版本已安装请到「已安装」使用「重装 / 修复」。失败自动回滚登记与宿主。</div>
+          </div>
+          <div class="pm-custom-preview" :class="{ error: !customLocalPreview.ok }">
+            <div class="pm-custom-preview-title">将发送的本地安装请求</div>
+            <pre v-if="customLocalPreview.ok" class="pm-custom-pre">{{ JSON.stringify(customLocalPreview.request, null, 2) }}</pre>
+            <div v-else class="pm-custom-preview-error">{{ customLocalPreview.message }}</div>
           </div>
         </div>
 
@@ -2810,7 +3765,7 @@ watch(publisherFilter, () => {
           v-else
           type="button"
           class="btn btn-primary pm-btn"
-          :disabled="customBusy || !!busy || !customLocal.path.trim()"
+          :disabled="customBusy || !!busy || !customLocalPreview.ok"
           @click="onSubmitCustomLocal"
         >
           <i v-if="customBusy" class="ph ph-spinner-gap pm-spin"></i>
@@ -3431,6 +4386,13 @@ watch(publisherFilter, () => {
 .pm-badge.third {
   color: var(--text-3);
 }
+.pm-badge.installed {
+  gap: 2px;
+  border-color: var(--accent-line);
+  background: var(--accent-dim);
+  color: var(--accent-strong);
+}
+.pm-badge.installed .ph { font-size: 9px; }
 .pm-description {
   color: var(--text-2);
   font-size: 12px;
@@ -3581,6 +4543,14 @@ watch(publisherFilter, () => {
   font-variant-numeric: tabular-nums;
 }
 .pm-filter-chip.active .pm-filter-count { color: var(--accent-strong); }
+.pm-filters-sep {
+  width: 1px;
+  height: 16px;
+  margin: 0 2px;
+  background: var(--line);
+  flex: none;
+}
+.pm-history-filters { margin-bottom: 10px; }
 .pm-guide-toggle .ph { transition: transform 0.18s ease; }
 
 .pm-dot {
@@ -3779,6 +4749,34 @@ watch(publisherFilter, () => {
 .pm-host-hint > span { display: inline-flex; align-items: flex-start; gap: 6px; flex: 1; min-width: 200px; line-height: 1.5; }
 .pm-host-hint .ph { color: var(--info); flex: none; margin-top: 1px; }
 
+/* 已安装摘要（脚本 / 内置运行与更新计数） */
+.pm-installed-stats {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  margin-bottom: 10px;
+}
+.pm-installed-stat {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--bg-soft);
+  color: var(--text-2);
+  font-size: 12px;
+}
+.pm-installed-stat > .ph { color: var(--accent-strong); font-size: 14px; }
+.pm-installed-stat b {
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.pm-installed-stat small { color: var(--text-3); font-size: 11px; }
+
 /* 脚本插件卡：每个渠道单独一行，操作收拢在行内 */
 .pm-script-card { gap: 9px; }
 .pm-channel-list {
@@ -3816,6 +4814,19 @@ watch(publisherFilter, () => {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.pm-channel-title { color: var(--text); }
+.pm-channel-id {
+  flex: none;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+  color: var(--text-3);
+  font-family: var(--font-code, ui-monospace, SFMono-Regular, Consolas, monospace);
+  font-size: 9.5px;
+  line-height: 15px;
+}
+.pm-channel-more { gap: 3px; }
+.pm-channel-actions .el-dropdown { display: inline-flex; }
 .pm-channel-actions {
   display: flex;
   align-items: center;
@@ -3831,6 +4842,72 @@ watch(publisherFilter, () => {
   line-height: 1;
 }
 .pm-btn-xs .ph { font-size: 10px; }
+
+/* 已安装脚本卡：原始来源 / 选择器 / 单渠道停用态 */
+.pm-card-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: color-mix(in srgb, var(--text) 2%, transparent);
+  min-width: 0;
+}
+.pm-card-meta-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  font-size: 11px;
+  line-height: 1.45;
+}
+.pm-meta-label { flex: none; color: var(--text-3); }
+.pm-meta-value {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--text-2);
+  font-family: var(--font-code, ui-monospace, SFMono-Regular, Consolas, monospace);
+  font-size: 10.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pm-meta-chip {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  padding: 1px 6px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-pill);
+  background: var(--bg-soft);
+  color: var(--text-2);
+  font-family: var(--font-code, ui-monospace, SFMono-Regular, Consolas, monospace);
+  font-size: 10.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pm-channel-row.is-channel-off,
+.pm-config-row.is-channel-off {
+  border-style: dashed;
+  background: color-mix(in srgb, var(--text) 1.5%, transparent);
+}
+.pm-channel-row.is-channel-off .pm-channel-name,
+.pm-config-row.is-channel-off .pm-config-name { opacity: 0.72; }
+.pm-channel-off-tag {
+  flex: none;
+  padding: 0 5px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-pill);
+  background: var(--bg-soft);
+  color: var(--text-3);
+  font-size: 9.5px;
+  font-weight: 500;
+  line-height: 16px;
+  white-space: nowrap;
+}
+.pm-channel-actions .pm-channel-toggle { flex: none; }
 
 /* 历史 tab */
 .pm-history-tools {
@@ -3912,8 +4989,17 @@ watch(publisherFilter, () => {
 
 /* ---- 详情 / 配置弹窗 ---- */
 .pm-detail { display: flex; flex-direction: column; gap: 12px; color: var(--text); }
-.pm-detail-head { display: flex; align-items: flex-start; gap: 12px; }
-.pm-detail-heading { min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+.pm-detail-head { display: flex; align-items: flex-start; flex-wrap: wrap; gap: 12px; }
+.pm-detail-heading { min-width: 0; flex: 1 1 240px; display: flex; flex-direction: column; gap: 5px; }
+.pm-detail-head-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-left: auto;
+}
+.pm-detail-head-actions .pm-btn { white-space: nowrap; }
 .pm-detail-name { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; font-size: 15px; font-weight: 700; color: var(--text); }
 .pm-detail-badges { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 11.5px; color: var(--text-3); }
 .pm-detail-muted { color: var(--text-3); overflow-wrap: anywhere; }
@@ -3950,6 +5036,7 @@ watch(publisherFilter, () => {
 .pm-detail-section { display: flex; flex-direction: column; gap: 6px; }
 .pm-detail-label { font-size: 11px; font-weight: 600; color: var(--text-3); }
 .pm-detail-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+.pm-chip.is-off { opacity: 0.62; text-decoration: line-through; border-style: dashed; }
 .pm-detail-links { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .pm-detail-url { font-size: 11px; color: var(--text-3); overflow-wrap: anywhere; }
 .pm-detail-note {
@@ -3977,6 +5064,87 @@ watch(publisherFilter, () => {
 .pm-config-state.warn { color: var(--warn); }
 .pm-config-state.muted { color: var(--text-3); }
 .pm-config-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.pm-config-section-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 650;
+}
+.pm-config-section-title .ph { color: var(--accent-strong); font-size: 14px; }
+.pm-meta-toggle {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: 5px;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-3);
+  font-size: 11.5px;
+  font-family: var(--font-ui);
+  cursor: pointer;
+  transition: color 0.15s;
+}
+.pm-meta-toggle:hover { color: var(--text); }
+.pm-meta-toggle .ph { font-size: 11px; }
+.pm-meta-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--bg-soft);
+  min-width: 0;
+}
+.pm-meta-field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.pm-meta-field > .pm-meta-label { font-size: 11.5px; font-weight: 600; color: var(--text-2); }
+.pm-meta-code { min-height: 112px; box-sizing: border-box; max-width: 100%; }
+.pm-meta-input {
+  width: 100%;
+  min-height: 54px;
+  padding: 7px 9px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-code, ui-monospace, SFMono-Regular, Consolas, monospace);
+  font-size: 12px;
+  line-height: 1.55;
+  resize: vertical;
+  outline: none;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+.pm-meta-input:focus {
+  border-color: var(--accent-line);
+  box-shadow: 0 0 0 2px var(--accent-dim);
+}
+.pm-meta-input:disabled { opacity: 0.6; cursor: default; }
+.pm-meta-hint { color: var(--text-3); font-size: 11px; line-height: 1.55; overflow-wrap: anywhere; }
+.pm-meta-hint code,
+.pm-detail-note code {
+  padding: 0 4px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+  color: var(--text-2);
+  font-family: var(--font-code, ui-monospace, SFMono-Regular, Consolas, monospace);
+  font-size: 10.5px;
+}
+.pm-detail-note b { color: var(--text-2); font-weight: 600; }
+.pm-meta-err {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  color: var(--danger);
+  font-size: 11.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.pm-meta-err .ph { margin-top: 2px; flex: none; }
+.pm-meta-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
+.pm-meta-clean { color: var(--text-3); font-size: 11px; }
 
 /* ============ 自定义安装 ============ */
 .pm-custom-open {
@@ -4168,6 +5336,11 @@ watch(publisherFilter, () => {
   .pm-detail-grid { grid-template-columns: 1fr; }
   .pm-custom-grid,
   .pm-custom-tabs { grid-template-columns: 1fr; }
+  .pm-detail-head-actions { width: 100%; justify-content: flex-start; margin-left: 0; }
+  .pm-card-meta-row { flex-wrap: wrap; }
+  .pm-meta-value,
+  .pm-meta-chip { white-space: normal; overflow-wrap: anywhere; word-break: break-all; }
+  .pm-meta-input { box-sizing: border-box; max-width: 100%; }
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -579,6 +579,43 @@ function authorizeText(p: GatewayPlugin): string {
   return `已授权 ${perms} 权限 / ${chans} 渠道`;
 }
 
+// ===== 已装插件：搜索 / 状态筛选 / 概览统计 =====
+type ListFilter = "all" | "running" | "disabled" | "attention";
+const listQuery = ref("");
+const listFilter = ref<ListFilter>("all");
+function isAttention(p: GatewayPlugin): boolean {
+  if (p.invalid || !p.compatible || p.lastError) return true;
+  if (!p.installed) return false;
+  if (p.schema === 2 && !p.authorized) return true;
+  if (p.enabled && !p.running) return true;
+  return pendingCount(p) > 0;
+}
+const installedCount = computed(() => items.value.filter((p) => p.installed && !p.invalid).length);
+const runningCount = computed(() => items.value.filter((p) => p.installed && !p.invalid && p.running).length);
+const disabledCount = computed(() => items.value.filter((p) => p.installed && !p.invalid && !p.enabled).length);
+const attentionCount = computed(() => items.value.filter(isAttention).length);
+const listFilterOptions = computed(() => ([
+  { id: "all" as ListFilter, label: "全部", count: items.value.length },
+  { id: "running" as ListFilter, label: "运行中", count: runningCount.value },
+  { id: "disabled" as ListFilter, label: "已停用", count: disabledCount.value },
+  { id: "attention" as ListFilter, label: "需处理", count: attentionCount.value },
+]).filter((option) => option.id === "all" || option.count > 0 || listFilter.value === option.id));
+const filteredItems = computed(() => {
+  const q = listQuery.value.trim().toLowerCase();
+  return items.value.filter((p) => {
+    if (q && ![p.id, p.name, p.publisherId].some((value) => String(value || "").toLowerCase().includes(q))) return false;
+    if (listFilter.value === "running") return p.installed && !p.invalid && p.running;
+    if (listFilter.value === "disabled") return p.installed && !p.invalid && !p.enabled;
+    if (listFilter.value === "attention") return isAttention(p);
+    return true;
+  });
+});
+const listFiltered = computed(() => !!listQuery.value.trim() || listFilter.value !== "all");
+function resetListFilter() {
+  listQuery.value = "";
+  listFilter.value = "all";
+}
+
 let offEvent: (() => void) | undefined;
 onMounted(() => {
   void refreshAll();
@@ -636,6 +673,30 @@ onBeforeUnmount(() => {
     </div>
 
     <div class="page-body">
+      <!-- ⓪ 概览统计：容器形态只保留 provider 插件，一眼看清已装 / 运行 / 需处理 / 可安装 -->
+      <div class="pv-stats" role="group" aria-label="插件概览">
+        <div class="pv-stat">
+          <span class="pv-stat-label">已安装</span>
+          <b class="pv-stat-num">{{ installedCount }}</b>
+          <small class="pv-stat-note">plugins/ 下的有效插件</small>
+        </div>
+        <div class="pv-stat">
+          <span class="pv-stat-label">运行中</span>
+          <b class="pv-stat-num ok">{{ runningCount }}</b>
+          <small class="pv-stat-note">已启用且进程就绪</small>
+        </div>
+        <div class="pv-stat" :class="{ 'is-warn': attentionCount > 0 }">
+          <span class="pv-stat-label">需处理</span>
+          <b class="pv-stat-num" :class="{ warn: attentionCount > 0 }">{{ attentionCount }}</b>
+          <small class="pv-stat-note">未授权、未运行或报错</small>
+        </div>
+        <div class="pv-stat">
+          <span class="pv-stat-label">可安装 / 可更新</span>
+          <b class="pv-stat-num">{{ availableEntries.length }}</b>
+          <small class="pv-stat-note">来自下载源的条目</small>
+        </div>
+      </div>
+
       <!-- ① 下载源 -->
       <div class="card">
         <div class="card-title">
@@ -736,15 +797,39 @@ onBeforeUnmount(() => {
       <div class="card">
         <div class="card-title">
           已安装插件
-          <span class="right">{{ items.length }} 个目录</span>
+          <span class="right">{{ listFiltered ? `${filteredItems.length} / ${items.length} 个目录` : `${items.length} 个目录` }}</span>
         </div>
         <div v-if="listError" class="feed-note st-err">插件列表读取失败：{{ listError }}</div>
+        <div v-if="items.length" class="pv-toolbar">
+          <div class="pv-search">
+            <i class="ph ph-magnifying-glass" aria-hidden="true" />
+            <input v-model="listQuery" type="text" spellcheck="false" placeholder="搜索名称、插件 id 或发布者" aria-label="搜索已安装插件" />
+            <button v-if="listQuery" type="button" class="pv-search-clear" aria-label="清空搜索" @click="listQuery = ''">✕</button>
+          </div>
+          <div class="pv-filter-group" role="group" aria-label="按状态筛选">
+            <button
+              v-for="option in listFilterOptions"
+              :key="'plf-' + option.id"
+              type="button"
+              class="pv-filter-chip"
+              :class="{ active: listFilter === option.id }"
+              :aria-pressed="listFilter === option.id"
+              @click="listFilter = option.id"
+            >
+              {{ option.label }}<span class="pv-filter-count">{{ option.count }}</span>
+            </button>
+          </div>
+        </div>
         <div v-if="!items.length && !listError" class="pv-empty">
           {{ listLoading ? "正在读取数据卷的插件目录…" : "plugins/ 下没有可识别的插件目录：用上方「上传安装 .zip」，或看下方「手工安装」。" }}
         </div>
+        <div v-else-if="!filteredItems.length" class="pv-empty">
+          当前搜索或筛选下没有匹配的插件。
+          <button type="button" class="pv-mini-link" @click="resetListFilter">清空搜索与筛选</button>
+        </div>
         <div v-else class="pv-list">
           <div
-            v-for="p in items"
+            v-for="p in filteredItems"
             :key="p.id"
             class="pv-item"
             :class="{ 'is-off': !p.enabled, 'is-bad': p.invalid || !p.compatible }"
@@ -1011,6 +1096,111 @@ onBeforeUnmount(() => {
 .hidden-file {
   display: none;
 }
+
+/* 概览统计条 */
+.pv-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+}
+.pv-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--bg-soft, rgba(255, 255, 255, 0.03));
+}
+.pv-stat.is-warn { border-color: color-mix(in srgb, var(--warn) 45%, var(--line)); }
+.pv-stat-label { font-size: 11px; color: var(--text-dim, var(--text-3)); }
+.pv-stat-num {
+  font-size: 21px;
+  font-weight: 700;
+  line-height: 1.2;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+.pv-stat-num.ok { color: var(--accent-strong); }
+.pv-stat-num.warn { color: var(--warn); }
+.pv-stat-note { font-size: 10.5px; color: var(--text-dim, var(--text-3)); }
+
+/* 已安装插件工具栏：搜索 + 状态筛选 */
+.pv-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin-bottom: 10px;
+}
+.pv-search {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 220px;
+  min-width: 180px;
+  height: 30px;
+  padding: 0 8px 0 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-ctl, 8px);
+  background: var(--bg-soft, rgba(255, 255, 255, 0.03));
+  color: var(--text-dim, var(--text-3));
+  transition: border-color 0.15s;
+}
+.pv-search:focus-within { border-color: var(--accent-line, var(--accent)); }
+.pv-search .ph { font-size: 13px; flex: none; }
+.pv-search input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  font-family: var(--font-ui);
+}
+.pv-search input::placeholder { color: var(--text-3); }
+.pv-search-clear {
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: var(--accent-dim);
+  color: var(--text-2);
+  font-size: 10px;
+  cursor: pointer;
+  flex: none;
+}
+.pv-filter-group { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 5px; }
+.pv-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-pill, 999px);
+  background: var(--bg-soft, rgba(255, 255, 255, 0.03));
+  color: var(--text-2);
+  font-size: 11.5px;
+  font-family: var(--font-ui);
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s, color 0.15s;
+}
+.pv-filter-chip:hover { border-color: var(--line-strong); color: var(--text); }
+.pv-filter-chip.active {
+  border-color: var(--accent-line, var(--accent));
+  background: var(--accent-dim);
+  color: var(--accent-strong);
+}
+.pv-filter-count { font-size: 10px; color: var(--text-dim, var(--text-3)); font-variant-numeric: tabular-nums; }
+.pv-filter-chip.active .pv-filter-count { color: var(--accent-strong); }
+.pv-empty .pv-mini-link { margin-left: 6px; }
 
 /* feed 区 */
 .feed-row {

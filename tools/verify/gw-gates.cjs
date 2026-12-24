@@ -89,6 +89,11 @@ const KNOWN_UNREGISTERED = new Map([
   ["script_plugin_pick_local", "桌面专属：弹出本机文件/文件夹选择对话框（Electron dialog），容器无对话框与本机文件系统入口"],
   ["script_plugin_uninstall", "桌面专属：卸载本机隔离脚本包，容器不提供"],
   ["script_plugin_set_enabled", "桌面专属：启停本机脚本宿主渠道，容器无宿主进程"],
+  ["script_plugin_update_meta", "桌面专属：修改本机脚本包登记（渠道声明）并重启签名脚本宿主验证，容器无宿主进程与控制面"],
+  // v2.14.0 脚本包按原来源更新 / 重装修复 / 单渠道启停：全部经本机签名脚本宿主控制面 + 本机隔离目录。
+  ["script_plugin_update", "桌面专属：按登记的原来源/选择器下载更新本机脚本包并重启签名宿主验证，容器无宿主控制面"],
+  ["script_plugin_reinstall", "桌面专属：按原来源覆盖重装/修复本机脚本包副本（保留登记），容器无宿主控制面与隔离目录"],
+  ["script_plugin_set_channel_enabled", "桌面专属：开关本机脚本包登记中某个渠道并重启签名宿主验证，容器无宿主进程"],
 ]);
 
 /** 曾在这里挂过一张 `PENDING_COMPOSE_PASSTHROUGH` 豁免表（3 个 AGENTHUB_PLUGIN_* 未透传时

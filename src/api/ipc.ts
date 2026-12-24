@@ -996,29 +996,46 @@ export const pluginMarketHistory = (limit = 50, offset = 0) =>
   );
 
 export type ScriptPluginEntry = {
-  id?: string; name: string; label?: string; version?: string; selector?: string; providers?: string[]; enabled?: boolean; runtimeLoaded?: boolean;
+  id?: string; name: string; label?: string; version?: string; selector?: string; providers?: string[];
+  channelEnabled?: Record<string, boolean>; enabledChannels?: string[]; options?: Record<string, unknown>;
+  commitSha?: string; updatedAt?: number;
+  enabled?: boolean; runtimeLoaded?: boolean;
   kind?: string; installable?: boolean; unavailableReason?: string;
-  runtimeStatus?: "running" | "disabled" | "capacity" | "failed";
+  runtimeStatus?: "running" | "disabled" | "capacity" | "failed" | "channels-disabled";
   source?: string; publisher?: string; summary?: Record<string, string>; installed?: boolean;
   icon?: string; stars?: number; installs?: number; repository?: string; repositoryUrl?: string; homepage?: string;
   installedVersion?: string; installedSource?: string; updateAvailable?: boolean; error?: string; installedAt?: number;
 };
-export type ScriptPluginResult = { ok: boolean; updated?: boolean; enabled?: boolean; unchanged?: boolean; entries?: ScriptPluginEntry[]; packages?: ScriptPluginEntry[]; package?: ScriptPluginEntry; warning?: string; hostRestartFailed?: boolean; rolledBack?: boolean; message?: string };
+export type ScriptPluginResult = { ok: boolean; updated?: boolean; reinstalled?: boolean; enabled?: boolean; unchanged?: boolean; code?: string; channel?: string; providersChanged?: boolean; optionsChanged?: boolean; entries?: ScriptPluginEntry[]; packages?: ScriptPluginEntry[]; package?: ScriptPluginEntry; warning?: string; hostRestartFailed?: boolean; rolledBack?: boolean; message?: string };
 export const scriptPluginCatalog = (args: { source?: string; query?: string; force?: boolean } = {}) =>
   call<ScriptPluginResult>("script_plugin_catalog", args, 120_000);
-export const scriptPluginList = () => call<ScriptPluginResult>("script_plugin_list");
+export const scriptPluginList = () =>
+  call<ScriptPluginResult>("script_plugin_list", undefined, 120_000);
 export const scriptPluginInstall = (args: { name?: string; source: string; selector?: string; providers?: string[] }) =>
   call<ScriptPluginResult>("script_plugin_install", args, 0);
 export const scriptPluginInstallLocal = (args: { path: string; providers?: string[] }) =>
   call<ScriptPluginResult>("script_plugin_install_local", args, 0);
+/** 已安装脚本包按保存的原始来源/选择器更新；宿主内部完成下载、校验、替换与失败回滚。 */
+export const scriptPluginUpdate = (args: { id?: string; name?: string; selector?: string }) =>
+  call<ScriptPluginResult>("script_plugin_update", args, 0);
+/** 同版本重装/修复：按原来源（GitHub 固定已安装提交，本地固定原路径）覆盖当前副本，不要求先卸载。 */
+export const scriptPluginReinstall = (args: { id?: string; name?: string; selector?: string }) =>
+  call<ScriptPluginResult>("script_plugin_reinstall", args, 0);
 export const scriptPluginPickLocal = (args: { kind: "folder" | "file" }) =>
   call<{ ok: boolean; canceled?: boolean; path?: string | null; message?: string }>("script_plugin_pick_local", args, 120_000);
 export const scriptPluginUninstall = (args: { id?: string; name?: string }) =>
   call<ScriptPluginResult>("script_plugin_uninstall", args, 0);
 export const scriptPluginSetEnabled = (args: { id?: string; name?: string; enabled: boolean; retry?: boolean }) =>
   call<ScriptPluginResult>("script_plugin_set_enabled", args, 0);
+/** 单渠道启停：只调整声明中的某个 Provider ID；全部渠道停用后宿主跳过该包 worker。 */
+export const scriptPluginSetChannelEnabled = (args: { id?: string; name?: string; channel: string; enabled: boolean }) =>
+  call<ScriptPluginResult>("script_plugin_set_channel_enabled", args, 120_000);
+/** 修改已安装脚本包的渠道声明（providers）与插件参数（options）：写宿主登记 → 重启脚本宿主 → 验证加载，失败自动回滚。
+ *  options 必须是可序列化的 JSON 对象（最多 64 KiB），会作为插件入口函数的第二个参数传入 worker。 */
+export const scriptPluginUpdateMeta = (args: { id?: string; name?: string; providers?: string[]; options?: Record<string, unknown> }) =>
+  call<ScriptPluginResult>("script_plugin_update_meta", args, 120_000);
 export const scriptPluginAuth = (args: { channel: string; action: "start" | "poll" | "cancel" | "usage" | "checkin" | "claim" | "claimStatus"; name?: string; request?: Record<string, unknown> }) =>
-  call<{ ok: boolean; result?: Record<string, unknown>; message?: string }>("script_plugin_auth", args, 65_000);
+  call<{ ok: boolean; result?: Record<string, unknown>; message?: string }>("script_plugin_auth", args, 120_000);
 
 // ===== 提示词库（契约 docs/提示词板块/02-实施契约.md §4；通道名与后端注册名、preload 白名单逐字一致） =====
 // 命名规则：通道 prompts_xxx_yyy → 封装 promptsXxxYyy（与既有 memory_* 的封装风格一致）。

@@ -1895,17 +1895,19 @@ export const MODULES: ModuleDef[] = [
     ],
   },
   {
-    // 外置插件（原「设置 · 外置插件」页迁出为第七板块）：桌面渲染 ConfigPluginsSection（导入 / 启停 / 插件市场），
+    // 外置插件（原「设置 · 外置插件」页迁出为第七板块）：桌面渲染 ConfigPluginsSection，
     // 默认顺序排在「本地网关」下方；容器 capabilities 仍含 plugins ⇒ 容器形态照常渲染 PluginsView。
     key: "plugins",
     name: "外置插件",
-    // 五个页面共用 ConfigPluginsSection：顶栏 PageTabs 负责切换，容器形态只保留「插件管理」（PluginsView）。
+    // 五个页面共用 ConfigPluginsSection，按「看状态 → 找插件 → 管插件 → 查记录 → 读说明」的
+    // 操作链路划分：总览放更新与运行摘要，市场只负责发现与安装，已安装集中做配置/渠道/启停/卸载，
+    // 避免同一份已安装清单在多个页面重复铺开。容器形态只保留「插件总览」（PluginsView）。
     pages: [
-      { id: "list", name: "插件管理" },
+      { id: "list", name: "插件总览" },
       { id: "market", name: "插件市场" },
       { id: "installed", name: "已安装" },
       { id: "history", name: "操作历史" },
-      { id: "guide", name: "说明" },
+      { id: "guide", name: "使用说明" },
     ],
   },
   {

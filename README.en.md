@@ -8,11 +8,11 @@
   <a href="./README.md">简体中文</a> · <a href="./README.en.md">English</a>
 </p>
 
-> Six things — skills, usage, quota, memory, prompts and local forwarding — pulled into one Windows desktop app.
+> Six things — skills, usage, quota, memory, prompts and local forwarding — pulled into one Windows desktop app, with a host for external plugin protocols on the side.
 
-AgentHub is a locally-run control center (Electron + Vue 3 + TypeScript). It ships no model of its own; it simply takes what is scattered across your AI coding tools and puts it under one roof: duplicate skill installs, where this month's tokens actually went, whether your subscription quota can be used by other clients, agents that never remember your project, the same prompt you keep rewriting in every new session, and quota you hold but cannot plug into your own IDE. Those six problems map to the six sections below.
+AgentHub is a locally-run control center (Electron + Vue 3 + TypeScript). It ships no model of its own; it simply takes what is scattered across your AI coding tools and puts it under one roof: duplicate skill installs, where this month's tokens actually went, whether your subscription quota can be used by other clients, agents that never remember your project, the same prompt you keep rewriting in every new session, and quota you hold but cannot plug into your own IDE. Those six problems map to the six built-in sections below; a separate **External Plugins** section is the host that connects to external plugin protocols.
 
-The **Windows desktop app** carries all six sections (see [Windows download & install](#windows-download--install)) and the **Docker image** (four-module headless + Web console, see [Docker deployment](#docker-deployment)). The **Local Gateway** exposes your upstream model services as an OpenAI / Anthropic compatible endpoint on the loopback interface, with upstreams added as custom providers.
+The **Windows desktop app** carries all six built-in sections plus the external plugin host (see [Windows download & install](#windows-download--install)) and the **Docker image** (four-module headless + Web console, see [Docker deployment](#docker-deployment)). The **Local Gateway** exposes your upstream model services as an OpenAI / Anthropic compatible endpoint on the loopback interface, with upstreams added as custom providers.
 
 **Before using this project, read the [Disclaimer](#disclaimer) and the [Full statement](#full-statement) in full.**
 
@@ -23,9 +23,10 @@ The **Windows desktop app** carries all six sections (see [Windows download & in
 | **Prompt Library** | Expand a one-liner into a well-formed prompt, keep the good ones, plus a curated catalogue of 60 | Anyone rewriting the same prompt, or unsure how to state a request clearly |
 | **Pool Keeper** | Collect accounts from every channel into one pool: balances, check-ins, cross-device sync | People holding quota across channels (Trae / WorkBuddy / Raccoon / ModelScope / ZCode / Qoder / Cline and 21 channels in total) who want to know what is left |
 | **Local Gateway** | Wrap your upstream model services into one local OpenAI / Anthropic compatible endpoint — change a single `base_url` | Anyone who wants their IDE, scripts or own services to reach several providers through one endpoint |
+| **External Plugins** | Speak external plugin protocols and manage installation, enable/disable, authorization and run state | Anyone extending AgentHub with plugins, or writing one against the protocol |
 | **Skill Library** | Collect every tool's skills into one central library, maintain once, mount back everywhere | People running Codex / Claude Code / ZCode / Cursor side by side |
 
-> The table order is the default left-sidebar navigation order (Usage Stats → Memory Hub → Prompt Library → Pool Keeper → Local Gateway → Skill Library). It can be dragged in **Settings · General**; once changed, the section numbers in this document no longer match the sidebar position — trust the sidebar.
+> The table order is the default left-sidebar navigation order (Usage Stats → Memory Hub → Prompt Library → Pool Keeper → Local Gateway → External Plugins → Skill Library). It can be dragged in **Settings · General**; once changed, the section numbers in this document no longer match the sidebar position — trust the sidebar.
 
 ---
 
@@ -48,7 +49,8 @@ Full details are in [SPONSOR.md](./SPONSOR.md).
 - [Section 3: Prompt Library](#section-3-prompt-library)
 - [Section 4: Pool Keeper](#section-4-pool-keeper)
 - [Section 5: Local Gateway](#section-5-local-gateway)
-- [Section 6: Skill Library](#section-6-skill-library)
+- [Section 6: External Plugins](#section-6-external-plugins)
+- [Section 7: Skill Library](#section-7-skill-library)
 - [FAQ](#faq)
 - [Development & self-test](#development--self-test)
 - [Disclaimer](#disclaimer)
@@ -138,7 +140,7 @@ The desktop can also register the container as a "self-hosted OpenAI-compatible 
 ### Security baseline
 
 - **Admin safety gate (four states)**: no token + explicit public intent (`AGENTHUB_ADMIN_PUBLIC=0.0.0.0`) → **refuses to start**; no token + default → starts but the bind is **forced back to the container loopback** with a WARN (same behaviour as before the upgrade, zero breakage); with a token → binds `0.0.0.0` and the host prefix decides exposure. See the 「安全闸」 table in [`gateway/README.md`](gateway/README.md).
-- Put a TLS-terminating reverse proxy in front for remote management; token comparison is constant-time (both sides hashed to equal length first, so length leaks no timing); read-only and full tokens are separate
+- Put a TLS-terminating proxy in front for remote management; token comparison is constant-time (both sides hashed to equal length first, so length leaks no timing); read-only and full tokens are separate
 - Single-instance lock: only one gateway process per data directory
 - Logs are redacted; request body capped at 4mb; `.dockerignore` excludes `*.db`, `.env`, `gateway-data/`, `tools/`
 - Qoder dual-region requires a local WASM signer; it is disabled on first container start with a log note
@@ -467,7 +469,40 @@ Both `Authorization: Bearer <key>` and Anthropic's `x-api-key` header are accept
 
 ---
 
-## Section 6: Skill Library
+## Section 6: External Plugins
+
+### The problem
+
+AgentHub's built-in sections are fixed; when you need more, you attach an **external plugin**. The main project only supplies the plugin host and the protocol layer: it reads a plugin manifest, starts an isolated process, performs the handshake and forwards calls, and manages permissions and lifecycle. Plugins are separate projects with their own versions and release cadence — what a plugin does is up to that plugin, and no plugin implementation ships in this repository.
+
+### Supported external plugin protocols
+
+| Protocol | Shape | Trust |
+| --- | --- | --- |
+| AgentHub native plugin (schema 2) | Manifest-declared capabilities; talks to the host over `stdio` JSON-RPC (protocol version 1) | Ed25519 signature required and listed in the trust store; official signed packages only |
+| Magpie / OpenCode script plugin | A script package with `package.json` and an entry file; the host starts one Node worker per package and forwards calls over `stdio` RPC | Unsigned; you confirm the source before installing |
+
+> This is the protocol integration layer of the main project, not a plugin catalogue: which plugins to install and what they provide is documented by each plugin project.
+
+### Pages
+
+| Page | What it does |
+| --- | --- |
+| Plugin management | Run state and lifecycle of installed plugins: enable / disable, uninstall, authorize, check updates, import a plugin package manually |
+| Plugin market | Browse, search and install external plugins by source; remote sources and local self-made packages supported |
+| Installed | Installed plugin list and details: version, publisher, source, run state |
+| Operation history | Records of installation, updates, enable / disable, uninstallation and other operations |
+| Guide | Installable formats and protocols, entry contract, signing and trust, troubleshooting |
+
+### How to use
+
+1. Open **External Plugins** in the sidebar; browse the **Plugin market** by source, or use **Custom install** to enter a remote source / pick a local plugin package
+2. After installing, enable, authorize and check the run state under **Plugin management**; plugins that declare a sidebar entry show up on the sidebar
+3. Protocol, package layout and troubleshooting details are on the **Guide** page
+
+---
+
+## Section 7: Skill Library
 
 ### The problem
 

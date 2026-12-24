@@ -15,6 +15,7 @@ const zlib = require("node:zlib");
 const MAX_FILES = 4096;
 const MAX_BYTES = 128 * 1024 * 1024;
 const MAX_ARCHIVE_BYTES = 32 * 1024 * 1024;
+const MAX_OPTIONS_BYTES = 64 * 1024;
 const PROVIDER_RE = /^[a-z][a-z0-9_-]{0,63}$/;
 const EXT_RE = /\.(mjs|cjs|js|ts|mts|cts)$/;
 const HOST_PEER_RE = /^(?:@opencode\/|@earendil-works\/pi-|@mariozechner\/pi-)/;
@@ -46,6 +47,12 @@ function safeRel(rel) {
   const parts = normalized.split("/");
   if (parts.some(p => !p || p === "." || p === ".." || /[<>"|?*]/.test(p) || /[. ]$/.test(p))) return null;
   return normalized;
+}
+
+/** npm 在 node_modules/.bin 下生成的可执行链接/shims 运行时不需要；
+ *  跨平台打包时这些链接常是符号链接，跳过它们而不是拒绝整个插件包。 */
+function isNodeModulesBin(rel) {
+  return /(?:^|\/)node_modules\/\.bin(?:\/|$)/i.test(String(rel || ""));
 }
 
 function entryTargets(value, depth = 0, budget = { remaining: 256 }) {
@@ -132,9 +139,14 @@ function extractTarGz(buf, destDir) {
     const effectiveSize = pendingPax && typeof pendingPax.size === "string" ? Number(pendingPax.size) : size;
     pendingName = null; pendingPax = null;
     if (!Number.isSafeInteger(effectiveSize) || effectiveSize < 0 || offset + Math.ceil(effectiveSize / 512) * 512 > data.length) throw new Error("tar 条目大小无效");
-    if (type === "1" || type === "2") throw new Error("压缩包不允许包含符号链接或硬链接");
+    // 常见 tar（tar -czf ... .）会先写一个 "." 或 "./" 根目录条目，它不是包内文件。
+    if (type === "5" && (effective === "." || /^\.\/+$/.test(effective))) { offset += Math.ceil(effectiveSize / 512) * 512; continue; }
     const rel = safeRel(effective);
     if (!rel) throw new Error("压缩包包含不安全的路径");
+    if (type === "1" || type === "2") {
+      if (isNodeModulesBin(rel)) { offset += Math.ceil(effectiveSize / 512) * 512; continue; }
+      throw new Error("压缩包不允许包含符号链接或硬链接");
+    }
     if (type === "0" || type === "\0" || type === "7") {
       const safe = path.resolve(destDir, rel); const root = path.resolve(destDir);
       if (safe !== root && !safe.startsWith(root + path.sep)) throw new Error("压缩包路径越界");
@@ -177,7 +189,10 @@ function extractZip(zipPath, destDir) {
           const rel = safeRel(name);
           if (!rel) return fail(new Error("压缩包包含不安全的路径"));
           const unixMode = (entry.externalFileAttributes >>> 16) & 0xffff;
-          if ((unixMode & 0o170000) === 0o120000) return fail(new Error("压缩包不允许包含符号链接"));
+          if ((unixMode & 0o170000) === 0o120000) {
+            if (isNodeModulesBin(rel)) { next(); return; }
+            return fail(new Error("压缩包不允许包含符号链接"));
+          }
           const safe = path.resolve(destDir, rel); const root = path.resolve(destDir);
           if (safe !== root && !safe.startsWith(root + path.sep)) return fail(new Error("压缩包路径越界"));
           const folded = rel.toLowerCase();
@@ -212,9 +227,14 @@ function copyTree(src, dest, state) {
   const walk = (dir, relBase) => {
     for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
       if (item.name === ".git" || item.name === ".DS_Store") continue;
-      if (item.isSymbolicLink()) throw new Error("插件目录不允许包含符号链接：" + path.join(relBase, item.name));
-      const abs = path.join(dir, item.name);
       const rel = path.join(relBase, item.name);
+      const relPosix = rel.replace(/\\/g, "/");
+      if (item.isDirectory() && item.name === ".bin" && path.basename(dir).toLowerCase() === "node_modules") continue;
+      if (item.isSymbolicLink()) {
+        if (isNodeModulesBin(relPosix)) continue;
+        throw new Error("插件目录不允许包含符号链接：" + rel);
+      }
+      const abs = path.join(dir, item.name);
       if (item.isDirectory()) { fs.mkdirSync(path.join(root, rel), { recursive: true }); walk(abs, rel); continue; }
       if (!item.isFile()) continue;
       if (++state.files > MAX_FILES) throw new Error("插件文件数超过 " + MAX_FILES);
@@ -276,6 +296,41 @@ function normalizeProviders(providers, name) {
   return [PROVIDER_RE.test(derived) ? derived : "opencode-plugin"];
 }
 
+function normalizeOptions(options) {
+  if (options === undefined) return undefined;
+  if (!options || typeof options !== "object" || Array.isArray(options)) throw new Error("插件参数（options）必须是 JSON 对象");
+  let text;
+  try { text = JSON.stringify(options); } catch { throw new Error("插件参数（options）无法序列化为 JSON"); }
+  if (Buffer.byteLength(text, "utf8") > MAX_OPTIONS_BYTES) throw new Error("插件参数（options）超过 64 KiB 上限");
+  return JSON.parse(text);
+}
+
+function stableJson(value) {
+  if (Array.isArray(value)) return "[" + value.map(stableJson).join(",") + "]";
+  if (value && typeof value === "object") {
+    return "{" + Object.keys(value).sort().map(key => JSON.stringify(key) + ":" + stableJson(value[key])).join(",") + "}";
+  }
+  return JSON.stringify(value);
+}
+
+function channelStateFor(providers, previousState) {
+  const state = {};
+  for (const provider of providers || []) state[provider] = !(previousState && previousState[provider] === false);
+  return state;
+}
+
+function sameLocalSource(left, right) {
+  const normalize = value => {
+    const text = String(value || "");
+    if (!text.startsWith("local:")) return "";
+    const raw = text.slice(6).trim();
+    if (!raw) return "";
+    const resolved = path.resolve(raw).replace(/\\/g, "/");
+    return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  };
+  return normalize(left) !== "" && normalize(left) === normalize(right);
+}
+
 function treeDigest(dir) {
   const files = [];
   const walk = (current, base) => {
@@ -304,11 +359,18 @@ function cleanupStage(stageDir) {
 
 /** 将本地目录 / .zip / .tgz 校验并复制到 script-packages 下的临时 stage 目录。 */
 async function stageLocalPackage({ sourcePath, dataDir, providers } = {}) {
-  if (typeof sourcePath !== "string" || !sourcePath || sourcePath.length > 1200 || /[\x00-\x1f\x7f]/.test(sourcePath)) throw new Error("本地插件路径无效");
-  const abs = path.resolve(sourcePath);
-  if (!path.isAbsolute(abs)) throw new Error("请提供本地插件的绝对路径");
+  if (typeof sourcePath !== "string" || !sourcePath.trim() || sourcePath.length > 1200 || /[\x00-\x1f\x7f]/.test(sourcePath)) throw new Error("本地插件路径无效");
+  const trimmed = sourcePath.trim();
+  if (!path.isAbsolute(trimmed)) throw new Error("请提供本地插件的绝对路径");
+  const abs = path.resolve(trimmed);
   let stat;
-  try { stat = fs.statSync(abs); } catch { throw new Error("本地插件路径不存在或不可读取：" + abs); }
+  try {
+    if (fs.lstatSync(abs).isSymbolicLink()) throw new Error("本地插件不能是符号链接");
+    stat = fs.statSync(abs);
+  } catch (error) {
+    if (error && /符号链接/.test(String(error.message || error))) throw error;
+    throw new Error("本地插件路径不存在或不可读取：" + abs);
+  }
   const root = path.join(dataDir, "script-packages");
   fs.mkdirSync(root, { recursive: true });
   const stageDir = path.join(root, ".local-stage-" + crypto.randomUUID());
@@ -347,11 +409,13 @@ async function stageLocalPackage({ sourcePath, dataDir, providers } = {}) {
     const missing = missingDependencies(manifest, stageDir);
     if (missing.length) throw new Error("插件声明了未随包自带的运行依赖，请把 node_modules 一并放入本地插件包，或改用 npm / GitHub 来源安装。缺少：" + missing.slice(0, 8).join("、") + (missing.length > 8 ? ` 等 ${missing.length} 个` : ""));
     const providerList = normalizeProviders(providers, manifest.name);
+    const providersExplicit = Array.isArray(providers) && providers.some(v => typeof v === "string" && v.trim());
     const sha256 = treeDigest(stageDir);
     return {
       name: manifest.name,
       version: String(manifest.version),
       providers: providerList,
+      providersExplicit,
       sha256,
       stageDir,
       entry,
@@ -390,25 +454,41 @@ function commitLocalPackage({ staged, registry, existing, sourcePath } = {}) {
   const root = path.resolve(staged.stageDir, "..");
   const safeName = staged.name.replace(/[^a-zA-Z0-9_.-]/g, "_");
   const safeVersion = staged.version.replace(/[^a-zA-Z0-9_.-]/g, "_");
-  const destDir = path.join(root, safeName + "-" + safeVersion + "-" + staged.sha256.slice(0, 12));
+  const baseDest = path.join(root, safeName + "-" + safeVersion + "-" + staged.sha256.slice(0, 12));
+  let destDir = baseDest;
+  if (fs.existsSync(destDir) && existing && path.resolve(String(existing.destDir || "")) === path.resolve(destDir)) {
+    // 同版本同内容重装/修复：保留旧目录用于失败回滚，新目录使用独立后缀。
+    destDir = baseDest + "-r" + crypto.randomBytes(4).toString("hex");
+  }
   if (fs.existsSync(destDir)) {
-    const referencedByOther = (registry.packages || []).some(p => p && p !== existing && path.resolve(String(p.destDir || "")) === destDir);
+    const referencedByOther = (registry.packages || []).some(p => p && path.resolve(String(p.destDir || "")) === path.resolve(destDir));
     if (referencedByOther) throw new Error("目标版本目录已被其它登记项占用：" + destDir);
     fs.rmSync(destDir, { recursive: true, force: true });
   }
+  const parsedSource = sourcePath ? "local:" + path.resolve(sourcePath) : staged.sourceLabel;
+  if (existing && existing.source && !sameLocalSource(existing.source, parsedSource)) {
+    throw new Error("同名脚本包已从另一来源安装；不会静默覆盖，请先卸载原包再从新来源安装");
+  }
+  const providers = staged.providersExplicit || !existing?.providers?.length ? [...staged.providers] : [...existing.providers];
   fs.renameSync(staged.stageDir, destDir);
+  const now = Date.now();
   const pkg = {
     id: pkgId(staged.name),
     name: staged.name,
     version: staged.version,
     destDir,
     sha256: staged.sha256,
-    providers: [...staged.providers],
-    source: String(sourcePath ? "local:" + path.resolve(sourcePath) : staged.sourceLabel).slice(0, 300),
+    commitSha: existing?.commitSha || "",
+    providers,
+    channelEnabled: channelStateFor(providers, existing?.channelEnabled),
+    selector: existing?.selector || "",
+    icon: existing?.icon || "",
+    source: String(parsedSource).slice(0, 500),
     options: existing && existing.options && typeof existing.options === "object" && !Array.isArray(existing.options) ? existing.options : {},
     enabled: existing ? existing.enabled !== false : true,
     error: null,
-    installedAt: Date.now(),
+    installedAt: existing && Number(existing.installedAt) > 0 ? existing.installedAt : now,
+    updatedAt: now,
   };
   const index = (registry.packages || []).findIndex(item => item && item.name === staged.name);
   if (index >= 0) registry.packages[index] = pkg; else registry.packages.push(pkg);
@@ -425,8 +505,57 @@ function writeRegistry(registryPath, registry) {
   try { fs.chmodSync(registryPath, 0o600); } catch {}
 }
 
+/**
+ * 修改已安装脚本包的渠道声明（providers）与插件参数（options）。
+ * 只改 `opencode-packages.json` 登记，不动包文件；是否重启脚本宿主并验证加载由调用方负责
+ * （plugin-host.cjs 的 updateScriptPackageMeta 会在失败时恢复登记文件）。
+ * 返回 { unchanged, previous, pkg }；登记文件损坏或包不存在时抛错。
+ */
+function updateRegistryMeta({ registryPath, id, name, providers, options, hasProviders, hasOptions } = {}) {
+  const applyProviders = hasProviders === true || providers !== undefined;
+  const applyOptions = hasOptions === true || options !== undefined;
+  const registry = readRegistry(registryPath);
+  const target = String(id || name || "").slice(0, 180);
+  if (!target) throw new Error("缺少要修改的脚本包标识");
+  const index = (registry.packages || []).findIndex(p => p && (p.id === target || p.name === target));
+  if (index < 0) throw new Error("脚本包未安装或不在脚本包登记中");
+  const existing = registry.packages[index];
+  const previous = { providers: Array.isArray(existing.providers) ? [...existing.providers] : [], options: existing.options && typeof existing.options === "object" && !Array.isArray(existing.options) ? JSON.parse(JSON.stringify(existing.options)) : {} };
+  let nextProviders = previous.providers;
+  let providersChanged = false;
+  if (applyProviders) {
+    if (!Array.isArray(providers) || !providers.length) throw new Error("渠道 / Provider ID 至少填写 1 个");
+    nextProviders = normalizeProviders(providers, existing.name);
+    providersChanged = JSON.stringify([...nextProviders].sort()) !== JSON.stringify([...previous.providers].sort());
+  }
+  let nextOptions = previous.options;
+  let optionsChanged = false;
+  if (applyOptions) {
+    const normalized = normalizeOptions(options);
+    nextOptions = normalized === undefined ? previous.options : normalized;
+    optionsChanged = stableJson(nextOptions) !== stableJson(previous.options);
+  }
+  if (!providersChanged && !optionsChanged) return { unchanged: true, previous, pkg: existing };
+  const updated = { ...existing };
+  if (providersChanged) {
+    updated.providers = [...nextProviders];
+    updated.channelEnabled = channelStateFor(nextProviders, existing.channelEnabled);
+  }
+  if (optionsChanged) updated.options = nextOptions;
+  updated.error = null;
+  updated.updatedAt = Date.now();
+  registry.packages[index] = updated;
+  writeRegistry(registryPath, registry);
+  return { unchanged: false, previous, providersChanged, optionsChanged, pkg: updated };
+}
+
+function updateRegistryProviders(args = {}) {
+  return updateRegistryMeta({ ...args, hasProviders: true, hasOptions: false });
+}
+
 module.exports = {
   stageLocalPackage, readRegistry, commitLocalPackage, writeRegistry, cleanupStage,
+  updateRegistryProviders, updateRegistryMeta, normalizeOptions, normalizeProviders, sameLocalSource,
   validPackageName, validVersion, pkgId,
-  MAX_FILES, MAX_BYTES, MAX_ARCHIVE_BYTES,
+  MAX_FILES, MAX_BYTES, MAX_ARCHIVE_BYTES, MAX_OPTIONS_BYTES,
 };

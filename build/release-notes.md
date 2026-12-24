@@ -1,3 +1,33 @@
+# v2.14.0 更新说明
+
+> 外置插件管理能力补齐：脚本包可按原来源更新、同版本重装 / 修复、单渠道独立启停，并可编辑渠道声明与插件参数（options）；「外置插件」页面按「插件总览 / 插件市场 / 已安装 / 操作历史 / 使用说明」重新分工；README 新增外置插件板块说明。需配合 `AgentHub_skill` v0.4.0 使用。覆盖安装即可，配置与数据无需迁移。
+
+## 新增（脚本包管理能力）
+
+- **更新 / 重装 / 修复**：新增 IPC `script_plugin_update`、`script_plugin_reinstall`。`update` 按登记保存的原始来源与选择器（GitHub 分支/标签、npm/Magpie 版本）拉取最新并校验替换，已是同版本同内容返回「当前已是最新版本」；`reinstall` 固定已安装版本/提交复核并覆盖当前副本（修复损坏或加载失败的包），保留原始选择器。旧目录保留到宿主重启验证成功后再清理，失败恢复原登记与旧宿主。本地自制包按原本地路径执行更新 / 重装，同一路径再安装视为更新并保留配置，同名不同路径拒绝覆盖。
+- **单渠道启停**：新增 IPC `script_plugin_set_channel_enabled`，可单独停用 / 启用脚本包声明的某个渠道；全部渠道停用时宿主跳过该包 worker，列表标记「渠道已全部停用」。已安装卡片、「修改配置」弹窗与总览均有入口。
+- **修改渠道声明与插件参数**：新增 IPC `script_plugin_update_meta`，可编辑已安装脚本包的渠道声明（`providers`，1–64 个合法 Provider ID）与插件参数（`options`，JSON 对象，≤64 KiB，经 initialize 传入 worker 作为入口函数第二参数）；写登记后重启脚本宿主验证加载，失败自动回滚登记并恢复旧宿主；仅变更项才落盘并返回 `providersChanged` / `optionsChanged`。
+- **操作历史与失败提示**：新增「脚本包更新」「重装 / 修复」「脚本渠道启停」「配置修改」等操作记录；失败时把回滚提示（warning）合并进返回 message，避免只看到报错而看不到「已恢复旧版本」。
+- **宿主并发启动**：主进程 `plugin-host.start()` 冷启动期间共享同一次启动 Promise，首屏并发「已装列表 / 脚本目录」不再被误判为「正在启动」。
+- **本地包元数据升级**（script-local.cjs）：支持更新 / 重装 / 修改配置（providers、options、channelEnabled、updatedAt），保留旧 options 与 installedAt，过滤 node_modules/.bin 等杂项。
+
+## 改版（外置插件板块页面分工）
+
+- **插件总览**（原「插件管理」）：更新中心（状态行 / 自动维护开关 / 一键全部更新 / 修复标签）、统计卡（已装、运行中、异常、内置可更新 / 待修复）、已安装运行状态紧凑列表（启用 / 停用、修改配置直达「已安装」）。
+- **插件市场**：聚焦发现与安装；新增安装状态筛选（全部 / 未安装 / 已安装 / 可更新），已安装条目保留在结果并标「已安装」，可点「详情」或「修改」打开配置弹窗；宿主预热 / 重试轮询期间给出提示。
+- **已安装**：集中管理已安装的脚本插件与内置插件——修改配置（渠道凭据与执行来源、渠道声明、插件参数 JSON 编辑与校验、拉取模型、版本更新）、单渠道启停、登录 / 更新凭据、额度签到领取、检查更新、重装 / 修复、启停与卸载。
+- **使用说明**（原「说明」）：补充登记字段（selector / commitSha / options / channelEnabled）、更新与重装 / 修复行为、options 规则、本地包同路径更新等说明；操作历史纳入新增操作类型。
+- **容器版 PluginsView** 同步字段与文案（运行状态、渠道启停等）。
+
+## 文档与门禁
+
+- README.md / README.en.md 新增「外置插件」板块章节（支持协议、页面构成、使用方式），原技能仓库顺延为板块七。
+- `gw-gates.cjs` T4 白名单登记 `script_plugin_update`、`script_plugin_reinstall`、`script_plugin_set_channel_enabled`、`script_plugin_update_meta`（桌面专属）；`phosphor-used.css` 补 `dots-three` 图标。
+
+## 验证口径
+
+- `npm run build`（vue-tsc + vite）通过；`doc-anchors-check`、`modules-mount-check`（7 板块 / 58 页）、`gw-gates`、`gateway-closure-check`、`gateway-deps-purity`、`gateway-headless-smoke` 通过。
+
 # v2.13.0 更新说明
 
 > 外置插件从「设置」迁出为左栏第七板块（插件管理 / 插件市场 / 已安装 / 操作历史 / 说明）；新增本地自制 Magpie / OpenCode 脚本包安装（文件夹或 zip / tgz）、脚本插件详情与配置弹窗；为脚本宿主注入出网代理引导并解决并发操作被拒；修复开发模式启动语法错误。需配合 `AgentHub_skill` v0.3.1 使用。覆盖安装即可，配置与数据无需迁移。

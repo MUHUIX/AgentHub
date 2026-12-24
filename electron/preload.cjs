@@ -395,8 +395,12 @@ const ALLOWED_COMMANDS = new Set([
   "script_plugin_install",
   "script_plugin_install_local",
   "script_plugin_pick_local",
+  "script_plugin_update",
+  "script_plugin_reinstall",
   "script_plugin_uninstall",
   "script_plugin_set_enabled",
+  "script_plugin_set_channel_enabled",
+  "script_plugin_update_meta",
   "script_plugin_auth",
   // ===== 提示词库（契约 docs/提示词板块/02-实施契约.md §4；未登记的通道会被下面 invoke 静默拒绝） =====
   // 4.1 库

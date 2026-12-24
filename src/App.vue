@@ -799,7 +799,8 @@ const pageValid = computed(
         <LocalgwNetProxyView v-if="seen('localgw', 'netproxy')" v-show="on('localgw', 'netproxy')" :class="{ 'page-anim': on('localgw', 'netproxy') }" />
         <LocalgwLogView v-if="seen('localgw', 'log')" v-show="on('localgw', 'log')" :class="{ 'page-anim': on('localgw', 'log') }" />
         <LocalgwAccessView v-if="seen('localgw', 'access')" v-show="on('localgw', 'access')" :class="{ 'page-anim': on('localgw', 'access') }" />
-        <!-- 外置插件（第七板块）：桌面渲染完整的插件管理页（原设置弹窗「外置插件」页迁出）；
+        <!-- 外置插件（第七板块）：桌面渲染五个页面（插件总览 / 插件市场 / 已安装 / 操作历史 / 使用说明），
+             由 ConfigPluginsSection 根据 app.activePage 切换；容器形态渲染 PluginsView。
              容器形态 capabilities 仍含 plugins，由下方 PluginsView 走管理面 REST 渲染 -->
         <div
           v-if="!webMode && (seen('plugins', 'list') || seen('plugins', 'market') || seen('plugins', 'installed') || seen('plugins', 'history') || seen('plugins', 'guide'))"

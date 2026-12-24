@@ -4,23 +4,58 @@
   AgentHub 原生插件（schema 2、Ed25519 签名）两套接入方式，以及明确不可直接安装的格式。
 -->
 <script setup lang="ts">
-import { ref } from "vue";
+import { nextTick, onBeforeUnmount, onMounted, ref } from "vue";
 
 const emit = defineEmits<{ (e: "go-tab", tab: "manage" | "market" | "installed" | "history" | "guide"): void }>();
-type GuideSectionId = "start" | "matrix" | "script" | "package" | "entry" | "hooks" | "example" | "schema2" | "unsupported" | "troubleshoot";
-const sections: Array<{ id: GuideSectionId; label: string; icon: string }> = [
-  { id: "start", label: "快速结论", icon: "ph-compass" },
-  { id: "matrix", label: "支持矩阵", icon: "ph-table" },
-  { id: "script", label: "脚本插件定位", icon: "ph-puzzle-piece" },
-  { id: "package", label: "package.json 与打包", icon: "ph-package" },
-  { id: "entry", label: "入口与导出形态", icon: "ph-sign-in" },
-  { id: "hooks", label: "钩子契约", icon: "ph-plugs-connected" },
-  { id: "example", label: "最小可用示例", icon: "ph-code" },
-  { id: "schema2", label: "AgentHub 原生插件", icon: "ph-seal-check" },
-  { id: "unsupported", label: "不可直接安装", icon: "ph-prohibit" },
-  { id: "troubleshoot", label: "排错手册", icon: "ph-wrench" },
+type GuideSectionId = "start" | "matrix" | "script" | "modify" | "package" | "entry" | "hooks" | "example" | "schema2" | "unsupported" | "troubleshoot";
+const sections: Array<{ id: GuideSectionId; label: string; icon: string; group: string }> = [
+  { id: "start", label: "快速结论", icon: "ph-compass", group: "入门" },
+  { id: "matrix", label: "支持矩阵", icon: "ph-table", group: "入门" },
+  { id: "script", label: "脚本插件定位", icon: "ph-puzzle-piece", group: "脚本插件 · 开发与修改" },
+  { id: "modify", label: "修改已安装插件", icon: "ph-sliders", group: "脚本插件 · 开发与修改" },
+  { id: "package", label: "package.json 与打包", icon: "ph-package", group: "脚本插件 · 开发与修改" },
+  { id: "entry", label: "入口与导出形态", icon: "ph-sign-in", group: "脚本插件 · 开发与修改" },
+  { id: "hooks", label: "钩子契约", icon: "ph-plugs-connected", group: "脚本插件 · 开发与修改" },
+  { id: "example", label: "最小可用示例", icon: "ph-code", group: "脚本插件 · 开发与修改" },
+  { id: "schema2", label: "AgentHub 原生插件", icon: "ph-seal-check", group: "AgentHub 原生插件" },
+  { id: "unsupported", label: "不可直接安装", icon: "ph-prohibit", group: "限制与排错" },
+  { id: "troubleshoot", label: "排错手册", icon: "ph-wrench", group: "限制与排错" },
 ];
 const activeSection = ref<GuideSectionId>("start");
+const rootRef = ref<HTMLElement | null>(null);
+let guideScroller: HTMLElement | null = null;
+let guideScrollRaf = 0;
+
+/** 滚动时同步目录高亮：以滚动容器顶部下方 96px 为当前章节判定线。 */
+function syncActiveSection() {
+  if (!guideScroller) return;
+  const line = guideScroller.getBoundingClientRect().top + 96;
+  let current: GuideSectionId = "start";
+  for (const s of sections) {
+    const el = document.getElementById("pdg-" + s.id);
+    if (el && el.getBoundingClientRect().top <= line) current = s.id;
+  }
+  activeSection.value = current;
+}
+function onGuideScroll() {
+  if (guideScrollRaf) return;
+  guideScrollRaf = requestAnimationFrame(() => {
+    guideScrollRaf = 0;
+    syncActiveSection();
+  });
+}
+onMounted(() => {
+  void nextTick(() => {
+    guideScroller = rootRef.value?.closest(".plugins-guide-pane") as HTMLElement | null;
+    guideScroller?.addEventListener("scroll", onGuideScroll, { passive: true });
+    syncActiveSection();
+  });
+});
+onBeforeUnmount(() => {
+  guideScroller?.removeEventListener("scroll", onGuideScroll);
+  if (guideScrollRaf) cancelAnimationFrame(guideScrollRaf);
+});
+
 function jump(id: GuideSectionId) {
   activeSection.value = id;
   const el = document.getElementById("pdg-" + id);
@@ -170,6 +205,7 @@ const LIMIT_TABLE = [
   { item: "单个远程包 tarball", value: "32 MiB", note: "npm / Magpie / GitHub 下载的 .tgz 上限" },
   { item: "远程依赖总量", value: "下载 128 MiB / 解包 256 MiB / 条目 32768", note: "含主包与依赖；依赖最多 128 个、层级最多 12 层" },
   { item: "本地自制包", value: "文件夹 / .zip / .tgz；文件 4096 个、解包 128 MiB、压缩包 32 MiB", note: "本地安装不执行 npm 生命周期脚本，不跟随符号链接" },
+  { item: "插件参数（options）", value: "必须是 JSON 对象，最大 64 KiB", note: "经宿主 initialize RPC 传入 worker；不是对象或超限会拒绝保存" },
   { item: "模型目录", value: "每包最多 256 个模型", note: "模型 id 必须为 1–160 字符的非空字符串" },
   { item: "脚本登录表单", value: "单次最多 32 步", note: "支持条件字段与 select 选项" },
 ];
@@ -180,7 +216,7 @@ function go(tab: "market" | "installed" | "guide") {
 </script>
 
 <template>
-  <div class="pdg">
+  <div ref="rootRef" class="pdg">
     <div class="pdg-hero">
       <div class="pdg-hero-main">
         <div class="pdg-kicker"><i class="ph ph-book-open-text"></i> 外置插件开发与安装手册</div>
@@ -194,11 +230,11 @@ function go(tab: "market" | "installed" | "guide") {
           <button type="button" class="btn btn-primary pdg-btn" @click="go('market')">
             <i class="ph ph-storefront"></i>前往插件市场
           </button>
-          <button type="button" class="btn btn-ghost pdg-btn" @click="go('market')">
-            <i class="ph ph-magic-wand"></i>市场顶部「自定义安装」可安装自制插件
-          </button>
           <button type="button" class="btn btn-ghost pdg-btn" @click="go('installed')">
             <i class="ph ph-puzzle-piece"></i>查看已安装
+          </button>
+          <button type="button" class="btn btn-ghost pdg-btn" @click="jump('modify')">
+            <i class="ph ph-sliders"></i>如何修改已安装插件
           </button>
         </div>
       </div>
@@ -211,16 +247,17 @@ function go(tab: "market" | "installed" | "guide") {
 
     <div class="pdg-layout">
       <aside class="pdg-toc" aria-label="说明目录">
-        <button
-          v-for="s in sections"
-          :key="s.id"
-          type="button"
-          class="pdg-toc-item"
-          :class="{ active: activeSection === s.id }"
-          @click="jump(s.id)"
-        >
-          <i class="ph" :class="s.icon"></i><span>{{ s.label }}</span>
-        </button>
+        <template v-for="(s, index) in sections" :key="s.id">
+          <div v-if="index === 0 || sections[index - 1].group !== s.group" class="pdg-toc-group">{{ s.group }}</div>
+          <button
+            type="button"
+            class="pdg-toc-item"
+            :class="{ active: activeSection === s.id }"
+            @click="jump(s.id)"
+          >
+            <i class="ph" :class="s.icon"></i><span>{{ s.label }}</span>
+          </button>
+        </template>
       </aside>
 
       <div class="pdg-content">
@@ -266,7 +303,7 @@ function go(tab: "market" | "installed" | "guide") {
                 </tr>
                 <tr>
                   <td><b>AgentHub 原生插件 schema 2</b><br /><small>Node 或原生二进制，stdio-jsonrpc v1</small></td>
-                  <td>插件管理 → 手动导入插件包（仅 <code>.zip</code>）</td>
+                  <td>插件总览 → 手动导入插件包（仅 <code>.zip</code>）</td>
                   <td>Ed25519 签名；<code>keyId</code> 必须存在于信任库且授权了该 <code>pluginId</code></td>
                   <td>主程序按 manifest 启动独立进程；能力仅 <code>ai.provider@1</code> / <code>ai.opencode-host@1</code></td>
                   <td><span class="pdg-tag info">仅官方签名包可装</span></td>
@@ -304,10 +341,10 @@ function go(tab: "market" | "installed" | "guide") {
             <div>
               <h4>安装后的加载流程</h4>
               <ol class="pdg-ol">
-                <li>市场或自定义安装把包解包到宿主数据目录的 <code>script-packages/&lt;包名&gt;-&lt;版本&gt;-&lt;sha12&gt;</code>。</li>
-                <li>登记写入宿主数据目录的 <code>opencode-packages.json</code>，字段含 <code>id</code>、<code>name</code>、<code>version</code>、<code>destDir</code>、<code>sha256</code>、<code>providers</code>（渠道 ID）、<code>source</code>、<code>enabled</code>、<code>installedAt</code>。</li>
-                <li>宿主为每个启用的包启动独立 Node 子进程 <code>plugin-worker.cjs</code>，通过有界 stdio JSON-RPC 完成初始化、列模型、推理转发、取消与管理调用。</li>
-                <li>宿主把每个包注册成 AgentHub 的动态 provider，渠道 ID 来自 <code>providers</code>；之后可在「已安装」中登录渠道、查额度、启停、卸载或重试加载。</li>
+                <li>市场或自定义安装把包解包到宿主数据目录的 <code>script-packages/&lt;包名&gt;-&lt;版本&gt;-&lt;sha12&gt;</code>；更新 / 重装使用新的独立目录写入，验证成功后才替换登记并清理旧目录；失败时恢复旧登记与旧宿主，旧版本目录保持完整，失败的新目录暂留本机数据目录以便排查。</li>
+                <li>登记写入宿主数据目录的 <code>opencode-packages.json</code>，字段含 <code>id</code>、<code>name</code>、<code>version</code>、<code>destDir</code>、<code>sha256</code>、<code>providers</code>（渠道 ID）、<code>source</code>（原始安装来源）、<code>selector</code>（版本 / 分支 / 提交选择器）、<code>commitSha</code>（GitHub 已安装提交）、<code>options</code>（插件参数 JSON 对象）、<code>channelEnabled</code>（单渠道启停表）、<code>enabled</code>、<code>installedAt</code>、<code>updatedAt</code>。</li>
+                <li>宿主为每个启用且至少有一个启用渠道的包启动独立 Node 子进程 <code>plugin-worker.cjs</code>，通过有界 stdio JSON-RPC 完成初始化、列模型、推理转发、取消与管理调用；初始化时把登记中的 <code>options</code> 传给 worker，仅在启用渠道上注册动态 provider。若渠道全部单独停用，宿主跳过该包 worker 并在列表中标记「渠道已全部停用」。</li>
+                <li>宿主把每个包的启用渠道注册成 AgentHub 的动态 provider，渠道 ID 来自 <code>providers</code> 过滤掉 <code>channelEnabled[channel] === false</code> 的项；之后可在「已安装」中登录渠道、查额度、单渠道启停、整体启停、更新、重装 / 修复或卸载。</li>
               </ol>
             </div>
             <div>
@@ -327,8 +364,8 @@ function go(tab: "market" | "installed" | "guide") {
               <tbody>
                 <tr><td>Magpie</td><td><code>magpie:@scope/包名</code></td><td>去掉 <code>magpie:</code> 的完整包名，必须与 source 一致</td><td>留空为 <code>latest</code>；可填版本号或 tag</td></tr>
                 <tr><td>npm</td><td>裸 npm 包名（如 <code>opencode-foo</code> 或 <code>@scope/foo</code>），<b>没有</b> <code>npm:</code> 前缀</td><td>必须等于 npm 包名</td><td>留空为 <code>latest</code>；可填版本号或 dist-tag</td></tr>
-                <tr><td>GitHub</td><td><code>github:owner/repo</code> 或 <code>github:owner/repo#ref</code></td><td>默认取仓库名；最终登记使用包内 <code>package.json</code> 的 <code>name</code></td><td><code>selector</code> 优先于 <code>#ref</code>，都未填时默认 <code>main</code></td></tr>
-                <tr><td>本地自制</td><td>本机路径（文件夹 / <code>.zip</code> / <code>.tgz</code> / <code>.tar.gz</code>）</td><td>使用包内 <code>package.json</code> 的 <code>name</code></td><td>不需要 selector；更新时按包名覆盖并保留启用状态</td></tr>
+                <tr><td>GitHub</td><td><code>github:owner/repo</code> 或 <code>github:owner/repo#ref</code></td><td>默认取仓库名；最终登记使用包内 <code>package.json</code> 的 <code>name</code></td><td><code>selector</code> 优先于 <code>#ref</code>，都未填时默认 <code>main</code>；更新沿保存的选择器拉最新提交，重装 / 修复固定已安装 <code>commitSha</code></td></tr>
+                <tr><td>本地自制</td><td><code>local:&lt;规范化绝对路径&gt;</code>（原始路径保存在 <code>source</code>）</td><td>使用包内 <code>package.json</code> 的 <code>name</code></td><td>不需要 selector；同一路径再次安装视为更新并保留配置，同名不同路径会被拒绝覆盖；重装 / 修复按原本地路径重新读取当前内容</td></tr>
               </tbody>
             </table>
           </div>
@@ -343,6 +380,100 @@ function go(tab: "market" | "installed" | "guide") {
           </div>
         </section>
 
+        <!-- 修改已安装插件 -->
+        <section id="pdg-modify" class="pdg-card">
+          <h3><i class="ph ph-sliders"></i>修改已安装的插件（含 Magpie 脚本包）</h3>
+          <p>
+            已安装的插件都在「已安装」页管理：脚本插件卡片直接给出单渠道启停、渠道凭据、更新 / 重装修复、整体启停与卸载入口；
+            点<b>「修改配置」</b>打开弹窗，可继续处理渠道声明、插件参数（options）、单渠道开关、执行来源与版本更新。已安装管理不依赖市场目录，市场只负责发现、安装与详情入口。内置签名插件同样在「已安装」页做详情、打开、启停、更新 / 修复与卸载，
+            执行来源固定在「插件总览」的插件行里操作。
+          </p>
+          <div class="pdg-table-wrap">
+            <table class="pdg-table compact">
+              <thead><tr><th>要修改的内容</th><th>入口</th><th>宿主动作</th><th>说明</th></tr></thead>
+              <tbody>
+                <tr>
+                  <td>登录凭据（API Key / OAuth / 授权码）</td>
+                  <td>已安装脚本卡片渠道行「登录 / 更新凭据」，或「修改配置」弹窗内同一按钮</td>
+                  <td>不重启脚本宿主</td>
+                  <td>按插件声明的 <code>auth.methods</code> 逐字段填写；凭据由签名宿主加密保存在本机。修改后到本地网关「模型」页拉取模型。</td>
+                </tr>
+                <tr>
+                  <td>渠道能力（额度 / 签到 / 领取 / 领取状态）</td>
+                  <td>已安装脚本卡片渠道行「更多」菜单，或「修改配置」弹窗的渠道行</td>
+                  <td>不重启脚本宿主</td>
+                  <td>由插件 <code>auth</code> 钩子是否实现决定；未实现时提示「该脚本插件没有实现此功能」。领取操作可能要求填写 JSON 参数。</td>
+                </tr>
+                <tr>
+                  <td>模型目录</td>
+                  <td>「修改配置」弹窗 → 渠道行「拉取模型」</td>
+                  <td>不重启脚本宿主</td>
+                  <td>重新拉取该渠道的模型列表；渠道未登录或未就绪时会提示跳过原因。</td>
+                </tr>
+                <tr>
+                  <td>执行来源固定</td>
+                  <td>「修改配置」弹窗 → 渠道行「固定由本包执行 / 取消固定」</td>
+                  <td>不重启脚本宿主</td>
+                  <td>固定的渠道只由该脚本包执行，其它插件不会自动接管；渠道改名或改渠道 ID 后原固定不会自动迁移。</td>
+                </tr>
+                <tr>
+                  <td>渠道声明（Provider ID）</td>
+                  <td>「修改配置」弹窗 →「渠道声明与插件参数」→ 保存配置</td>
+                  <td><b>重启脚本宿主并验证加载</b>（失败自动回滚）</td>
+                  <td>只改 <code>opencode-packages.json</code> 的 <code>providers</code>，不改包内容；新 ID 必须与插件入口声明的 <code>provider</code> / <code>auth.provider</code> 一致，格式为小写字母开头的 <code>[a-z0-9_-]</code>，以逗号或换行分隔，最多 64 个。已有渠道的单渠道启停状态会保留，新增渠道默认启用；脚本包已停用或加载失败时也可保存（宿主重启登记，已停用包不启动 worker），失败自动回滚原登记。</td>
+                </tr>
+                <tr>
+                  <td>插件参数（<code>options</code>）</td>
+                  <td>「修改配置」弹窗 →「插件参数（options · JSON 对象）」→ 保存配置</td>
+                  <td><b>重启脚本宿主并验证加载</b>（失败自动回滚）</td>
+                  <td>必须是可序列化 JSON 对象（默认 <code>{}</code>，最大 64 KiB）；保存进登记后经宿主 <code>initialize</code> RPC 原样传给 worker 入口函数的第二个参数。数组、标量或非法 JSON 会被前端拦截，超限会被宿主拒绝。修改后若入口不接受新参数导致加载失败，会自动回滚并提示错误。</td>
+                </tr>
+                <tr>
+                  <td>单渠道启停</td>
+                  <td>已安装脚本卡片渠道行「停用渠道 / 启用渠道」，或「修改配置」弹窗渠道行同一按钮</td>
+                  <td>重启脚本宿主并验证执行来源</td>
+                  <td>写入登记 <code>channelEnabled[channel]</code>；停用渠道会从动态 provider / 执行来源中移除并禁止该渠道登录、拉取模型与固定来源，其它渠道、凭据、包文件和 options 保留。全部渠道停用时宿主跳过该包 worker，列表显示「渠道已全部停用」；重新启用至少一个渠道后恢复加载。</td>
+                </tr>
+                <tr>
+                  <td>版本更新</td>
+                  <td>已安装脚本卡片「检查更新 / 更新到 vX」、已安装详情弹窗「检查更新」、已安装配置弹窗右上角「检查更新 / 更新到 vX」，或市场条目「更新 / 检查更新」</td>
+                  <td>重启脚本宿主并验证加载（失败自动回滚）</td>
+                  <td>按登记中保存的原始 <code>source</code> 与 <code>selector</code> 检查更新，不依赖市场目录；Magpie / npm 沿保存的版本号或 dist-tag 解析，固定版本号不会被自动改写为 latest；GitHub 沿原分支 / 标签拉最新提交，本地原路径重新读取当前内容。<b>同版本同内容返回「已是最新版本」</b>（不再报错）；成功后保留原始来源与选择器、启停状态、渠道声明、单渠道开关与 <code>options</code>。同名不同来源会被拒绝覆盖，不会静默换源。</td>
+                </tr>
+                <tr>
+                  <td>同版本重装 / 修复</td>
+                  <td>已安装脚本卡片「重装 / 修复」、已安装详情弹窗或配置弹窗「重装 / 修复」</td>
+                  <td>重启脚本宿主并验证加载（失败自动回滚）</td>
+                  <td>不要求先卸载：按原来源重新获取当前已安装版本并覆盖副本（GitHub 优先固定已安装 <code>commitSha</code>，本地固定原路径，Magpie / npm 固定已安装版本），登记中仍保留原始版本 / 分支选择器，用于修复文件损坏、缺失或加载失败。保留启停状态、渠道声明、单渠道开关、<code>options</code> 与凭据；写入使用独立新目录，验证成功后才清理旧目录，失败恢复旧登记与旧宿主，旧版本目录保持完整，失败的新目录暂留本机数据目录。</td>
+                </tr>
+                <tr>
+                  <td>启停 / 重试加载</td>
+                  <td>已安装脚本卡片底部「停用 / 启用 / 重试加载」</td>
+                  <td>启停 worker 并重启宿主确认</td>
+                  <td>停用会从渠道列表移除该包并停止 worker，包文件、单渠道开关与凭据保留；加载失败时可再次重试，仍失败可点「重装 / 修复」或按错误文案核对入口与依赖。</td>
+                </tr>
+                <tr>
+                  <td>卸载</td>
+                  <td>已安装脚本卡片底部「卸载」</td>
+                  <td>重启脚本宿主并确认登记变化</td>
+                  <td>只移除登记，包目录与凭据暂时保留以便回滚；卸载确认后才会执行。</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="pdg-callout info">
+            <b>以本机已安装的 Magpie 包 <code>@magpie-community/opencode-doubao-work-auth</code> 为例：</b>
+            <ol class="pdg-ol">
+              <li>打开「已安装」→「脚本插件」，确认该包状态为「运行中」（未加载时先点「重试加载」）。</li>
+              <li>在其渠道行点「登录 / 更新凭据」，按弹窗选择登录方式并保存凭据；这是修改 API Key / OAuth 授权的入口。</li>
+              <li>点「修改配置」：在「渠道凭据与执行来源」里点「拉取模型」刷新模型，按需点「固定由本包执行」。</li>
+              <li>如需调整渠道 ID，在「渠道声明与插件参数」里改成与入口一致的新 ID → 保存配置 → 等待宿主重启并验证；失败会自动回滚并给出原因。</li>
+              <li>插件入口使用第二个参数读取配置时，在同一处「插件参数（options · JSON 对象）」填写并保存；有新版点卡片「检查更新 / 更新到 vX」，同版本异常点「重装 / 修复」，二者都保留启停状态、渠道声明、单渠道开关与 options。</li>
+              <li>某个渠道要临时停用而不影响其它渠道时，点击渠道行「停用渠道」；全部停用后宿主跳过 worker，重新启用至少一个渠道即可恢复。停用、重试、重装与卸载都在卡片底部或详情弹窗。</li>
+            </ol>
+          </div>
+        </section>
+
         <!-- package.json 与打包 -->
         <section id="pdg-package" class="pdg-card">
           <h3><i class="ph ph-package"></i>包结构、package.json 与打包规则</h3>
@@ -353,7 +484,7 @@ function go(tab: "market" | "installed" | "guide") {
               <h4>package.json 必填与可选字段</h4>
               <ul class="pdg-ul">
                 <li><code>name</code>：合法包名，最长 180 字符；支持 <code>@scope/name</code>；每段只含小写字母、数字、<code>-_.</code>，不能以点或连字符开头、不能以点结尾，不能是 Windows 保留名（CON/PRN/NUL 等）。</li>
-                <li><code>version</code>：最长 80 字符，仅字母、数字与 <code>.-_+</code>；建议使用语义化版本（如 <code>1.0.0</code>）。更新依赖版本号或文件指纹变化，宿主会拒绝同版本同内容重复安装。</li>
+                <li><code>version</code>：最长 80 字符，仅字母、数字与 <code>.-_+</code>；建议使用语义化版本（如 <code>1.0.0</code>）。普通安装 / 自定义来源安装遇到同版本已安装会返回「已安装」并提示到「已安装」页使用「重装 / 修复」；已安装插件的「更新」遇到同版本同内容返回「已是最新版本」，只有「重装 / 修复」会按原来源覆盖当前副本。</li>
                 <li><code>main</code> / <code>exports</code>：决定入口解析（见下一节），至少要让入口文件命中其中一种。</li>
                 <li><code>type</code>：建议 <code>"module"</code> 配合 <code>.mjs</code> 或 ESM 语法；CommonJS 使用 <code>.cjs</code> / <code>require</code>。</li>
                 <li><code>dependencies</code> / <code>optionalDependencies</code> / <code>peerDependencies</code>：远程安装由宿主自动安装普通 npm 依赖并校验完整性，<b>不执行生命周期脚本</b>；<code>@opencode/*</code>、<code>@earendil-works/pi-*</code>、<code>@mariozechner/pi-*</code> 视为宿主 peer 依赖而跳过。<code>optionalDependencies</code> 缺失不报错，<code>peerDependenciesMeta.*.optional</code> 同理。</li>
@@ -374,7 +505,7 @@ function go(tab: "market" | "installed" | "guide") {
               <ul class="pdg-check">
                 <li>根目录（或压缩包内唯一顶层目录）包含 <code>package.json</code>。</li>
                 <li>入口文件存在且命中 <code>exports["./server"]</code> → <code>exports["."]</code> → <code>main</code> → <code>server.*</code>/<code>index.*</code>。</li>
-                <li>没有符号链接、没有 <code>..</code> 或绝对路径穿越，不含 <code>.git</code>（会被自动跳过）。</li>
+                <li>包内没有符号链接、没有 <code>..</code> 或绝对路径穿越，不含 <code>.git</code>（会被自动跳过）；<code>node_modules/.bin</code> 下的可执行链接/shims 会被忽略，不需要打进包内。</li>
                 <li>文件数 ≤ 4096，解包总大小 ≤ 128 MiB；压缩包本身 ≤ 32 MiB。</li>
                 <li>压缩包支持 <code>.zip</code>、<code>.tgz</code>、<code>.tar.gz</code>；<code>npm pack</code> 产物是 <code>.tgz</code>（根目录名为 <code>package/</code>）。</li>
               </ul>
@@ -492,11 +623,11 @@ function go(tab: "market" | "installed" | "guide") {
               <li><code>toolCall</code>/<code>reasoning</code> 未显式给出时能力位为 false；建议对标真实能力填写。</li>
             </ul>
           </div>
-          <div class="pdg-callout warn">
-            <b>当前未开放的扩展点：</b>脚本包的 <code>options</code> / <code>providerOptions</code> / <code>settings_schema</code> 没有对应的可视化编辑与保存通道，worker 初始化时固定传入 <code>options: {}</code>；升级时也不会恢复自定义 options。需要用户输入的配置请设计成 <code>auth.methods</code> 的 API 表单字段或 <code>prompts</code>，随凭据保存；不要依赖未实现的 settings schema 界面。
+          <div class="pdg-callout info">
+            <b>插件参数（options）：</b>登记项支持保存 <code>options</code>（必须为 JSON 对象，默认 <code>{}</code>，最大 64 KiB）；在「已安装 → 修改配置 → 插件参数（options · JSON 对象）」中编辑并保存，更新或重装时也会保留。worker 初始化时宿主会把 <code>options</code> 作为第二个参数原样传入插件入口函数（同时 <code>initialize</code> RPC 也携带 <code>options</code>），入口可据此读取可调项。未开放的 <code>providerOptions</code> / <code>settings_schema</code> 可视化表单仍不会自动生成，需要用户输入的配置可设计成 <code>auth.methods</code> 的 API 表单字段或 <code>prompts</code>，随凭据保存；不要把密钥等敏感信息写入明文 options。
           </div>
           <div class="pdg-callout info">
-            <b>多渠道说明：</b>宿主把登记项的 <code>providers</code> 数组作为 worker 支持的渠道集合（JSON 传给 worker）；<code>provider.id</code> 或 <code>auth.provider</code> 决定渠道匹配。普通单渠道包留空由系统按包名自动推导（去 scope，去 <code>opencode-</code>/<code>magpie-</code> 前缀与 <code>-auth</code> 后缀，转小写，非字母数字转 <code>-</code>，去掉开头非字母字符，截 64 位；不合法则回落 <code>opencode-plugin</code>）。需要自定义时在「自定义安装」中填写，格式为小写字母开头的 <code>[a-z0-9_-]</code>，最多 64 字符，可逗号分隔多个。渠道 ID 一旦被本地服务绑定/模型引用，改动前请先停用或卸载。
+            <b>多渠道说明：</b>宿主把登记项的 <code>providers</code> 数组作为 worker 支持的渠道集合（JSON 传给 worker）；<code>provider.id</code> 或 <code>auth.provider</code> 决定渠道匹配。普通单渠道包留空由系统按包名自动推导（去 scope，去 <code>opencode-</code>/<code>magpie-</code> 前缀与 <code>-auth</code> 后缀，转小写，非字母数字转 <code>-</code>，去掉开头非字母字符，截 64 位；不合法则回落 <code>opencode-plugin</code>）。需要自定义时在「自定义安装」中填写，格式为小写字母开头的 <code>[a-z0-9_-]</code>，最多 64 字符，可逗号分隔多个。登记项同时保存 <code>channelEnabled</code>：每个渠道可在已安装卡片或修改配置弹窗中单独停用 / 启用；停用渠道不会出现在动态 provider、模型刷新、登录授权与固定执行来源中，全部渠道停用时宿主跳过该包 worker 并显示「渠道已全部停用」。渠道 ID 一旦被本地服务绑定/模型引用，改动前请先停用或卸载；已安装后也可在「已安装 → 修改配置 → 渠道声明与插件参数」中修改（会重启脚本宿主并验证加载，失败自动回滚）。
           </div>
         </section>
 
@@ -509,10 +640,10 @@ function go(tab: "market" | "installed" | "guide") {
             <li>打包：直接选文件夹，或压缩为 <code>.zip</code>；也可以打成根目录只有一个顶层目录（推荐 <code>package/</code>）的 <code>.tgz</code>。</li>
             <li>打开「插件市场」→ 工具栏「自定义安装」→ 切到「本地自制插件」→ 选择文件夹或压缩包。</li>
             <li>如入口里的 provider id 与包名推导结果不同，在「渠道 / Provider ID」里填写入口使用的 provider id（留空则自动推导）。</li>
-            <li>安装后切到「已安装」：看到状态「运行中」即加载成功；点击「登录」完成凭据授权，再到本地网关「模型」页拉取模型即可使用。</li>
+            <li>安装后切到「已安装」：看到状态「运行中」即加载成功；点击「登录 / 更新凭据」完成凭据授权，再到本地网关「模型」页拉取模型即可使用。之后要改渠道、插件参数、固定执行来源，点同一张卡片的「修改配置」；有新版点「检查更新 / 更新到 vX」，同版本损坏或加载失败点「重装 / 修复」。</li>
           </ol>
           <div class="pdg-callout info">
-            <b>更新与回滚：</b>本地包按 <code>package.json</code> 的 <code>name</code> 识别同一插件；新版本/新内容会替换登记并保留原来的启用状态。若内容哈希与已安装版本完全相同会拒绝重复安装；安装失败（校验、加载失败、宿主重启失败）会自动恢复原登记并重启旧宿主。成功后旧版本目录会被清理。
+            <b>更新、重装与回滚：</b>本地包按 <code>package.json</code> 的 <code>name</code> 识别同一插件，登记来源为 <code>local:&lt;规范化绝对路径&gt;</code>。<b>更新 / 重装</b>按登记的原始路径重新读取当前内容，不接受调用方临时改路径，避免静默换源；同路径但包名不同会拒绝覆盖。更新成功保留启停状态、渠道声明、单渠道开关、<code>options</code> 与凭据；版本已是最新且内容一致时更新返回「已是最新版本」，不会覆盖当前副本；同版本重装 / 修复则按原路径强制重装。普通自定义安装遇到同版本已安装会返回「已安装」，请到「已安装」页使用「重装 / 修复」。重装写入独立目录，安装中断、校验失败、加载失败或宿主重启失败都会恢复原登记并重启旧宿主，旧版本目录保持完整，失败的新目录暂留本机数据目录；验证成功后清理旧目录。
           </div>
         </section>
 
@@ -521,7 +652,7 @@ function go(tab: "market" | "installed" | "guide") {
           <h3><i class="ph ph-seal-check"></i>AgentHub 原生插件（schema 2）格式与协议</h3>
           <p>AgentHub 随主程序发布的签名插件（如「模型增强执行器」<code>com.agenthub.forwarding-suite</code> 与「OpenCode 脚本宿主」<code>com.agenthub.opencode-host</code>）走 schema 2 原生插件体系。它使用独立进程与 <code>stdio-jsonrpc</code> v1，权限与能力显式声明，但<b>信任不能由插件自己声明</b>：manifest 必须带 Ed25519 签名，且 <code>signature.keyId</code> 必须存在于 AgentHub 信任库、<code>publisher</code> 匹配、未吊销、有效期覆盖当前时间，且该 key 的 <code>pluginIds</code> 列表明确包含 <code>manifest.id</code>。</p>
           <div class="pdg-callout ok">
-            <b>可安装入口：</b>「插件管理」→「手动导入插件包」选择已签名 <code>.zip</code>；或由官方插件目录下载/更新。导入过程会重新校验签名、所有文件 SHA-256、平台/Node/ABI 与宿主 API 版本，不通过即拒绝。
+            <b>可安装入口：</b>「插件总览」→「手动导入插件包」选择已签名 <code>.zip</code>；或由官方插件目录下载/更新。导入过程会重新校验签名、所有文件 SHA-256、平台/Node/ABI 与宿主 API 版本，不通过即拒绝。
           </div>
           <div class="pdg-callout warn">
             <b>自制 schema 2 插件目前无法直接安装：</b>AgentHub 当前只加载官方信任根（及其授权 pluginIds），不提供导入第三方公钥或自助添加 pluginIds 的界面。即使你按 manifest 规范签名，使用未受信任的 keyId 也会被拒绝（「Untrusted plugin publisher」或「Signing key is not authorized for this plugin ID」）。自制插件请使用脚本插件格式，不需要签名。
@@ -621,12 +752,37 @@ function go(tab: "market" | "installed" | "guide") {
                 <tr>
                   <td>「脚本宿主…未安装 / 未启用 / 未授权」</td>
                   <td>官方脚本宿主插件 <code>com.agenthub.opencode-host</code> 尚未准备好</td>
-                  <td>在「插件管理」或官方目录安装并启用脚本宿主；安装插件时系统也会自动准备宿主</td>
+                  <td>在「插件总览」或官方目录安装并启用脚本宿主；安装插件时系统也会自动准备宿主</td>
                 </tr>
                 <tr>
-                  <td>「已安装包来自另一来源；请先卸载，再从新来源安装」/「该包的当前版本已安装」</td>
-                  <td>同包名已从其它渠道安装，或内容/版本未变化</td>
-                  <td>到「已安装」卸载旧来源后重新安装；GitHub 分支更新提示「已是最新版本」属正常</td>
+                  <td>「同名脚本包已从另一来源安装」/「该包的当前版本与内容已安装」</td>
+                  <td>同包名已从其它渠道安装（系统拒绝静默覆盖）；或普通安装入口遇到同版本同内容已安装</td>
+                  <td>到「已安装」卸载旧来源后重新安装；若只想修复当前安装，在已安装卡片点「重装 / 修复」，不要用不同来源覆盖</td>
+                </tr>
+                <tr>
+                  <td>「当前已是最新版本」/「脚本包重装 / 修复完成」</td>
+                  <td>更新时原来源版本与当前一致（正常提示）；或已通过「重装 / 修复」覆盖当前副本</td>
+                  <td>无需处理；重装后会自动重启宿主并验证加载，失败会自动回滚并给出原因</td>
+                </tr>
+                <tr>
+                  <td>「修改脚本包配置失败：…宿主未按新的渠道声明重新登记 / 未按新的插件参数重新加载」</td>
+                  <td>新渠道 ID 与入口 <code>provider</code> / <code>auth.provider</code> 不一致，或入口未从第二个参数读取 <code>options</code>，或宿主重启/加载失败</td>
+                  <td>核对入口声明与 options 结构；失败时系统已恢复原登记并重启旧宿主（提示「修改失败且宿主恢复未完成」时重启 AgentHub 检查）</td>
+                </tr>
+                <tr>
+                  <td>「该渠道已停用」/「渠道已全部停用」</td>
+                  <td>单渠道在已安装卡片或配置弹窗中被停用；全部渠道停用后宿主跳过该包 worker</td>
+                  <td>在已安装卡片或修改配置弹窗重新启用该渠道即可恢复，无需重新安装；凭据、options 与其它渠道保留</td>
+                </tr>
+                <tr>
+                  <td>「新脚本包未能启动，已恢复原登记并重新启动旧版本」/「宿主恢复未完成」</td>
+                  <td>更新、重装、删除、启停或渠道开关后重启脚本宿主失败，系统自动回滚；若恢复也失败则留下警告</td>
+                  <td>按错误信息检查包入口、依赖与端口占用后重试；提示「重启 AgentHub 检查」时先重启应用，再在「已安装」确认状态</td>
+                </tr>
+                <tr>
+                  <td>「本地脚本包原始来源路径缺失，无法按原来源更新或重装」/「原来源路径不存在或不可读」</td>
+                  <td>登记的原始本地目录被移动、删除或当前不可访问（如外接盘未挂载）</td>
+                  <td>恢复原路径后重试「更新」或「重装 / 修复」；如来源已永久变更，卸载后从新目录重新安装，系统不会自动改写到其它来源</td>
                 </tr>
                 <tr>
                   <td>「本地自制插件安装失败…已恢复安装前的脚本包登记与宿主状态」</td>
@@ -647,7 +803,7 @@ function go(tab: "market" | "installed" | "guide") {
             </table>
           </div>
           <div class="pdg-footer">
-            <span><i class="ph ph-info"></i>本页描述与当前 AgentHub 磁盘代码及签名脚本宿主 0.1.1 对齐；如果宿主版本更新，以实际安装页报错与宿主契约为准。</span>
+            <span><i class="ph ph-info"></i>本页描述与当前 AgentHub 及配套 OpenCode 脚本宿主源码对齐：渠道声明、插件参数（options）、单渠道开关、按原来源更新与同版本重装 / 修复均已纳入登记、宿主加载与回滚链路。实际行为以「已安装」页报错与宿主契约为准。</span>
           </div>
         </section>
       </div>
@@ -740,8 +896,17 @@ function go(tab: "market" | "installed" | "guide") {
   padding: 8px;
   border: 1px solid var(--line);
   border-radius: var(--r-md, 12px);
-  background: var(--card, rgba(255, 255, 255, 0.03));
+  background: var(--card, var(--bg-soft));
 }
+.pdg-toc-group {
+  margin: 7px 4px 2px;
+  color: var(--text-3);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.3px;
+  white-space: nowrap;
+}
+.pdg-toc-group:first-child { margin-top: 0; }
 .pdg-toc-item {
   display: flex;
   align-items: center;
@@ -769,7 +934,7 @@ function go(tab: "market" | "installed" | "guide") {
 .pdg-card {
   border: 1px solid var(--line);
   border-radius: var(--r-md, 12px);
-  background: var(--card, rgba(255, 255, 255, 0.03));
+  background: var(--card, var(--bg-soft));
   padding: 16px 18px;
   scroll-margin-top: 12px;
 }
@@ -854,7 +1019,7 @@ function go(tab: "market" | "installed" | "guide") {
   padding: 11px 12px;
   border-radius: 9px;
   border: 1px solid var(--line);
-  background: color-mix(in srgb, #0b1020 24%, var(--card, transparent));
+  background: color-mix(in srgb, #0b1020 14%, var(--bg-soft));
   overflow-x: auto;
   max-height: 420px;
   overflow-y: auto;
@@ -926,6 +1091,7 @@ function go(tab: "market" | "installed" | "guide") {
 @media (max-width: 1050px) {
   .pdg-layout { grid-template-columns: 1fr; }
   .pdg-toc { position: static; flex-direction: row; overflow-x: auto; }
+  .pdg-toc-group { display: none; }
   .pdg-toc-item { width: auto; white-space: nowrap; }
   .pdg-grid-2 { grid-template-columns: 1fr; }
 }

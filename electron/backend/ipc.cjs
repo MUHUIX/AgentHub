@@ -756,9 +756,16 @@ function register(ctx) {
     const target = String(args?.name || args?.id || args?.channel || (method === "installLocal" ? args?.path || "" : "")).slice(0, 180);
     const action = method === "auth" ? String(args?.action || "") : "";
     const request = args?.request && typeof args.request === "object" ? args.request : {};
+    const operationName = () => method === "auth" ? `plugin-script-auth-${action}`
+      : method === "setEnabled" ? `plugin-script-${args?.enabled === false ? "disable" : "enable"}`
+        : method === "setChannelEnabled" ? `plugin-script-channel-${args?.enabled === false ? "disable" : "enable"}`
+          : method === "installLocal" ? "plugin-script-install-local"
+            : method === "updateMeta" ? "plugin-script-update-meta"
+              : method === "reinstall" ? "plugin-script-reinstall"
+                : `plugin-script-${method}`;
     // 市场浏览、已装列表、登录方式枚举和每次 OAuth 轮询都不是独立操作；
     // 避免它们污染持久历史。OAuth 仅在启动及最终成功/用户取消时记一条。
-    const shouldLog = method === "install" || method === "installLocal" || method === "uninstall" || method === "setEnabled"
+    const shouldLog = method === "install" || method === "installLocal" || method === "update" || method === "reinstall" || method === "updateMeta" || method === "uninstall" || method === "setEnabled" || method === "setChannelEnabled"
       || method === "auth" && (
         ["usage", "checkin", "claim", "claimStatus", "cancel"].includes(action)
         || action === "start" && request.start === true
@@ -767,18 +774,23 @@ function register(ctx) {
     try {
       const host = pluginHost.list().find(item => item.id === "com.agenthub.opencode-host" && item.capabilities?.includes("ai.opencode-host@1"));
       if (!host) {
-        const missingOp = method === "auth" ? `plugin-script-auth-${action}` : method === "setEnabled" ? `plugin-script-${args?.enabled === false ? "disable" : "enable"}` : method === "installLocal" ? "plugin-script-install-local" : `plugin-script-${method}`;
-        if (shouldLog) logPluginAction("error", missingOp, "OpenCode 脚本宿主尚未安装", target);
+        if (shouldLog) logPluginAction("error", operationName(), "OpenCode 脚本宿主尚未安装", target);
         return { ok: false, message: "OpenCode 脚本宿主尚未安装" };
       }
       const result = await pluginHost.manageScriptHost(host.id, method, args || {});
       const unsupported = method === "auth" && action !== "cancel" && result.result?.supported === false;
       const operationSucceeded = result.ok && result.hostRestartFailed !== true && !unsupported;
       let complete = shouldLog;
-      let op = method === "auth" ? `plugin-script-auth-${action}` : method === "setEnabled" ? `plugin-script-${args?.enabled === false ? "disable" : "enable"}` : method === "installLocal" ? "plugin-script-install-local" : `plugin-script-${method}`;
+      let op = operationName();
       let message = unsupported ? "脚本插件未实现此操作" : operationSucceeded ? "脚本插件操作完成" : `脚本插件操作失败${result.message ? "：" + String(result.message).slice(0, 180) : ""}`;
-      if (method === "installLocal") message = operationSucceeded ? (result.updated ? "本地自制脚本包更新完成" : "本地自制脚本包安装完成") : String(result.message || "本地自制脚本包安装失败").slice(0, 240);
+      if (method === "installLocal") message = operationSucceeded ? (result.updated ? "本地自制脚本包更新完成" : result.reinstalled ? "本地自制脚本包重装 / 修复完成" : "本地自制脚本包安装完成") : String(result.message || "本地自制脚本包安装失败").slice(0, 240);
+      if (method === "updateMeta") message = operationSucceeded ? (result.unchanged ? "脚本包配置未变化" : "脚本包配置已更新并重新加载") : String(result.message || "脚本包配置修改失败").slice(0, 240);
+      if (method === "update") message = operationSucceeded ? (result.unchanged ? "脚本包已是最新版本" : "脚本包更新完成") : String(result.message || "脚本包更新失败").slice(0, 240);
+      if (method === "reinstall") message = operationSucceeded ? "脚本包重装 / 修复完成" : String(result.message || "脚本包重装 / 修复失败").slice(0, 240);
       if (method === "setEnabled" && operationSucceeded) message = result.enabled ? "脚本包已启用" : "脚本包已停用";
+      if (method === "setChannelEnabled") message = operationSucceeded
+        ? (result.unchanged ? "脚本渠道状态未变化" : (result.enabled ? "脚本渠道已单独启用" : "脚本渠道已单独停用"))
+        : String(result.message || "脚本渠道状态修改失败").slice(0, 240);
       if (result.hostRestartFailed) message = result.rolledBack ? "脚本包未能启动，已恢复原版本" : "脚本宿主重启失败，请检查插件状态";
       if (method === "install" && result.updated === true) {
         op = "plugin-script-update";
@@ -803,11 +815,19 @@ function register(ctx) {
         op = "plugin-script-auth-login";
         message = "脚本渠道登录凭据已保存";
       }
+      if (!operationSucceeded && result.warning && !message.includes(String(result.warning))) {
+        message = `${message} ${String(result.warning).slice(0, 240)}`.slice(0, 500);
+      }
       if (complete) logPluginAction(operationSucceeded ? "info" : "error", op, message, target);
+      // 渲染层 call() 对 ok:false 直接按 message 抛错，不会读取 warning 字段；
+      // 把失败原因与回滚提示合并进返回的 message，避免用户看不到是否已恢复旧版本。
+      if (!operationSucceeded && result.warning && result.message !== message) {
+        return { ...result, message };
+      }
       return result;
     } catch (error) {
       const message = String(error?.message || error).slice(0, 500);
-      if (shouldLog) logPluginAction("error", method === "auth" ? `plugin-script-auth-${action}` : method === "installLocal" ? "plugin-script-install-local" : `plugin-script-${method}`, `脚本插件操作异常：${message}`, target);
+      if (shouldLog) logPluginAction("error", operationName(), `脚本插件操作异常：${message}`, target);
       return { ok: false, message };
     }
   };
@@ -815,6 +835,8 @@ function register(ctx) {
   ipcMain.handle("script_plugin_list", (_e, args) => scriptHostCall("list", args));
   ipcMain.handle("script_plugin_install", (_e, args) => scriptHostCall("install", args));
   ipcMain.handle("script_plugin_install_local", (_e, args) => scriptHostCall("installLocal", args));
+  ipcMain.handle("script_plugin_update", (_e, args) => scriptHostCall("update", args));
+  ipcMain.handle("script_plugin_reinstall", (_e, args) => scriptHostCall("reinstall", args));
   ipcMain.handle("script_plugin_pick_local", async (e, args) => {
     const folder = args?.kind === "folder";
     const win = BrowserWindow.fromWebContents(e.sender) || undefined;
@@ -829,6 +851,8 @@ function register(ctx) {
   });
   ipcMain.handle("script_plugin_uninstall", (_e, args) => scriptHostCall("uninstall", args));
   ipcMain.handle("script_plugin_set_enabled", (_e, args) => scriptHostCall("setEnabled", args));
+  ipcMain.handle("script_plugin_set_channel_enabled", (_e, args) => scriptHostCall("setChannelEnabled", args));
+  ipcMain.handle("script_plugin_update_meta", (_e, args) => scriptHostCall("updateMeta", args));
   ipcMain.handle("script_plugin_auth", (_e, args) => scriptHostCall("auth", args));
 }
 

@@ -28,6 +28,16 @@ const sourceError = ref("");
 const updateStatus = ref<api.PluginUpdateStatus | null>(null);
 const sourceDialog = ref<{ open: boolean; plugin: api.PluginInfo | null }>({ open: false, plugin: null });
 const sourceBusy = ref("");
+/** 嵌入的市场组件：用于「已安装」页头的刷新按钮与总览页直达「修改配置」 */
+const marketRef = ref<{
+  refreshInstalledView?: () => void;
+  openScriptConfigByName?: (name: string) => Promise<void>;
+} | null>(null);
+/** 「插件总览」的脚本插件摘要：只读列表用于统计与入口，完整管理仍集中在「已安装」页。
+ *  宿主未安装/未就绪不算错误，仅在摘要区显示准备提示。 */
+const scriptPackages = ref<api.ScriptPluginEntry[]>([]);
+const scriptSummaryLoading = ref(false);
+const scriptSummaryError = ref("");
 /** 第七板块顶部主 tab：与 MODULES.plugins 的五个页面一一对应，由顶栏 PageTabs 切换 */
 type PluginTopTab = "manage" | "market" | "installed" | "history" | "guide";
 const props = defineProps<{ page?: string }>();
@@ -35,6 +45,58 @@ const activeTopTab = computed<PluginTopTab>(() => {
   const page = props.page || app.activePage;
   return page === "market" || page === "installed" || page === "history" || page === "guide" ? page : "manage";
 });
+
+/** 每个页面的页头标题与副标题：让「看状态 → 找插件 → 管插件 → 查记录 → 读说明」的页面分类在页内也可见 */
+const PAGE_HEADS: Record<PluginTopTab, { title: string; sub: string }> = {
+  manage: {
+    title: "插件总览",
+    sub: "查看内置插件与 Magpie 脚本插件的运行状态与官方插件更新策略；发现与安装去「插件市场」，更新 / 重装修复、配置、渠道与授权在「已安装」页。",
+  },
+  market: {
+    title: "插件市场",
+    sub: "从 Magpie 插件、社区目录、npm、GitHub 或 AgentHub 内置插件目录中发现并安装插件；已安装插件可查看详情或按原来源更新。",
+  },
+  installed: {
+    title: "已安装插件",
+    sub: "集中管理已安装的脚本插件与内置插件：修改配置、插件参数（options）与渠道声明，单渠道启停、登录凭据、检查更新、重装 / 修复、启停与卸载。",
+  },
+  history: {
+    title: "操作历史",
+    sub: "查看安装、更新、重装 / 修复、启停、单渠道启停、配置修改、授权与脚本渠道登录等操作的脱敏记录。",
+  },
+  guide: {
+    title: "使用说明",
+    sub: "插件格式与协议、可安装来源、数量限制、修改已安装插件与常见报错处理。",
+  },
+};
+const pageHead = computed(() => PAGE_HEADS[activeTopTab.value]);
+function goPage(page: "list" | "market" | "installed" | "history" | "guide") {
+  app.setPage(page);
+}
+/** 页头刷新：总览刷新全部摘要；已安装页刷新脚本包、内置插件与脚本目录 */
+async function refreshCurrentPage() {
+  if (activeTopTab.value === "installed") {
+    marketRef.value?.refreshInstalledView?.();
+    await refresh();
+    return;
+  }
+  await refreshAll();
+}
+/** 总览页脚本行的「修改配置」：切到已安装页并直接打开该脚本包的修改配置弹窗 */
+function modifyScript(pkg: api.ScriptPluginEntry) {
+  const name = pkg.name;
+  goPage("installed");
+  let attempts = 0;
+  const tryOpen = () => {
+    if (marketRef.value?.openScriptConfigByName) {
+      void marketRef.value.openScriptConfigByName(name);
+      return;
+    }
+    if (attempts++ < 25) window.setTimeout(tryOpen, 120);
+  };
+  window.setTimeout(tryOpen, 0);
+}
+
 /** 市场组件首次进入才挂载，之后 v-show 保活（保留搜索词、分页与滚动位置） */
 const marketMounted = ref(false);
 const marketTab = computed<"market" | "installed" | "history">(() =>
@@ -47,14 +109,15 @@ function onMarketTabUpdate(tab: "market" | "installed" | "history") {
 }
 watch(activeTopTab, (tab) => {
   if (tab === "market" || tab === "installed" || tab === "history") marketMounted.value = true;
+  // 脚本插件的安装/启停发生在市场与已安装页：切回总览时补一次统计，不依赖父组件事件
+  if (tab === "manage") void loadScriptSummary();
 }, { immediate: true });
 
 /** 官方插件全量目录（未安装项也含，用于灰显 + 逐条「安装」） */
 const catalog = ref<api.PluginCatalogEntry[]>([]);
 const catalogLoading = ref(false);
 const catalogError = ref("");
-const catalogById = computed(() => new Map(catalog.value.map((c) => [c.id, c])));
-/** 目录里、但本机未安装的官方插件 → 灰显卡片 */
+/** 目录里、但本机未安装的官方插件 → 总览页的「官方插件 · 未安装」推荐区 */
 const availableCards = computed(() => catalog.value.filter((c) => !c.installed));
 
 /** 自动维护开关 */
@@ -192,17 +255,38 @@ async function onInstallOne(id: string) {
   }
 }
 
-/** 针对单个插件检查是否有更新项（优先看全量目录，回退到可更新清单）；
- *  repair=true 表示版本没变、但清单声明的渠道没进自动授权，点「修复」重下同版本包补 */
-function getPluginUpdateItem(pluginId: string) {
-  const c = catalogById.value.get(pluginId);
-  if (c?.updatable) return { id: c.id, version: c.version, repair: false };
-  if (c?.repairable) return { id: c.id, version: c.version, repair: true };
-  const av = updateStatus.value?.available?.find((x) => x.id === pluginId);
-  return av ? { id: av.id, version: av.version, repair: av.action === "repair" } : null;
-}
+/** 已安装的内置插件里，可更新 / 待修复的数量（更新中心的补充统计，不含官方未安装项） */
+const updatableBuiltinCount = computed(() => catalog.value.filter((c) => c.installed && (c.updatable || c.repairable)).length);
 
 const managed = computed(() => items.value.filter((p) => p.bridgeKinds && p.bridgeKinds.length));
+
+/** 脚本插件摘要（只读）：只用于总览统计与入口，完整管理在「已安装」页；失败不弹窗。 */
+async function loadScriptSummary() {
+  scriptSummaryLoading.value = true;
+  try {
+    const result = await api.scriptPluginList();
+    if (!result.ok) {
+      scriptSummaryError.value = String(result.message || "读取脚本插件失败");
+      return;
+    }
+    scriptPackages.value = Array.isArray(result.packages) ? result.packages : [];
+    scriptSummaryError.value = "";
+  } catch (error) {
+    scriptSummaryError.value = String((error as Error).message || error);
+  } finally {
+    scriptSummaryLoading.value = false;
+  }
+}
+
+/** 总览统计：内置插件与脚本插件一起算，异常项单独计数；可更新只统计内置插件（脚本更新在已安装页）。 */
+const installedBuiltinCount = computed(() => items.value.filter((p) => p.installed || p.invalid).length);
+const builtinRunningCount = computed(() => items.value.filter((p) => p.running && !p.invalid && p.compatible).length);
+const scriptRunningCount = computed(() => scriptPackages.value.filter((p) => p.runtimeLoaded && p.enabled !== false).length);
+const installedOverviewCount = computed(() => installedBuiltinCount.value + scriptPackages.value.length);
+const runningOverviewCount = computed(() => builtinRunningCount.value + scriptRunningCount.value);
+const problemOverviewCount = computed(() =>
+  items.value.filter((p) => p.invalid || !p.compatible || (p.enabled && !!p.lastError)).length
+  + scriptPackages.value.filter((p) => p.enabled !== false && (p.runtimeStatus === "failed" || p.runtimeStatus === "capacity")).length);
 
 async function refresh() {
   try {
@@ -462,11 +546,12 @@ onBeforeUnmount(() => {
 
 <template>
   <div v-if="!webMode" class="cfg-sec memory-scope plugins-sec">
-    <!-- 顶栏：标题与主操作 -->
-    <div class="cfg-sec-head">
+    <!-- 顶栏：标题与副标题随当前页面变化（看状态 → 找插件 → 管插件 → 查记录 → 读说明）；
+         「使用说明」页由 PluginDevGuide 自带 hero 标题，不重复渲染 -->
+    <div v-if="activeTopTab !== 'guide'" class="cfg-sec-head">
       <div>
-        <div class="cfg-sec-title">外置插件</div>
-        <div class="cfg-sec-sub">内置插件与 Magpie 脚本插件的市场浏览、安装、登录、配置与生命周期管理</div>
+        <div class="cfg-sec-title">{{ pageHead.title }}</div>
+        <div class="cfg-sec-sub">{{ pageHead.sub }}</div>
       </div>
       <div v-if="activeTopTab === 'manage'" class="cfg-sec-actions">
         <button class="btn btn-ghost" :disabled="!!busy" @click="switchTopTab('market')">
@@ -484,244 +569,253 @@ onBeforeUnmount(() => {
           <i class="ph ph-arrow-clockwise" style="margin-right: 4px"></i>刷新
         </button>
       </div>
+      <div v-else-if="activeTopTab === 'installed'" class="cfg-sec-actions">
+        <button class="btn btn-ghost" :disabled="!!busy" @click="switchTopTab('market')">
+          <i class="ph ph-storefront" style="margin-right: 4px"></i>浏览市场
+        </button>
+        <button class="btn btn-ghost" :disabled="busy === 'install'" @click="onInstall">
+          <i class="ph ph-folder-open" style="margin-right: 4px"></i>
+          {{ busy === "install" ? "导入中…" : "手动导入插件包" }}
+        </button>
+        <button class="btn btn-ghost" :disabled="!!busy" @click="refreshCurrentPage">
+          <i class="ph ph-arrow-clockwise" style="margin-right: 4px"></i>刷新
+        </button>
+      </div>
     </div>
 
-    <div v-show="activeTopTab === 'manage'" id="plugins-pane-manage" class="plugins-pane plugins-manage-pane" role="tabpanel" aria-label="插件管理">
+    <div v-show="activeTopTab === 'manage'" id="plugins-pane-manage" class="plugins-pane plugins-manage-pane" role="tabpanel" aria-label="插件总览">
 
-    <!-- 🌌 检查更新控制台（多种展示星空形态：最新、检查中、可更新、更新中、错误） -->
-    <div class="starfield-update-card">
-      <!-- 星空背景微光装饰 -->
-      <div class="star-nebula"></div>
-      <div class="star-sparkle s1"></div>
-      <div class="star-sparkle s2"></div>
-      <div class="star-sparkle s3"></div>
+    <!-- 更新中心：状态行（检查中 / 更新中 / 可更新 / 失败 / 就绪）+ 自动维护开关 -->
+    <div
+      class="ov-update-card"
+      :class="{
+        'is-available': !!(updateStatus?.available?.length) && busy !== 'check-update' && busy !== 'apply-update',
+        'is-error': !!updateStatus?.lastError && !updateStatus?.available?.length,
+      }"
+    >
+      <div class="ov-update-glow" aria-hidden="true"></div>
 
-      <!-- ① 形态 A：检查中 (Checking) -->
-      <div v-if="busy === 'check-update'" class="sf-status-row checking">
-        <div class="sf-icon-orbit">
-          <i class="ph ph-spinner-gap is-spinning sf-icon"></i>
+      <!-- ① 检查中 -->
+      <div v-if="busy === 'check-update'" class="ov-update-row">
+        <span class="ov-update-ico is-spin"><i class="ph ph-spinner-gap"></i></span>
+        <div class="ov-update-text">
+          <div class="ov-update-title">正在检索云端插件源…</div>
+          <div class="ov-update-sub">核对官方插件目录与版本清单</div>
         </div>
-        <div class="sf-status-body">
-          <div class="sf-title">正在检索云端插件源…</div>
-        </div>
-        <button class="btn-starfield disabled" disabled>检查中…</button>
+        <button class="btn btn-sm btn-ghost" disabled>检查中…</button>
       </div>
 
-      <!-- ② 形态 B：更新正在进行中 (Applying) -->
-      <div v-else-if="busy === 'apply-update'" class="sf-status-row updating">
-        <div class="sf-icon-orbit">
-          <i class="ph ph-arrows-clockwise is-spinning sf-icon"></i>
+      <!-- ② 更新中 -->
+      <div v-else-if="busy === 'apply-update'" class="ov-update-row">
+        <span class="ov-update-ico is-spin"><i class="ph ph-arrows-clockwise"></i></span>
+        <div class="ov-update-text">
+          <div class="ov-update-title">正在下载并安装插件更新…</div>
+          <div class="ov-update-sub">{{ applyProgressText || "部署完成后将自动重启受影响插件的后台进程" }}</div>
         </div>
-        <div class="sf-status-body">
-          <div class="sf-title">正在下载并安装插件更新…</div>
-          <div class="sf-sub">{{ applyProgressText || "部署完成后将自动重启受影响插件的后台进程" }}</div>
-        </div>
-        <div class="sf-mini-progress">
-          <span class="sf-progress-bar"></span>
-        </div>
+        <div class="ov-progress"><span></span></div>
       </div>
 
-      <!-- ③ 形态 C：发现新版本 / 可更新 (Update Available) -->
-      <div v-else-if="updateStatus?.available?.length" class="sf-status-row available">
-        <div class="sf-icon-orbit active-orbit">
-          <i class="ph ph-sparkle sf-icon pulse"></i>
-        </div>
-        <div class="sf-status-body">
-          <div class="sf-title">
+      <!-- ③ 发现新版本 -->
+      <div v-else-if="updateStatus?.available?.length" class="ov-update-row">
+        <span class="ov-update-ico ok"><i class="ph ph-sparkle"></i></span>
+        <div class="ov-update-text">
+          <div class="ov-update-title">
             发现 {{ updateStatus.available.length }} 个插件可更新
-            <span class="sf-badge-count">{{ updateStatus.available.length }}</span>
+            <span class="ov-update-badge">{{ updateStatus.available.length }}</span>
           </div>
-          <div class="sf-update-list">
-            <span v-for="item in updateStatus.available" :key="item.id" class="sf-update-chip">
+          <div class="ov-update-chips">
+            <span v-for="item in updateStatus.available" :key="item.id" class="ov-update-chip">
               <i class="ph ph-arrow-up-right"></i>
-              <b>{{ item.id }}</b>
+              <b>{{ item.name || item.id }}</b>
               <small>v{{ item.version }}</small>
-              <span v-if="item.required" class="sf-req-tag">必要</span>
-              <span v-else-if="item.action === 'repair'" class="sf-req-tag">修复</span>
+              <span v-if="item.required" class="ov-chip-tag req">必要</span>
+              <span v-else-if="item.action === 'repair'" class="ov-chip-tag rep">修复</span>
             </span>
           </div>
         </div>
-        <button class="btn-starfield cta" :disabled="!!busy" @click="onApplyUpdate">
-          <i class="ph ph-rocket-launch" style="margin-right: 5px"></i>一键全部更新
+        <button class="btn btn-sm btn-cta" :disabled="!!busy" @click="onApplyUpdate">
+          <i class="ph ph-rocket-launch" style="margin-right: 4px"></i>一键全部更新
         </button>
       </div>
 
-      <!-- ④ 形态 D：检查失败 / 错误 (Error) -->
-      <div v-else-if="updateStatus?.lastError" class="sf-status-row error">
-        <div class="sf-icon-orbit err-orbit">
-          <i class="ph ph-warning-circle sf-icon"></i>
+      <!-- ④ 检查失败 -->
+      <div v-else-if="updateStatus?.lastError" class="ov-update-row">
+        <span class="ov-update-ico err"><i class="ph ph-warning-circle"></i></span>
+        <div class="ov-update-text">
+          <div class="ov-update-title">检查更新失败</div>
+          <div class="ov-update-sub">{{ updateStatus.lastError }}</div>
         </div>
-        <div class="sf-status-body">
-          <div class="sf-title">检查更新失败</div>
-          <div class="sf-sub">{{ updateStatus.lastError }}</div>
-        </div>
-        <button class="btn-starfield outline" :disabled="!!busy" @click="onCheckUpdate">
+        <button class="btn btn-sm btn-ghost" :disabled="!!busy" @click="onCheckUpdate">
           <i class="ph ph-arrow-counter-clockwise" style="margin-right: 4px"></i>重新检查
         </button>
       </div>
 
-      <!-- ⑤ 形态 E：已是最新状态 (Up to date) -->
-      <div v-else class="sf-status-row up-to-date">
-        <div class="sf-icon-orbit ok-orbit">
-          <i class="ph ph-shield-check sf-icon"></i>
-        </div>
-        <div class="sf-status-body">
-          <div class="sf-title">所有外置插件均为最新版本</div>
-          <div class="sf-sub">
+      <!-- ⑤ 已是最新 / 尚未检查 -->
+      <div v-else class="ov-update-row">
+        <span class="ov-update-ico ok"><i class="ph ph-shield-check"></i></span>
+        <div class="ov-update-text">
+          <div class="ov-update-title">
+            {{ updateStatus?.lastCheckAt ? "所有外置插件均为最新版本" : "尚未检查插件更新" }}
+          </div>
+          <div class="ov-update-sub">
             <template v-if="updateStatus?.lastCheckAt">上次成功检查：{{ timeAgo(updateStatus.lastCheckAt) }}</template>
-            <template v-else>官方插件发布源已就绪</template>
+            <template v-else>点右侧「检查更新」核对官方插件目录与版本</template>
           </div>
         </div>
-        <button class="btn-starfield outline" :disabled="!!busy" @click="onCheckUpdate">
+        <button class="btn btn-sm btn-ghost" :disabled="!!busy" @click="onCheckUpdate">
           <i class="ph ph-magnifying-glass" style="margin-right: 4px"></i>检查更新
         </button>
       </div>
 
-      <!-- 下部快捷偏好设置条 -->
-      <div class="sf-controls-footer">
-        <div class="sf-switches">
-          <label class="sf-switch-item">
-            <div
-              class="switch"
-              :class="{ on: pluginAuto.autoUpdate }"
-              role="switch"
-              :aria-checked="pluginAuto.autoUpdate"
-              @click="onToggleAuto('autoUpdate')"
-            ></div>
-            <span>有新版时自动更新</span>
-          </label>
-          <label class="sf-switch-item">
-            <div
-              class="switch"
-              :class="{ on: pluginAuto.autoDownload }"
-              role="switch"
-              :aria-checked="pluginAuto.autoDownload"
-              @click="onToggleAuto('autoDownload')"
-            ></div>
-            <span>自动安装官方推荐插件</span>
-          </label>
+      <!-- 下部自动维护开关 -->
+      <div class="ov-update-foot">
+        <span class="ov-update-foot-label">自动维护</span>
+        <label class="ov-switch-item">
+          <div
+            class="switch"
+            :class="{ on: pluginAuto.autoUpdate }"
+            role="switch"
+            :aria-checked="pluginAuto.autoUpdate"
+            @click="onToggleAuto('autoUpdate')"
+          ></div>
+          <span>有新版时自动更新</span>
+        </label>
+        <label class="ov-switch-item">
+          <div
+            class="switch"
+            :class="{ on: pluginAuto.autoDownload }"
+            role="switch"
+            :aria-checked="pluginAuto.autoDownload"
+            @click="onToggleAuto('autoDownload')"
+          ></div>
+          <span>自动安装官方推荐插件</span>
+        </label>
+      </div>
+    </div>
+
+    <!-- 运行概览统计 -->
+    <div class="ov-stats" role="group" aria-label="插件运行概览">
+      <div class="ov-stat">
+        <span class="ov-stat-label">已安装</span>
+        <span class="ov-stat-num">{{ installedOverviewCount }}</span>
+        <span class="ov-stat-note">内置 {{ installedBuiltinCount }} · 脚本 {{ scriptPackages.length }}</span>
+      </div>
+      <div class="ov-stat">
+        <span class="ov-stat-label">运行中</span>
+        <span class="ov-stat-num ok">{{ runningOverviewCount }}</span>
+        <span class="ov-stat-note">内置 {{ builtinRunningCount }} · 脚本 {{ scriptRunningCount }}</span>
+      </div>
+      <div class="ov-stat">
+        <span class="ov-stat-label">可更新</span>
+        <span class="ov-stat-num" :class="{ warn: updatableBuiltinCount > 0 }">{{ updatableBuiltinCount }}</span>
+        <span class="ov-stat-note">内置插件可更新 / 待修复</span>
+      </div>
+      <div class="ov-stat" :class="{ 'is-err': problemOverviewCount > 0 }">
+        <span class="ov-stat-label">需处理</span>
+        <span class="ov-stat-num" :class="{ err: problemOverviewCount > 0 }">{{ problemOverviewCount }}</span>
+        <span class="ov-stat-note">异常、不兼容或最近报错</span>
+      </div>
+    </div>
+
+    <!-- 已安装运行状态：紧凑列表；完整管理（配置 / 渠道登录 / 卸载）集中在「已安装」页 -->
+    <div class="ov-section">
+      <div class="ov-section-head">
+        <div class="ov-section-title">
+          <i class="ph ph-cpu"></i>已安装运行状态
+          <span class="ov-section-count">{{ installedOverviewCount }}</span>
+        </div>
+        <button class="ov-link" @click="goPage('installed')">前往已安装管理 <i class="ph ph-arrow-right"></i></button>
+      </div>
+      <div v-if="!installedOverviewCount && !scriptSummaryLoading" class="ov-empty">
+        <span>还没有已安装的插件。</span>
+        <button class="ov-link" @click="goPage('market')">去插件市场挑选 <i class="ph ph-arrow-right"></i></button>
+      </div>
+      <div v-else class="ov-run-list">
+        <div
+          v-for="p in items"
+          :key="'ov-b-' + p.id"
+          class="ov-run-row"
+          :class="{ 'is-off': !p.enabled, 'is-bad': p.invalid || !p.compatible }"
+        >
+          <span class="ov-dot" :class="p.invalid || !p.compatible ? 'bad' : p.running ? 'ok' : p.enabled ? 'warn' : 'dim'"></span>
+          <div class="ov-run-main">
+            <div class="ov-run-name">
+              <b>{{ p.name }}</b>
+              <span class="ov-run-ver">v{{ p.version }}</span>
+              <span class="ov-tag builtin">内置</span>
+            </div>
+            <div class="ov-run-sub">
+              {{ p.invalid ? (p.reason || "插件清单异常") : !p.compatible ? (p.compatReason || "当前环境不兼容") : p.running ? "运行中" : p.enabled ? "已启用 · 等待启动" : "已停用" }}
+              <template v-if="p.channels?.length"> · {{ p.channels.length }} 个渠道</template>
+              <template v-if="p.lastError"> · {{ p.lastError }}</template>
+            </div>
+          </div>
+          <div class="ov-run-acts">
+            <button v-if="p.ui && !p.invalid" class="btn btn-sm btn-ghost" :disabled="busy === p.id" @click="onOpen(p)">
+              {{ busy === p.id ? "打开中…" : "打开" }}
+            </button>
+            <button
+              class="btn btn-sm"
+              :disabled="!!busy || !p.compatible"
+              :title="p.compatible ? '' : p.compatReason"
+              @click="onSetEnabled(p, !p.enabled)"
+            >
+              {{ busy === p.id ? "处理中…" : p.enabled ? "停用" : "启用" }}
+            </button>
+            <button class="btn btn-sm btn-ghost" :disabled="!!busy || !p.compatible" @click="openSourceDialog(p)">执行来源</button>
+          </div>
+        </div>
+
+        <div
+          v-for="pkg in scriptPackages"
+          :key="'ov-s-' + pkg.id"
+          class="ov-run-row"
+          :class="{ 'is-off': pkg.enabled === false || pkg.runtimeStatus === 'channels-disabled', 'is-bad': pkg.runtimeStatus === 'failed' || pkg.runtimeStatus === 'capacity' }"
+        >
+          <span
+            class="ov-dot"
+            :class="pkg.enabled === false || pkg.runtimeStatus === 'channels-disabled' ? 'dim' : pkg.runtimeLoaded ? 'ok' : pkg.runtimeStatus === 'failed' || pkg.runtimeStatus === 'capacity' ? 'bad' : 'warn'"
+          ></span>
+          <div class="ov-run-main">
+            <div class="ov-run-name">
+              <b>{{ pkg.label || pkg.name }}</b>
+              <span class="ov-run-ver">v{{ pkg.version || "?" }}</span>
+              <span class="ov-tag script">Magpie 脚本包</span>
+            </div>
+            <div class="ov-run-sub">
+              {{ pkg.enabled === false ? "已停用" : pkg.runtimeStatus === "channels-disabled" ? "渠道已全部停用（启用至少一个渠道后加载）" : pkg.runtimeLoaded ? "运行中" : pkg.runtimeStatus === "capacity" ? "超过并发包数上限" : pkg.runtimeStatus === "failed" ? "加载失败" : "等待宿主加载" }}
+              <template v-if="pkg.enabled !== false && (pkg.providers || []).length"> · 渠道 {{ (pkg.enabledChannels || pkg.providers || []).length }} / {{ (pkg.providers || []).length }} 开启</template>
+              <template v-if="pkg.selector"> · 选择器 {{ pkg.selector }}</template>
+              <template v-if="pkg.installedAt"> · 安装于 {{ timeAgo(pkg.installedAt) }}</template>
+            </div>
+          </div>
+          <div class="ov-run-acts">
+            <button
+              class="btn btn-sm btn-ghost"
+              :title="`打开「已安装」页并修改 ${pkg.label || pkg.name} 的配置`"
+              @click="modifyScript(pkg)"
+            >
+              <i class="ph ph-sliders" style="margin-right: 4px"></i>修改配置
+            </button>
+          </div>
+        </div>
+
+        <div v-if="scriptSummaryLoading && !scriptPackages.length" class="ov-empty">正在读取脚本插件…</div>
+        <div v-else-if="scriptSummaryError && !scriptPackages.length" class="ov-empty">
+          <span>脚本插件暂不可用：{{ scriptSummaryError }}</span>
         </div>
       </div>
     </div>
 
-    <!-- 真正空态：本机没装、目录里也没有可装项（或目录还没拉回来）-->
-    <div
-      v-if="!items.length && !availableCards.length"
-      class="mem-card ps-empty-box"
-      tabindex="0"
-      @click="onCheckUpdate"
-      @keydown.enter="onCheckUpdate"
-    >
-      <div class="ps-empty-graphic">
-        <i class="ph ph-puzzle-piece"></i>
-      </div>
-      <div class="ps-empty-content">
-        <div class="ps-empty-head">暂未安装任何外置插件</div>
-        <div class="ps-empty-desc">
-          点上方「检查更新」从官方目录拉取可安装插件，或右上角「手动导入插件包」选择本地 .zip 安装。
+    <!-- 官方插件 · 未安装（点「安装」直接从线上拉包，无需手动选文件） -->
+    <div v-if="availableCards.length" class="ov-section">
+      <div class="ov-section-head">
+        <div class="ov-section-title">
+          <i class="ph ph-puzzle-piece"></i>官方插件 · 未安装
+          <span class="ov-section-count">{{ availableCards.length }}</span>
         </div>
-      </div>
-      <button class="btn btn-cta sm" @click.stop="onCheckUpdate">检查在线目录</button>
-    </div>
-
-    <!-- 已安装插件卡片流 -->
-    <div v-if="items.length" class="installed-container">
-      <div class="section-subhead">
-        <span>已安装插件 ({{ items.length }})</span>
-      </div>
-
-      <div class="plugin-card-grid">
-        <div v-for="p in items" :key="p.id" class="plugin-tile-card" :class="{ 'is-disabled': !p.enabled, 'is-broken': p.invalid || !p.compatible }">
-          <div class="ptc-header">
-            <div class="ptc-icon-wrap">
-              <i class="ph ph-puzzle-piece ptc-icon"></i>
-            </div>
-            <div class="ptc-header-text">
-              <div class="ptc-name-row">
-                <span class="ptc-name">{{ p.name }}</span>
-                <span v-if="p.version" class="ptc-version">v{{ p.version }}</span>
-                <!-- 单个插件可更新标识 -->
-                <span v-if="getPluginUpdateItem(p.id)" class="ptc-update-available">
-                  <i class="ph ph-sparkle"></i>{{ getPluginUpdateItem(p.id)?.repair ? "待修复渠道授权" : `可升至 v${getPluginUpdateItem(p.id)?.version}` }}
-                </span>
-              </div>
-              <div class="ptc-meta-row">
-                <span class="ptc-pulse-status">
-                  <span class="ptc-dot" :class="{ running: p.running, warn: p.invalid || !p.compatible }"></span>
-                  {{ p.invalid ? "插件异常" : !p.compatible ? "不兼容" : p.running ? "运行中" : p.enabled ? "已启用" : "已停用" }}
-                </span>
-                <span class="ptc-sep">·</span>
-                <span class="ptc-sub-info">
-                  {{ p.schema === 2 ? (p.authorized ? "已授安全权限" : "未授权") : p.embed ? "内嵌面板" : "独立窗口" }}
-                </span>
-              </div>
-            </div>
-
-            <!-- 右上角核心开关 -->
-            <div class="ptc-switch-wrap">
-              <el-tooltip :content="p.compatible ? (p.enabled ? '停用此插件' : '启用此插件') : p.compatReason" placement="top">
-                <div
-                  class="switch"
-                  :class="{ on: p.enabled, dim: !p.compatible }"
-                  role="switch"
-                  :aria-checked="p.enabled"
-                  @click="onSetEnabled(p, !p.enabled)"
-                ></div>
-              </el-tooltip>
-            </div>
-          </div>
-
-          <!-- 异常与错误信息展示 -->
-          <div v-if="p.invalid || !p.compatible || p.lastError" class="ptc-alert-banner">
-            <i class="ph ph-warning" style="margin-right: 4px"></i>
-            <span>{{ p.invalid ? p.reason : !p.compatible ? p.compatReason : p.lastError }}</span>
-          </div>
-
-          <!-- 卡片底栏操作 -->
-          <div class="ptc-footer">
-            <div class="ptc-footer-left">
-              <button v-if="p.ui" class="btn btn-cta mini" :disabled="busy === p.id" @click="onOpen(p)">
-                <i class="ph ph-arrow-square-out" style="margin-right: 3px"></i>打开
-              </button>
-              <button class="btn btn-ghost mini" :disabled="!!busy || !p.compatible" @click="openSourceDialog(p)">
-                <i class="ph ph-sliders" style="margin-right: 3px"></i>执行来源
-              </button>
-            </div>
-            <div class="ptc-footer-right">
-              <button
-                v-if="catalogById.get(p.id)?.updatable"
-                class="btn btn-cta mini"
-                :disabled="!!busy"
-                @click="onInstallOne(p.id)"
-              >
-                <i class="ph ph-cloud-arrow-down" style="margin-right: 3px"></i>
-                {{ busy === "apply-" + p.id ? "更新中…" : `更新到 v${catalogById.get(p.id)?.version}` }}
-              </button>
-              <!-- 版本已最新但渠道授权滞后：重下同版本签过名的包补授权（走 apply→install merge） -->
-              <button
-                v-else-if="catalogById.get(p.id)?.repairable"
-                class="btn btn-cta mini"
-                :disabled="!!busy"
-                @click="onInstallOne(p.id)"
-              >
-                <i class="ph ph-shield-check" style="margin-right: 3px"></i>
-                {{ busy === "apply-" + p.id ? "修复中…" : "修复授权" }}
-              </button>
-              <button class="btn btn-ghost mini danger" :disabled="busy === p.id" @click="onUninstall(p)">
-                卸载
-              </button>
-            </div>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <!-- 官方插件目录 · 未安装（灰显，点「安装」直接从线上拉包，无需手动选文件）-->
-    <div v-if="availableCards.length" class="installed-container">
-      <div class="section-subhead">
-        <span>官方插件 · 未安装 ({{ availableCards.length }})</span>
-        <span v-if="catalogLoading" class="subhead-meta">正在加载目录…</span>
-        <span v-else-if="catalogError" class="subhead-meta ps-bad">{{ catalogError }}</span>
+        <span v-if="catalogLoading" class="ov-section-meta">正在加载目录…</span>
+        <span v-else-if="catalogError" class="ov-section-meta is-err">{{ catalogError }}</span>
       </div>
       <div class="plugin-card-grid">
         <div v-for="c in availableCards" :key="'av-' + c.id" class="plugin-tile-card is-available" :class="{ 'is-broken': !c.supported }">
@@ -736,7 +830,7 @@ onBeforeUnmount(() => {
                 <span class="ptc-not-installed">未安装</span>
               </div>
               <div class="ptc-meta-row">
-                <span class="ptc-sub-info">{{ c.supported ? "可从官方目录在线安装" : c.reason || "当前环境不支持" }}</span>
+                <span class="ptc-sub-info">{{ c.supported ? (c.description || "可从官方目录在线安装") : c.reason || "当前环境不支持" }}</span>
               </div>
             </div>
           </div>
@@ -782,7 +876,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    </div><!-- /插件管理 pane -->
+    </div><!-- /插件总览 pane -->
 
     <!-- 插件市场：嵌入第七板块，市场 / 已安装 / 操作历史由顶栏 PageTabs 与组件内子 tab 联动 -->
     <div
@@ -792,7 +886,7 @@ onBeforeUnmount(() => {
       class="plugins-pane plugins-market-pane"
       role="tabpanel"
     >
-      <PluginMarketSection embedded :tab="marketTab" @update:tab="onMarketTabUpdate" />
+      <PluginMarketSection ref="marketRef" embedded :tab="marketTab" @update:tab="onMarketTabUpdate" />
     </div>
 
     <!-- 说明：可直接安装的插件格式、协议、钩子契约与故障排查 -->
@@ -807,7 +901,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- 插件设置：执行来源弹窗 -->
-    <el-dialog v-model="sourceDialog.open" class="ps-source-dialog" width="540px" align-center append-to-body>
+    <el-dialog v-model="sourceDialog.open" class="ps-source-dialog" width="min(560px, 94vw)" align-center append-to-body>
       <template #header>
         <div class="psd-head">
           <div class="psd-title">{{ sourceDialog.plugin?.name || "插件" }} · 执行来源分配</div>
@@ -897,299 +991,353 @@ onBeforeUnmount(() => {
 }
 
 /* ========================================================
-   🌌 星空控制台卡片 (Starfield Update Center)
+   插件总览 · 更新中心 / 运行概览统计 / 运行状态列表
+   颜色全部走主题 token，深色与浅色主题共用同一套结构。
    ======================================================== */
-.starfield-update-card {
+.ov-update-card {
   position: relative;
   overflow: hidden;
-  padding: 16px 18px 12px;
-  margin-bottom: 14px;
+  padding: 14px 16px 10px;
+  border: 1px solid var(--line);
   border-radius: var(--r-md);
-  background: linear-gradient(135deg, rgba(16, 22, 34, 0.95) 0%, rgba(13, 19, 28, 0.98) 100%);
-  border: 1px solid rgba(106, 232, 156, 0.22);
-  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 5%, var(--bg-soft)) 0%, var(--bg-soft) 100%);
+  transition: border-color 0.18s ease, box-shadow 0.18s ease;
 }
-
-/* 星空微光星云背景与散落星芒 */
-.star-nebula {
-  position: absolute;
-  top: -40px;
-  right: -20px;
-  width: 220px;
-  height: 180px;
-  background: radial-gradient(circle, rgba(68, 224, 127, 0.12) 0%, rgba(92, 157, 255, 0.08) 50%, transparent 70%);
-  filter: blur(24px);
-  pointer-events: none;
+.ov-update-card.is-available {
+  border-color: var(--accent-line);
+  box-shadow: 0 10px 28px -22px color-mix(in srgb, var(--accent) 55%, transparent);
 }
-.star-sparkle {
+.ov-update-card.is-error {
+  border-color: color-mix(in srgb, var(--danger) 45%, var(--line));
+}
+.ov-update-glow {
   position: absolute;
-  width: 2px;
-  height: 2px;
+  top: -70px;
+  right: -40px;
+  width: 240px;
+  height: 170px;
   border-radius: 50%;
-  background: #ffffff;
-  opacity: 0.6;
+  background: radial-gradient(circle, color-mix(in srgb, var(--accent) 14%, transparent) 0%, transparent 70%);
+  filter: blur(18px);
   pointer-events: none;
 }
-.star-sparkle.s1 { top: 22px; right: 80px; box-shadow: 0 0 6px #6ae89c; animation: twinkle 3s ease-in-out infinite; }
-.star-sparkle.s2 { top: 48px; right: 190px; box-shadow: 0 0 8px #5c9dff; animation: twinkle 4s ease-in-out infinite 1.5s; }
-.star-sparkle.s3 { top: 70px; right: 40px; box-shadow: 0 0 5px #ffffff; animation: twinkle 3.5s ease-in-out infinite 0.7s; }
-@keyframes twinkle {
-  0%, 100% { opacity: 0.3; transform: scale(0.8); }
-  50% { opacity: 1; transform: scale(1.3); }
-}
-
-/* 状态展示行 */
-.sf-status-row {
+.ov-update-row {
+  position: relative;
   display: flex;
   align-items: center;
-  gap: 14px;
+  gap: 12px;
+  min-height: 40px;
 }
-.sf-icon-orbit {
-  width: 38px;
-  height: 38px;
-  border-radius: 10px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: rgba(255, 255, 255, 0.04);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+.ov-update-ico {
+  width: 36px;
+  height: 36px;
   flex-shrink: 0;
+  display: inline-grid;
+  place-items: center;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--text) 5%, transparent);
+  color: var(--text-2);
+  font-size: 18px;
 }
-.sf-icon-orbit.ok-orbit {
-  background: rgba(34, 197, 94, 0.12);
-  border-color: rgba(34, 197, 94, 0.3);
-  color: var(--accent-strong);
-}
-.sf-icon-orbit.active-orbit {
-  background: linear-gradient(135deg, rgba(68, 224, 127, 0.2) 0%, rgba(92, 157, 255, 0.2) 100%);
-  border-color: rgba(68, 224, 127, 0.4);
-  color: #6ae89c;
-  box-shadow: 0 0 12px rgba(68, 224, 127, 0.3);
-}
-.sf-icon-orbit.err-orbit {
-  background: rgba(242, 109, 109, 0.12);
-  border-color: rgba(242, 109, 109, 0.3);
-  color: #f26d6d;
-}
-.sf-icon {
-  font-size: 20px;
-}
-.pulse {
-  animation: pulseIcon 2s ease-in-out infinite;
-}
-@keyframes pulseIcon {
-  0%, 100% { transform: scale(1); }
-  50% { transform: scale(1.15); }
-}
-
-.sf-status-body {
+.ov-update-ico.ok { border-color: var(--accent-line); background: var(--accent-dim); color: var(--accent-strong); }
+.ov-update-ico.err { border-color: color-mix(in srgb, var(--danger) 40%, transparent); background: var(--danger-dim, color-mix(in srgb, var(--danger) 12%, transparent)); color: var(--danger); }
+.ov-update-ico.is-spin .ph { animation: spin 1s linear infinite; }
+.ov-update-text {
   flex: 1;
   min-width: 0;
 }
-.sf-title {
-  font-size: 13.5px;
-  font-weight: 700;
-  color: var(--text);
+.ov-update-title {
   display: flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 7px;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 1.45;
 }
-.sf-badge-count {
-  font-size: 11px;
-  font-weight: 700;
-  color: #0b1016;
-  background: var(--accent-strong);
-  padding: 1px 7px;
-  border-radius: var(--r-pill);
-}
-.sf-sub {
-  font-size: 11.5px;
+.ov-update-sub {
+  margin-top: 2px;
   color: var(--text-3);
-  margin-top: 3px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
 }
-
-.sf-update-list {
+.ov-update-badge {
+  display: inline-grid;
+  place-items: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: var(--r-pill);
+  background: var(--accent-strong);
+  color: var(--bg);
+  font-size: 10.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.ov-update-chips {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 5px;
   margin-top: 6px;
 }
-.sf-update-chip {
+.ov-update-chip {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  font-size: 11px;
-  padding: 2px 7px;
-  border-radius: 4px;
-  background: rgba(68, 224, 127, 0.1);
-  border: 1px solid rgba(68, 224, 127, 0.3);
-  color: var(--text);
-}
-.sf-update-chip small {
-  color: var(--accent-strong);
-  font-weight: 600;
-}
-.sf-req-tag {
-  font-size: 9px;
-  background: rgba(229, 180, 84, 0.25);
-  color: var(--warn);
-  padding: 0 4px;
-  border-radius: 2px;
-}
-
-/* 星空定制按钮 */
-.btn-starfield {
-  padding: 6px 14px;
+  padding: 1px 7px;
+  border: 1px solid var(--accent-line);
   border-radius: var(--r-sm);
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  white-space: nowrap;
-  transition: all 0.2s ease;
-  border: 1px solid transparent;
-}
-.btn-starfield.cta {
-  background: linear-gradient(135deg, var(--cta-1, #12a150) 0%, var(--cta-2, #3ddc84) 100%);
-  color: #0b140e;
-  box-shadow: 0 2px 10px rgba(61, 220, 132, 0.35);
-}
-.btn-starfield.cta:hover:not(:disabled) {
-  filter: brightness(1.1);
-  box-shadow: 0 4px 14px rgba(61, 220, 132, 0.5);
-}
-.btn-starfield.outline {
-  background: rgba(255, 255, 255, 0.05);
-  border-color: rgba(255, 255, 255, 0.15);
+  background: var(--accent-dim);
   color: var(--text);
+  font-size: 11px;
 }
-.btn-starfield.outline:hover:not(:disabled) {
-  border-color: var(--accent);
-  color: var(--accent-strong);
+.ov-update-chip .ph { color: var(--accent-strong); }
+.ov-update-chip small { color: var(--accent-strong); font-weight: 600; }
+.ov-update-chip b { font-weight: 600; }
+.ov-chip-tag {
+  padding: 0 4px;
+  border-radius: 3px;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 14px;
 }
-.btn-starfield.disabled, .btn-starfield:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-
-/* 进度条动画 */
-.sf-mini-progress {
-  width: 120px;
-  height: 5px;
-  background: rgba(255, 255, 255, 0.08);
-  border-radius: var(--r-pill);
-  overflow: hidden;
+.ov-chip-tag.req { background: color-mix(in srgb, var(--warn) 16%, transparent); color: var(--warn); }
+.ov-chip-tag.rep { background: var(--info-dim); color: var(--info); }
+.ov-progress {
   position: relative;
-}
-.sf-progress-bar {
-  display: block;
-  width: 50%;
-  height: 100%;
-  background: var(--accent-strong);
+  width: 120px;
+  height: 4px;
+  flex: none;
   border-radius: var(--r-pill);
-  animation: moveProgress 1.2s ease-in-out infinite alternate;
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+  overflow: hidden;
 }
-@keyframes moveProgress {
+.ov-progress > span {
+  display: block;
+  width: 42%;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, var(--accent), var(--accent-strong));
+  animation: ov-progress-move 1.2s ease-in-out infinite alternate;
+}
+@keyframes ov-progress-move {
   from { transform: translateX(0); }
-  to { transform: translateX(100%); }
+  to { transform: translateX(150%); }
 }
-
-/* 底部开关条 */
-.sf-controls-footer {
+.ov-update-foot {
+  position: relative;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  margin-top: 14px;
-  padding-top: 10px;
-  border-top: 1px solid rgba(255, 255, 255, 0.07);
   flex-wrap: wrap;
-  gap: 10px;
+  gap: 8px 18px;
+  margin-top: 12px;
+  padding-top: 9px;
+  border-top: 1px solid var(--line);
 }
-.sf-switches {
-  display: flex;
-  align-items: center;
-  gap: 18px;
+.ov-update-foot-label {
+  color: var(--text-3);
+  font-size: 11px;
 }
-.sf-switch-item {
+.ov-switch-item {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  font-size: 11.5px;
   color: var(--text-2);
+  font-size: 11.5px;
   cursor: pointer;
   user-select: none;
 }
 
-/* ========================================================
-   空态导入卡片
-   ======================================================== */
-.ps-empty-box {
-  margin-top: 10px;
-  border: 1px dashed rgba(106, 232, 156, 0.3);
-  background: rgba(255, 255, 255, 0.02);
-  border-radius: var(--r-md);
-  padding: 24px 20px;
+/* 运行概览统计条 */
+.ov-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+}
+.ov-stat {
   display: flex;
-  align-items: center;
-  gap: 16px;
-  cursor: pointer;
-  transition: all 0.2s ease;
-}
-.ps-empty-box:hover, .ps-empty-box:focus-visible {
-  border-color: var(--accent);
-  background: rgba(68, 224, 127, 0.04);
-  outline: none;
-}
-.ps-empty-graphic {
-  width: 44px;
-  height: 44px;
-  border-radius: 12px;
-  background: rgba(255, 255, 255, 0.04);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 26px;
-  color: var(--text-3);
-  flex-shrink: 0;
-}
-.ps-empty-content {
-  flex: 1;
+  flex-direction: column;
+  gap: 2px;
   min-width: 0;
+  padding: 11px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--bg-soft);
 }
-.ps-empty-head {
-  font-size: 13px;
-  font-weight: 700;
+.ov-stat.is-err { border-color: color-mix(in srgb, var(--danger) 40%, var(--line)); }
+.ov-stat-label { color: var(--text-3); font-size: 11px; }
+.ov-stat-num {
   color: var(--text);
+  font-size: 22px;
+  font-weight: 700;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
 }
-.ps-empty-desc {
-  font-size: 11.5px;
+.ov-stat-num.ok { color: var(--accent-strong); }
+.ov-stat-num.warn { color: var(--warn); }
+.ov-stat-num.err { color: var(--danger); }
+.ov-stat-note {
   color: var(--text-3);
-  margin-top: 3px;
-  line-height: 1.5;
+  font-size: 10.5px;
+  line-height: 1.45;
 }
 
-/* ========================================================
-   已安装插件卡片流 (Plugin Tile Cards)
-   ======================================================== */
-.section-subhead {
+/* 分区标题（运行状态 / 官方未安装） */
+.ov-section { display: flex; flex-direction: column; }
+.ov-section-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin: 14px 2px 8px;
-  font-size: 12.5px;
-  font-weight: 700;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin-bottom: 8px;
+  padding: 0 2px;
+}
+.ov-section-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
   color: var(--text);
+  font-size: 12.5px;
+  font-weight: 650;
 }
-.subhead-meta {
-  font-size: 11px;
-  font-weight: normal;
+.ov-section-title > .ph { color: var(--accent-strong); font-size: 15px; }
+.ov-section-count {
+  display: inline-grid;
+  place-items: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: var(--r-pill);
+  background: var(--accent-dim);
+  color: var(--accent-strong);
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.ov-section-meta { color: var(--text-3); font-size: 11px; }
+.ov-section-meta.is-err { color: var(--danger); }
+.ov-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent-strong);
+  font-size: 11.5px;
+  font-family: var(--font-ui);
+  cursor: pointer;
+  transition: color 0.15s;
+}
+.ov-link:hover { color: var(--accent); text-decoration: underline; }
+.ov-link .ph { font-size: 11px; }
+.ov-empty {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 16px 14px;
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--text) 2%, transparent);
   color: var(--text-3);
+  font-size: 12px;
 }
-
-.plugin-card-grid {
+.ov-run-list {
   display: flex;
   flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--bg-soft);
+}
+.ov-run-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-top: 1px solid var(--line);
+  transition: background 0.15s;
+}
+.ov-run-row:first-child { border-top: none; }
+.ov-run-row:hover { background: color-mix(in srgb, var(--text) 3%, transparent); }
+.ov-run-row.is-off .ov-run-name b { color: var(--text-2); }
+.ov-run-row.is-bad { background: color-mix(in srgb, var(--danger) 5%, transparent); }
+.ov-dot {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--text-3);
+}
+.ov-dot.ok { background: var(--accent); box-shadow: 0 0 6px var(--accent-dim); }
+.ov-dot.warn { background: var(--warn); }
+.ov-dot.bad { background: var(--danger); }
+.ov-dot.dim { opacity: 0.55; }
+.ov-run-main { flex: 1; min-width: 0; }
+.ov-run-name {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.ov-run-name b {
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.ov-run-ver {
+  padding: 0 5px;
+  border-radius: var(--r-pill);
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+  color: var(--text-3);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+.ov-tag {
+  padding: 0 5px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-pill);
+  font-size: 10px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+.ov-tag.builtin { border-color: var(--accent-line); background: var(--accent-dim); color: var(--accent-strong); }
+.ov-tag.script { border-color: color-mix(in srgb, var(--info) 40%, transparent); background: var(--info-dim); color: var(--info); }
+.ov-run-sub {
+  margin-top: 2px;
+  color: var(--text-3);
+  font-size: 11px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.ov-run-acts {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 5px;
+}
+@media (max-width: 720px) {
+  .ov-run-row { flex-wrap: wrap; }
+  .ov-run-acts { width: 100%; justify-content: flex-end; }
+  .ov-progress { width: 80px; }
+}
+
+/* 原星空更新卡与 .sf-* / .btn-starfield 样式已由上方 .ov-* 主题 token 样式取代，
+   浅色主题下不再出现深底浅字的不可读问题。 */
+
+/* ========================================================
+   官方插件卡片（总览页「官方插件 · 未安装」推荐区）
+   ======================================================== */
+.plugin-card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
   gap: 10px;
 }
 .plugin-tile-card {
@@ -1197,24 +1345,24 @@ onBeforeUnmount(() => {
   background: var(--bg-soft);
   border: 1px solid var(--line);
   border-radius: var(--r-md);
-  transition: all 0.2s ease;
+  transition: border-color 0.18s ease, background 0.18s ease, opacity 0.18s ease;
 }
 .plugin-tile-card:hover {
-  border-color: rgba(255, 255, 255, 0.16);
-  background: rgba(255, 255, 255, 0.04);
+  border-color: var(--line-strong);
+  background: color-mix(in srgb, var(--text) 3%, var(--bg-soft));
 }
 .plugin-tile-card.is-disabled {
   opacity: 0.72;
 }
 .plugin-tile-card.is-broken {
-  border-color: rgba(242, 109, 109, 0.3);
+  border-color: color-mix(in srgb, var(--danger) 36%, transparent);
 }
 /* 目录里未安装的官方插件：弱化展示，但保留可点的「安装」主按钮（按钮内部不跟随降透明）*/
 .plugin-tile-card.is-available {
-  opacity: 0.66;
+  opacity: 0.86;
 }
 .plugin-tile-card.is-available:hover {
-  opacity: 0.95;
+  opacity: 1;
 }
 .plugin-tile-card.is-available .ptc-footer-right {
   opacity: 1;
@@ -1223,13 +1371,13 @@ onBeforeUnmount(() => {
   font-size: 10px;
   font-weight: 600;
   color: var(--text-3);
-  background: rgba(255, 255, 255, 0.06);
+  background: color-mix(in srgb, var(--text) 6%, transparent);
   border: 1px solid var(--line);
   padding: 1px 6px;
   border-radius: var(--r-pill);
 }
 .subhead-meta.ps-bad {
-  color: #f26d6d;
+  color: var(--danger);
 }
 
 .ptc-header {
@@ -1241,7 +1389,7 @@ onBeforeUnmount(() => {
   width: 32px;
   height: 32px;
   border-radius: 8px;
-  background: rgba(255, 255, 255, 0.05);
+  background: color-mix(in srgb, var(--text) 5%, transparent);
   border: 1px solid var(--line);
   display: flex;
   align-items: center;
@@ -1270,16 +1418,16 @@ onBeforeUnmount(() => {
 .ptc-version {
   font-size: 10px;
   color: var(--text-3);
-  background: rgba(255, 255, 255, 0.06);
+  background: color-mix(in srgb, var(--text) 6%, transparent);
   padding: 1px 5px;
   border-radius: 4px;
 }
 .ptc-update-available {
   font-size: 10.5px;
   font-weight: 600;
-  color: #6ae89c;
-  background: rgba(68, 224, 127, 0.15);
-  border: 1px solid rgba(68, 224, 127, 0.35);
+  color: var(--accent-strong);
+  background: var(--accent-dim);
+  border: 1px solid var(--accent-line);
   padding: 1px 6px;
   border-radius: 4px;
   display: inline-flex;
@@ -1307,11 +1455,11 @@ onBeforeUnmount(() => {
   background: var(--text-3);
 }
 .ptc-dot.running {
-  background: #22c55e;
-  box-shadow: 0 0 6px rgba(34, 197, 94, 0.6);
+  background: var(--accent);
+  box-shadow: 0 0 6px var(--accent-dim);
 }
 .ptc-dot.warn {
-  background: #f59e0b;
+  background: var(--warn);
 }
 .ptc-sep {
   opacity: 0.5;
@@ -1324,9 +1472,9 @@ onBeforeUnmount(() => {
   margin-top: 8px;
   padding: 6px 10px;
   border-radius: 6px;
-  background: rgba(242, 109, 109, 0.1);
-  border: 1px solid rgba(242, 109, 109, 0.25);
-  color: #f26d6d;
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--danger) 28%, transparent);
+  color: var(--danger);
   font-size: 11px;
   display: flex;
   align-items: center;
@@ -1352,11 +1500,11 @@ onBeforeUnmount(() => {
   height: 24px;
 }
 .btn.mini.danger {
-  color: #f26d6d;
+  color: var(--danger);
 }
 .btn.mini.danger:hover {
-  background: rgba(242, 109, 109, 0.12);
-  border-color: rgba(242, 109, 109, 0.35);
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+  border-color: color-mix(in srgb, var(--danger) 35%, transparent);
 }
 
 /* ========================================================
@@ -1410,10 +1558,10 @@ onBeforeUnmount(() => {
   background: var(--text-3);
 }
 .psi-dot.ok {
-  background: #22c55e;
+  background: var(--accent);
 }
 .psi-dot.bad {
-  background: #f26d6d;
+  background: var(--danger);
 }
 .psi-info {
   display: flex;
@@ -1469,7 +1617,7 @@ onBeforeUnmount(() => {
   gap: 5px;
 }
 .psd-meta .ok {
-  color: #22c55e;
+  color: var(--accent-strong);
 }
 .psd-meta .off {
   color: var(--text-3);
@@ -1499,7 +1647,8 @@ onBeforeUnmount(() => {
 </style>
 
 <style>
-/* 外置插件页：页壳不滚动，由内部「插件管理 / 插件市场」各自滚动，顶部 tab 与标题始终固定。 */
+/* 外置插件页：页壳不滚动，由内部「插件总览 / 插件市场 / 已安装 / 操作历史 / 使用说明」各自滚动，
+   顶部 tab 与标题始终固定。 */
 .page.cfg-body.plugins-page {
   overflow: hidden;
 }
